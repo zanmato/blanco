@@ -598,6 +598,9 @@ settings:
       ToggleFilterBar:
         en: Toggle result filter bar
         sv: Visa eller dölj filterfältet för resultat
+      ToggleRowDetail:
+        en: Toggle row detail
+        sv: Visa eller dölj raddetaljer
       OpenSettings:
         en: Open settings
         sv: Öppna inställningar

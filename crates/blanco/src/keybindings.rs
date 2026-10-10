@@ -5,7 +5,8 @@ use crate::app::{
     FormatQuery, ImportTableData, IncreaseEditorFontSize, LowerCaseKeywords, NewQueryTab,
     NewWindow, OpenReferencedRow, OpenSettings, OpenTerminal, RefreshConnections, ReopenClosedTab,
     ResetEditorFontSize, RollbackChanges, RunQuery, SaveTab, SaveTabAs, ToggleCommandPalette,
-    ToggleFilterBar, ToggleLineComment, ToggleResults, ToggleSidebar, UpperCaseKeywords,
+    ToggleFilterBar, ToggleLineComment, ToggleResults, ToggleRowDetail, ToggleSidebar,
+    UpperCaseKeywords,
 };
 use crate::settings::Settings;
 use crate::snippets_panel::{DuplicateSnippet, RenameSnippet};
@@ -227,6 +228,12 @@ pub const CUSTOMIZABLE_BINDINGS: &[BindingDef] = &[
         context: None,
     },
     BindingDef {
+        action: "ToggleRowDetail",
+        group: "View",
+        default: "secondary-shift-d",
+        context: None,
+    },
+    BindingDef {
         action: "OpenSettings",
         group: "View",
         default: "super-,",
@@ -430,6 +437,7 @@ fn key_binding(
         "ActivatePreviousTab" => Box::new(ActivatePreviousTab),
         "ToggleSidebar" => Box::new(ToggleSidebar),
         "ToggleResults" => Box::new(ToggleResults),
+        "ToggleRowDetail" => Box::new(ToggleRowDetail),
         _ => return None,
     };
     let context = match context {

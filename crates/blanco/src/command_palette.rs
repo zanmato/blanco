@@ -28,7 +28,7 @@ use crate::{
         OpenProcessList, OpenSettings, OpenSqlFile, OpenTerminal, RefreshConnections,
         ReopenClosedTab, RestoreDatabase, RollbackChanges, RunQuery, RunSqlFile, SaveTab,
         SaveTabAs, SwitchTheme, ToggleFilterBar, ToggleLineComment, ToggleRenderWhitespace,
-        ToggleResults, ToggleSidebar, ToggleWordWrap, UpperCaseKeywords,
+        ToggleResults, ToggleRowDetail, ToggleSidebar, ToggleWordWrap, UpperCaseKeywords,
     },
     connections::ConnectionsPanel,
     editor::EditorPanel,
@@ -129,6 +129,7 @@ pub enum CommandType {
     CommitChanges,
     RollbackChanges,
     ClearCompareSelection,
+    ToggleRowDetail,
     CopyAsCSV,
     CopyAsTSV,
     CopyAsJSON,
@@ -819,6 +820,7 @@ fn keybinding_for_command(cmd: &CommandType, window: &Window) -> Option<gpui_com
         CommandType::ImportTableData => Box::new(ImportTableData),
         CommandType::ExportTableData => Box::new(ExportTableData),
         CommandType::RefreshConnections => Box::new(RefreshConnections),
+        CommandType::ToggleRowDetail => Box::new(ToggleRowDetail),
         _ => return None,
     };
     Kbd::binding_for_action(action.as_ref(), None, window)
@@ -858,6 +860,7 @@ fn execute_command(cmd: &CommandType, window: &mut Window, cx: &mut App) {
         CommandType::ClearCompareSelection => {
             window.dispatch_action(Box::new(ClearCompareSelection), cx)
         }
+        CommandType::ToggleRowDetail => window.dispatch_action(Box::new(ToggleRowDetail), cx),
         CommandType::CopyAsCSV => window.dispatch_action(Box::new(CopyAsCSV), cx),
         CommandType::CopyAsTSV => window.dispatch_action(Box::new(CopyAsTSV), cx),
         CommandType::CopyAsJSON => window.dispatch_action(Box::new(CopyAsJSON), cx),
@@ -1301,6 +1304,11 @@ fn build_commands(
             "ToggleFilterBar",
             results.clone(),
             CommandType::ToggleFilterBar,
+        ),
+        bound_leaf(
+            "ToggleRowDetail",
+            results.clone(),
+            CommandType::ToggleRowDetail,
         ),
         bound_leaf("SaveTab", file.clone(), CommandType::SaveTab),
         bound_leaf("SaveTabAs", file.clone(), CommandType::SaveTabAs),

@@ -71,6 +71,16 @@ impl ResultsTableDelegate {
                 *cell = new_value.clone();
             }
 
+            // Typed back to what was loaded, the cell has no change left.
+            if original_value.as_ref() == Some(&new_value)
+                && !self.edit_state.is_expression(row, col)
+                && !self.edit_state.is_new_row(row)
+            {
+                self.edit_state.discard_cell_edit(row, col);
+                self.edit_state.editing_cell = None;
+                return Some(new_value);
+            }
+
             // Track the change for SQL generation (but not for new rows)
             // original_value is Option<Option<String>>, the outer Option is whether editing started
             if let (Some(original), Some(table_name)) = (&original_value, &self.table_name) {

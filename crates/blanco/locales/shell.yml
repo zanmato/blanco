@@ -39,6 +39,9 @@ shell:
     toggle_sidebar:
       en: "Toggle Sidebar"
       sv: "Visa eller dölj sidopanel"
+    toggle_row_detail:
+      en: "Toggle Row Detail"
+      sv: "Visa eller dölj raddetaljer"
   tabs:
     script_title:
       en: "%{name} script"

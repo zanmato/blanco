@@ -381,6 +381,18 @@ impl CellEditState {
         self.changes.push(change);
     }
 
+    /// Forget a cell's pending edit, for when it holds its loaded value again.
+    pub fn discard_cell_edit(&mut self, row: usize, col: usize) {
+        self.changes.retain(|change| {
+            change.change_type != ChangeType::UpdateCell
+                || change.row_index != row
+                || change.column_index != Some(col)
+        });
+        self.edited_values.remove(&(row, col));
+        self.original_values.remove(&(row, col));
+        self.expression_cells.remove(&(row, col));
+    }
+
     pub fn clear_changes(&mut self) {
         self.changes.clear();
         self.edited_values.clear();

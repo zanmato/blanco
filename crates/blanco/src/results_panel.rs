@@ -61,6 +61,9 @@ mod key_value_editor;
 #[cfg(test)]
 mod multi_schema_test;
 mod results_table_delegate;
+mod row_detail;
+#[cfg(test)]
+mod row_detail_test;
 mod row_ops;
 mod server_filter;
 #[cfg(test)]
@@ -81,6 +84,7 @@ pub enum ResultsPanelEvent {
 impl gpui::EventEmitter<ResultsPanelEvent> for ResultsPanel {}
 pub use column_layout::ColumnLayouts;
 pub use results_table_delegate::{ColumnLayout, ResultsTableDelegate};
+pub use row_detail::{ROW_DETAIL_CONTEXT, ROW_DETAIL_WIDTH, RowDetailPanel};
 
 // Response structure for table operations
 #[derive(Debug, Clone)]
@@ -181,6 +185,8 @@ pub struct ResultsPanel {
     /// A view to apply to the next result: the linked panel's, or the one a
     /// restored tab had.
     pending_view: Option<crate::editor::dashboard::PanelView>,
+    /// The window's row detail sidebar shows this panel's rows.
+    row_detail_shown: bool,
     _subscriptions: Vec<Subscription>, // Store subscriptions to prevent them from being dropped
 }
 
@@ -232,6 +238,7 @@ impl ResultsPanel {
             column_search,
             dashboard_link: None,
             pending_view: None,
+            row_detail_shown: false,
             _subscriptions: vec![
                 column_search_subscription,
                 // The row number setting applies to open grids at once.
@@ -1075,8 +1082,6 @@ impl ResultsPanel {
         cx: &mut Context<Self>,
     ) -> Option<String> {
         let mut committed_value = None;
-        let mut old_value: Option<String> = None;
-        let mut table_name = None;
 
         self.table_state.update(cx, |state, cx| {
             let delegate = state.delegate_mut();
@@ -1086,69 +1091,10 @@ impl ResultsPanel {
                 return;
             }
 
-            old_value = delegate
-                .rows
-                .get(row)
-                .and_then(|r| r.get(col))
-                .and_then(|v| v.clone());
-            table_name = delegate.table_name.clone();
-
-            delegate.update_cell_value(row, col, Some(new_value.clone()));
+            // The delegate tracks the change against the loaded value, and may
+            // complete the text, as with a geometry's SRID.
+            delegate.update_cell_value(row, col, Some(new_value));
             committed_value = delegate.commit_cell_edit(row, col).and_then(|v| v);
-            // The delegate may complete the text, as with a geometry's SRID.
-            let new_value = committed_value.clone().unwrap_or_else(|| new_value.clone());
-
-            if let (Some(old_val), Some(tbl_name)) = (&old_value, &table_name)
-                && old_val != &new_value
-                && !delegate.edit_state.is_new_row(row)
-            {
-                let primary_key_values: Vec<(String, Option<String>)> = delegate
-                    .primary_key_column_names()
-                    .into_iter()
-                    .filter_map(|pk_name: &str| {
-                        let full_index = delegate
-                            .columns
-                            .iter()
-                            .position(|c| c.name.as_str() == pk_name)?;
-                        let value = if full_index == col {
-                            delegate
-                                .edit_state
-                                .original_values
-                                .get(&(row, col))
-                                .and_then(|v| v.clone())
-                        } else {
-                            delegate
-                                .rows
-                                .get(row)
-                                .and_then(|r| r.get(full_index))
-                                .and_then(|v| v.clone())
-                        };
-                        Some((pk_name.to_string(), value))
-                    })
-                    .collect();
-
-                let all_present = primary_key_values
-                    .iter()
-                    .all(|(_, v): &(String, Option<String>)| v.is_some());
-                if !all_present {
-                    tracing::warn!(
-                        "Skipping change: missing primary key value(s) for row {}",
-                        row
-                    );
-                } else {
-                    let change = TableChange::new(
-                        ChangeType::UpdateCell,
-                        tbl_name.clone(),
-                        row,
-                        Some(col),
-                        Some(old_val.clone()),
-                        Some(new_value),
-                        primary_key_values,
-                        None,
-                    );
-                    delegate.edit_state.add_change(change);
-                }
-            }
 
             delegate.edit_state.stop_editing();
             state.refresh(cx);
@@ -1463,6 +1409,7 @@ impl ResultsPanel {
             .is_some_and(|t| t.key_inspector.is_some());
         let is_table = matches!(active_view_mode, ResultViewMode::Table);
         let is_plan = matches!(active_view_mode, ResultViewMode::Plan);
+        let row_detail_open = self.row_detail_shown;
         let has_plan = self
             .result_tabs
             .get(active)
@@ -1556,6 +1503,26 @@ impl ResultsPanel {
                         .flex_shrink_0()
                         .gap_1()
                         .px_2()
+                        .when(!is_plan && is_table, |this| {
+                            this.child(
+                                Button::new("toggle-row-detail")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::PanelRight)
+                                    .selected(row_detail_open)
+                                    .tooltip_with_action(
+                                        t!("menu.row_detail"),
+                                        &crate::app::ToggleRowDetail,
+                                        None,
+                                    )
+                                    .on_click(|_, window, cx| {
+                                        window.dispatch_action(
+                                            Box::new(crate::app::ToggleRowDetail),
+                                            cx,
+                                        );
+                                    }),
+                            )
+                        })
                         .when(is_table, |this| this.child(self.render_column_menu(cx)))
                         .when(self.db_type.supports_sql(), |this| {
                             this.child(self.render_dashboard_menu(cx))

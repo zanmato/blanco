@@ -123,3 +123,6 @@ menu:
   reset_editor_font_size:
     en: Reset Editor Font Size
     sv: Återställ textstorleken i redigeraren
+  row_detail:
+    en: Row Detail
+    sv: Raddetaljer

@@ -870,6 +870,45 @@ mod tests {
         }
     }
 
+    /// Editing a value and then typing it back leaves no change behind, and
+    /// each change keeps the loaded value as its old value whatever edits
+    /// came between, which is what a rollback restores.
+    #[test]
+    fn test_edit_typed_back_to_the_loaded_value_is_no_change() {
+        let mut delegate = ResultsTableDelegate {
+            table_name: Some("test_table".to_string()),
+            table_columns: vec![
+                column_info("id", true, None),
+                column_info("name", false, None),
+            ],
+            columns: vec![
+                Column::new("id".to_string(), "id".to_string()),
+                Column::new("name".to_string(), "name".to_string()),
+            ],
+            rows: vec![vec![Some("1".to_string()), Some("abc".to_string())]],
+            ..Default::default()
+        };
+        let edit = |delegate: &mut ResultsTableDelegate, text: &str| {
+            delegate.start_editing_cell(0, 1);
+            delegate.update_cell_value(0, 1, Some(text.to_string()));
+            delegate.commit_cell_edit(0, 1);
+        };
+
+        edit(&mut delegate, "abc1");
+        edit(&mut delegate, "abc12");
+        assert_eq!(delegate.edit_state.changes.len(), 1);
+        assert_eq!(
+            delegate.edit_state.changes[0].old_value,
+            Some("abc".to_string())
+        );
+
+        edit(&mut delegate, "abc");
+        assert!(delegate.edit_state.changes.is_empty());
+        assert!(!delegate.edit_state.is_edited(0, 1));
+        assert!(delegate.create_change_operations().is_empty());
+        assert_eq!(delegate.rows[0][1].as_deref(), Some("abc"));
+    }
+
     fn column_info(name: &str, is_primary_key: bool, default_value: Option<&str>) -> ColumnInfo {
         ColumnInfo {
             name: name.to_string(),

@@ -123,6 +123,9 @@ actions!(
         ClearCompareSelection,
         NewDashboard,
         UpdateDashboardPanel,
+        ToggleRowDetail,
+        RowDetailNextRow,
+        RowDetailPreviousRow,
     ]
 );
 
@@ -509,6 +512,8 @@ pub struct BlancoApp {
     open_tabs_panel: Entity<OpenTabsPanel>,
     dashboards_panel: Entity<crate::dashboards_panel::DashboardsPanel>,
     editor_panel: Entity<EditorPanel>,
+    /// The right sidebar showing the active query tab's selected row.
+    row_detail: Entity<crate::results_panel::RowDetailPanel>,
     /// The object last selected in the sidebar for the active tab, so the
     /// sidebar is only moved when the active tab shows something else.
     revealed_target: Option<crate::connections::RevealTarget>,
@@ -563,6 +568,7 @@ impl BlancoApp {
             });
         }
         let open_tabs_panel = cx.new(|cx| OpenTabsPanel::new(editor_panel.clone(), cx));
+        let row_detail = cx.new(|_| crate::results_panel::RowDetailPanel::new(&editor_panel));
         let dashboards_panel = cx.new(|cx| {
             crate::dashboards_panel::DashboardsPanel::new(editor_panel.clone(), window, cx)
         });
@@ -581,6 +587,8 @@ impl BlancoApp {
             cx,
         );
         subscriptions.push(Self::wire_window_activation(saved.id, window, cx));
+        // The row detail sidebar opens and closes from its own buttons too.
+        subscriptions.push(cx.observe(&row_detail, |_, _, cx| cx.notify()));
         // The app menu bar copies the menus when it is made, so it takes
         // them again in the new language.
         subscriptions.push(
@@ -607,6 +615,7 @@ impl BlancoApp {
             open_tabs_panel,
             dashboards_panel,
             editor_panel,
+            row_detail,
             revealed_target: None,
             command_palette,
             sidebar_collapsed: false,
@@ -1608,7 +1617,8 @@ impl BlancoApp {
                             .items_center()
                             .gap_x_2()
                             .children(self.render_update_button(cx))
-                            .child(self.render_sidebar_toggle(cx)),
+                            .child(self.render_sidebar_toggle(cx))
+                            .child(self.render_row_detail_toggle(cx)),
                     ),
             )
     }
@@ -1746,6 +1756,21 @@ impl BlancoApp {
             })
     }
 
+    fn render_row_detail_toggle(&self, cx: &Context<Self>) -> impl IntoElement {
+        Button::new("toggle-row-detail-sidebar")
+            .ghost()
+            .small()
+            .icon(if self.row_detail.read(cx).is_open() {
+                Icon::new(IconName::PanelRightClose).size_4()
+            } else {
+                Icon::new(IconName::PanelRightOpen).size_4()
+            })
+            .tooltip(SharedString::from(t!("shell.title_bar.toggle_row_detail")))
+            .on_click(|_, window, cx| {
+                window.dispatch_action(Box::new(ToggleRowDetail), cx);
+            })
+    }
+
     /// The icon rail on the left edge of the sidebar: one button per
     /// [`SidebarTab`] at the top and a settings shortcut pinned to the bottom.
     /// It sits outside the resizable group so that collapsing the sidebar
@@ -1854,6 +1879,33 @@ impl BlancoApp {
                         ),
                 ),
             )
+    }
+
+    /// The right sidebar card with the row detail panel, kept in the tree
+    /// while closed so the group's state retains its width.
+    fn render_row_detail_panel(&self, cx: &Context<Self>) -> ResizablePanel {
+        resizable_panel()
+            .visible(self.row_detail.read(cx).is_open())
+            .size(px(crate::results_panel::ROW_DETAIL_WIDTH))
+            .size_range(px(280.)..px(720.))
+            .flex_none()
+            .child(
+                div().size_full().pl(PANEL_GAP / 2.).child(
+                    div()
+                        .size_full()
+                        .overflow_hidden()
+                        .bg(cx.theme().sidebar)
+                        .rounded(PANEL_RADIUS)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .child(self.row_detail.clone()),
+                ),
+            )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn row_detail(&self) -> &Entity<crate::results_panel::RowDetailPanel> {
+        &self.row_detail
     }
 
     /// Rail click: switch to `tab` and make sure the sidebar is open, or
@@ -3033,6 +3085,17 @@ impl BlancoApp {
         });
     }
 
+    fn on_toggle_row_detail(
+        &mut self,
+        _: &ToggleRowDetail,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.row_detail
+            .update(cx, |row_detail, cx| row_detail.toggle(window, cx));
+        cx.notify();
+    }
+
     fn on_rollback_changes(
         &mut self,
         _: &RollbackChanges,
@@ -3219,6 +3282,7 @@ impl Focusable for BlancoApp {
 
 impl Render for BlancoApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let row_detail_open = self.row_detail.read(cx).is_open();
         div()
             .track_focus(&self.focus_handle)
             .key_context("BlancoApp")
@@ -3254,6 +3318,7 @@ impl Render for BlancoApp {
             .on_action(cx.listener(Self::on_new_connection_modal))
             .on_action(cx.listener(Self::on_new_snippet))
             .on_action(cx.listener(Self::on_commit_changes))
+            .on_action(cx.listener(Self::on_toggle_row_detail))
             .on_action(cx.listener(Self::on_rollback_changes))
             .on_action(cx.listener(Self::on_rename_tab))
             .on_action(cx.listener(Self::on_open_snippet_editor))
@@ -3451,6 +3516,7 @@ impl Render for BlancoApp {
                                             .when(!self.sidebar_collapsed, |this| {
                                                 this.pl(PANEL_GAP / 2.)
                                             })
+                                            .when(row_detail_open, |this| this.pr(PANEL_GAP / 2.))
                                             .child(
                                                 div()
                                                     .flex()
@@ -3474,7 +3540,8 @@ impl Render for BlancoApp {
                                                     .child(self.editor_panel.clone()),
                                             ),
                                     ),
-                                ),
+                                )
+                                .child(self.render_row_detail_panel(cx)),
                         ),
                     ),
             )
@@ -3513,6 +3580,18 @@ pub(crate) fn init_menus(cx: &mut App) {
         gpui::KeyBinding::new("f2", StartCellEdit, Some("DataTable")),
         gpui::KeyBinding::new("tab", EditNextCell, Some("CellEditor")),
         gpui::KeyBinding::new("shift-tab", EditPrevCell, Some("CellEditor")),
+        // The row detail panel's fields are text areas, which leave alt-up
+        // and alt-down unbound.
+        gpui::KeyBinding::new(
+            "alt-down",
+            RowDetailNextRow,
+            Some(crate::results_panel::ROW_DETAIL_CONTEXT),
+        ),
+        gpui::KeyBinding::new(
+            "alt-up",
+            RowDetailPreviousRow,
+            Some(crate::results_panel::ROW_DETAIL_CONTEXT),
+        ),
         crate::keybindings::host_key_binding(
             "secondary-r",
             ToggleCellExpression,
@@ -3689,6 +3768,8 @@ fn build_menu() -> Vec<Menu> {
                 MenuItem::action(t!("menu.increase_editor_font_size"), IncreaseEditorFontSize),
                 MenuItem::action(t!("menu.decrease_editor_font_size"), DecreaseEditorFontSize),
                 MenuItem::action(t!("menu.reset_editor_font_size"), ResetEditorFontSize),
+                MenuItem::separator(),
+                MenuItem::action(t!("menu.row_detail"), ToggleRowDetail),
             ],
             disabled: false,
         },

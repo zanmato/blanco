@@ -27,6 +27,14 @@ All notable changes to this project will be documented in this file.
   the command palette and can be rebound in the keybindings settings
 - A statement an agent asks to run can be declined with a reason, which
   the agent is told
+- A row detail sidebar along the right of the window shows the selected
+  row of the active tab's results as a form, one field per column with its
+  type, long text wrapped across lines and JSON in a code editor. What is
+  typed there becomes a pending edit at once, as the grid's edits show there,
+  and values deferred as previews are loaded in full before they can be
+  edited. Toggle it with Cmd/Ctrl+Shift+D, the button in the title bar or the
+  results tab strip, or View, Row Detail. Alt+Up and Alt+Down move between
+  rows without leaving the field
 
 ### Changes
 
@@ -60,6 +68,9 @@ All notable changes to this project will be documented in this file.
 
 ### Fixes
 
+- A cell edited and then typed back to its loaded value no longer counts as
+  a change or lands in the UPDATE, and Rollback after several edits of a
+  cell restores its loaded value rather than an edit in between
 - Shift clicking rows after Select All and a click on a cell selected every
   row again
 - Copy As and Export As used rows selected earlier instead of the selected

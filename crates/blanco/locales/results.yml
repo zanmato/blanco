@@ -597,6 +597,28 @@ results:
     load_failed:
       en: "Could not load the full value: %{error}"
       sv: "Kunde inte läsa in hela värdet: %{error}"
+  row_detail:
+    title:
+      en: "Row Detail"
+      sv: "Raddetaljer"
+    row_of:
+      en: "Row %{row} of %{count}"
+      sv: "Rad %{row} av %{count}"
+    previous_row:
+      en: "Previous Row"
+      sv: "Föregående rad"
+    next_row:
+      en: "Next Row"
+      sv: "Nästa rad"
+    no_row:
+      en: "Select a row to see its fields."
+      sv: "Markera en rad för att se dess fält."
+    no_results:
+      en: "Run a query to see a row's fields here."
+      sv: "Kör en fråga för att se en rads fält här."
+    loading_value:
+      en: "Loading the full value"
+      sv: "Läser in hela värdet"
   export:
     exported_one:
       en: "Exported 1 row to %{path}"
