@@ -362,7 +362,7 @@ impl RevealLoad {
             RevealLoad::Database {
                 connection_id,
                 database_name,
-            } => panel.load_database_children(connection_id, database_name, cx),
+            } => panel.load_database_children(connection_id, database_name, None, cx),
             RevealLoad::Schema {
                 connection_id,
                 database_name,
@@ -565,6 +565,48 @@ mod tests {
                         .expanded_connections
                         .contains(&connection_id)),
                     "the {db_type:?} connection is open"
+                );
+                if !open_default_schema {
+                    continue;
+                }
+
+                // A refresh lists the open database and schema again rather
+                // than leaving the database closed without children.
+                panel.update(&mut cx, |panel, cx| {
+                    panel.refresh_connection(connection_id, cx)
+                });
+                for _ in 0..200 {
+                    cx.run_until_parked();
+                    let done = panel.read_with(&cx, |panel, _| {
+                        panel.loaded_connections.contains(&connection_id)
+                            && expansion(panel) == Some((true, true))
+                    });
+                    if done {
+                        break;
+                    }
+                    cx.executor()
+                        .timer(std::time::Duration::from_millis(20))
+                        .await;
+                }
+                assert_eq!(
+                    panel.read_with(&cx, |panel, _| expansion(panel)),
+                    Some((true, true)),
+                    "{db_type:?} after a refresh"
+                );
+                let database_id = format!("database:{connection_id}:blanco");
+                let database_entry = panel.read_with(&cx, |panel, cx| {
+                    panel
+                        .tree_state
+                        .read(cx)
+                        .entries()
+                        .iter()
+                        .find(|entry| entry.item().id == database_id)
+                        .map(|entry| (entry.is_folder(), entry.is_expanded()))
+                });
+                assert_eq!(
+                    database_entry,
+                    Some((true, true)),
+                    "{db_type:?} database node after a refresh"
                 );
             }
         }

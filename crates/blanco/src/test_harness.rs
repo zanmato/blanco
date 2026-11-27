@@ -483,6 +483,9 @@ impl LiveServer {
     pub fn login(db_type: DatabaseType) -> (&'static str, &'static str, &'static str) {
         match db_type {
             DatabaseType::MsSql => ("sa", "Blanco_Passw0rd!", "master"),
+            // `requirepass` authenticates the default user. Tests keep to
+            // database 15.
+            DatabaseType::Redis => ("", "blanco", "15"),
             _ => ("blanco", "blanco", "blanco"),
         }
     }

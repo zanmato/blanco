@@ -9,9 +9,40 @@ All notable changes to this project will be documented in this file.
 - Blanco speaks Swedish. The Language setting in General picks English or
   Swedish, or follows the system, and a change applies at once, without a
   restart. Dialogs open at the time switch when they are next opened
+- Redis connections reach a Redis Cluster or a primary named by Sentinel,
+  and use TLS with a CA certificate, a client certificate and key, or
+  without verifying the server
+- Redis keys open in a key inspector that reads hashes, lists, sets, sorted
+  sets and streams a page at a time and edits them: fields, members,
+  elements and stream entries are added, changed and removed, and keys
+  renamed and deleted. Values compressed with gzip, zstd, lz4, snappy or
+  zlib, and JSON, MessagePack and JWT values, are shown decoded, and binary
+  values are edited as hex. On connections whose environment confirms
+  writes, each change is shown before it runs
+- The process list works on Redis: it lists the clients, stops a blocked
+  command and ends a client
+- TimescaleDB hypertables are listed under Tables with an icon of their own
+- Toggle Line Comment (⌘/ on macOS, Ctrl+/ elsewhere) comments or
+  uncomments the selected lines of an SQL tab in one undo step. It is in
+  the command palette and can be rebound in the keybindings settings
+- A statement an agent asks to run can be declined with a reason, which
+  the agent is told
 
 ### Changes
 
+- Redis query tabs read arguments as `redis-cli` does, escapes included,
+  lay out replies by command (`INFO`, `CLIENT LIST`, `SLOWLOG GET`, `SCAN`,
+  streams and more) and skip lines starting with `#`. Commands that never
+  end, such as `SUBSCRIBE` and `MONITOR`, are refused with a pointer to the
+  terminal, and a command is never sent twice after a dropped connection
+- The sidebar and key inspector no longer wait behind a blocking command
+  in a Redis query tab, and a `SELECT` made in the tab survives a reconnect
+- Redis key namespaces in the sidebar keep a Cluster hash tag
+  (`user:{tenant:42}:profile`) whole
+- The parameter form lists numbered placeholders by number, so `$3`
+  written before `$1` is still the third value
+- Compare shows the two values side by side with the counts of changed
+  lines and folds the unchanged ones away
 - Rows in a result grid are picked as in Finder: Shift selects the rows from
   the last clicked one, ⌘ on macOS and Ctrl elsewhere adds or removes a row,
   and both together add a range. Ctrl click on macOS no longer picks rows
@@ -31,6 +62,10 @@ All notable changes to this project will be documented in this file.
   cell's row
 - Partitioned Postgres tables showed a size of 0 B, now each level shows the
   total of the partitions below it
+- Refreshing a connection left an open database closed and empty, now it
+  is listed again with the schemas that were open
+- A statement from an agent whose request was cancelled could still be run
+  from its confirmation dialog, with nobody to read the result
 
 ## [0.1.6] - 2026-10-29
 

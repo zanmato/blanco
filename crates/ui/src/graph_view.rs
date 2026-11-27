@@ -1965,7 +1965,7 @@ fn build_rounded_path(
     radius: f32,
     width: Pixels,
     dashes: Option<&[Pixels; 2]>,
-) -> Option<gpui::Path<Pixels>> {
+) -> Option<gpui::Path> {
     if pts.len() < 2 {
         return None;
     }

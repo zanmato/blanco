@@ -38,8 +38,7 @@ use alacritty_terminal::tty;
 use anyhow::Context as _;
 use gpui::{
     App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, Hsla, Keystroke, Modifiers,
-    MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, ScrollEvent, Task, TouchPhase,
-    px,
+    MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, ScrollEvent, Task, TouchPhase, px,
 };
 use vte::ansi::{Color, CursorShape as EngineCursorShape, NamedColor};
 

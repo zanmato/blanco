@@ -249,86 +249,10 @@ pub struct QueryResult {
     pub table_columns: Option<Vec<ColumnInfo>>,
 }
 
-/// The Redis type of a key, as reported by the `TYPE` command.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RedisType {
-    String,
-    List,
-    Set,
-    Hash,
-    ZSet,
-    Stream,
-    None,
-}
-
-impl RedisType {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            RedisType::String => "string",
-            RedisType::List => "list",
-            RedisType::Set => "set",
-            RedisType::Hash => "hash",
-            RedisType::ZSet => "zset",
-            RedisType::Stream => "stream",
-            RedisType::None => "none",
-        }
-    }
-
-    pub fn from_type_reply(reply: &str) -> Self {
-        match reply {
-            "string" => RedisType::String,
-            "list" => RedisType::List,
-            "set" => RedisType::Set,
-            "hash" => RedisType::Hash,
-            "zset" => RedisType::ZSet,
-            "stream" => RedisType::Stream,
-            _ => RedisType::None,
-        }
-    }
-}
-
-/// The decoded value of a single Redis key, shaped per its type. Produced by the
-/// key inspector (`Connection::inspect_key`) and rendered by a dedicated
-/// key/value view rather than the tabular results table.
-#[derive(Debug, Clone, PartialEq)]
-pub enum RedisValue {
-    /// A simple string value (GET).
-    Str(String),
-    /// An ordered list (LRANGE).
-    List(Vec<String>),
-    /// A hash of field/value pairs (HGETALL).
-    Hash(Vec<(String, String)>),
-    /// An unordered set of members (SMEMBERS).
-    Set(Vec<String>),
-    /// A sorted set of member/score pairs (ZRANGE WITHSCORES).
-    ZSet(Vec<(String, f64)>),
-    /// A stream of entries: (id, [field/value pairs]) (XRANGE).
-    Stream(Vec<(String, Vec<(String, String)>)>),
-    /// The key does not exist.
-    None,
-}
-
-/// Inspection result for a single Redis key: its name, type, TTL, and decoded
-/// value. The TTL is in seconds; `None` means the key has no expiry (-1) or does
-/// not exist (-2).
-#[derive(Debug, Clone, PartialEq)]
-pub struct KeyValueResult {
-    pub key: String,
-    pub key_type: RedisType,
-    pub ttl: Option<i64>,
-    pub value: RedisValue,
-    /// The compression a string value was stored with (`gzip`, `zstd`,
-    /// `lz4`). The value shown is decompressed and cannot be edited.
-    pub compression: Option<String>,
-}
-
-/// One page of keys from a key/value store.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct KeyListing {
-    pub keys: Vec<String>,
-    /// More keys match than `keys` holds.
-    pub truncated: bool,
-}
+pub use crate::key_value::{
+    DecodedValue, KeyEdit, KeyListing, KeyValuePage, KeyValueResult, RedisBytes, RedisElement,
+    RedisType, RedisValue, StreamEntry,
+};
 
 /// A result produced by a backend, either a relational/tabular query result or a
 /// non-tabular key/value payload (Redis). The tabular variant is the common case
@@ -982,6 +906,15 @@ pub trait Connection: Send + Sync {
         Ok(ObjectComments::default())
     }
 
+    /// Return TimescaleDB hypertable names in a schema. Connections without
+    /// the extension return an empty set.
+    async fn get_hypertables(
+        &self,
+        _schema: Option<&str>,
+    ) -> Result<std::collections::HashSet<String>, anyhow::Error> {
+        Ok(std::collections::HashSet::new())
+    }
+
     /// Return the parent of every table in a schema that is a partition or an
     /// inheritance child of another table in the same schema, keyed by child
     /// name. Defaults to empty for backends without table inheritance.
@@ -1241,6 +1174,26 @@ pub trait Connection: Send + Sync {
     ) -> Result<KeyValueResult, anyhow::Error> {
         Err(anyhow::anyhow!(
             "inspect_key is not supported by this connection type"
+        ))
+    }
+
+    /// The page of `key`'s value that `page`, a [`KeyValueResult::next_page`]
+    /// or [`KeyValuePage::next_page`], points at.
+    async fn read_key_page(
+        &self,
+        _key: &str,
+        _key_type: RedisType,
+        _page: &str,
+    ) -> Result<KeyValuePage, anyhow::Error> {
+        Err(anyhow::anyhow!(
+            "read_key_page is not supported by this connection type"
+        ))
+    }
+
+    /// Change one key as the key inspector asks.
+    async fn apply_key_edit(&self, _key: &str, _edit: &KeyEdit) -> Result<(), anyhow::Error> {
+        Err(anyhow::anyhow!(
+            "apply_key_edit is not supported by this connection type"
         ))
     }
 }

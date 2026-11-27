@@ -26,3 +26,6 @@ brotli = "7"
 
 [dev-dependencies]
 tree-sitter = "0.26"
+
+[lints]
+workspace = true

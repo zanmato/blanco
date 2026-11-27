@@ -64,6 +64,33 @@ impl ConnectionSecretStore for NoSecretStore {
     }
 }
 
+/// How a Redis connection's servers are laid out.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum RedisTopology {
+    #[default]
+    Standalone,
+    /// A Redis Cluster, found from the host and port and any further seed
+    /// nodes (`host:port`).
+    Cluster {
+        #[serde(default)]
+        nodes: Vec<String>,
+    },
+    /// The primary that Sentinel names for `service_name`. The host and port
+    /// are a sentinel's, and `nodes` further sentinels.
+    Sentinel {
+        service_name: String,
+        #[serde(default)]
+        nodes: Vec<String>,
+    },
+}
+
+impl RedisTopology {
+    pub fn is_standalone(&self) -> bool {
+        matches!(self, RedisTopology::Standalone)
+    }
+}
+
 /// Connection configuration loaded from app database
 #[derive(Clone)]
 pub struct ConnectionConfig {
@@ -106,6 +133,8 @@ pub struct ConnectionConfig {
     pub ask_secrets: Vec<SecretKind>,
     /// The name a Redis connection gives itself with `CLIENT SETNAME`.
     pub client_name: Option<String>,
+    /// How a Redis connection's servers are laid out.
+    pub redis_topology: RedisTopology,
 }
 
 impl std::fmt::Debug for ConnectionConfig {
@@ -144,6 +173,7 @@ impl std::fmt::Debug for ConnectionConfig {
             .field("idle_timeout_minutes", &self.idle_timeout_minutes)
             .field("ask_secrets", &self.ask_secrets)
             .field("client_name", &self.client_name)
+            .field("redis_topology", &self.redis_topology)
             .finish()
     }
 }
@@ -200,6 +230,7 @@ impl ConnectionConfig {
             idle_timeout_minutes: None,
             ask_secrets: Vec::new(),
             client_name: None,
+            redis_topology: RedisTopology::Standalone,
         }
     }
 
@@ -241,6 +272,7 @@ impl ConnectionConfig {
             idle_timeout_minutes: None,
             ask_secrets: Vec::new(),
             client_name: None,
+            redis_topology: RedisTopology::Standalone,
         }
     }
 
@@ -318,6 +350,11 @@ impl ConnectionConfig {
 
     pub fn with_trust_server_certificate(mut self, trust: bool) -> Self {
         self.trust_server_certificate = trust;
+        self
+    }
+
+    pub fn with_redis_topology(mut self, redis_topology: RedisTopology) -> Self {
+        self.redis_topology = redis_topology;
         self
     }
 
@@ -605,46 +642,99 @@ impl ConnectionConfig {
 
                 conn_str
             }
-            DatabaseType::Redis => {
-                // redis://[:password@]host:port/db-number?client_name=…. The
-                // database name is a numeric DB index (e.g. "0"); default to 0
-                // when not numeric. client_name is Blanco's parameter, which
-                // the driver takes off and sends with CLIENT SETNAME.
-                let db_index = db_name.parse::<u8>().unwrap_or(0);
-                let client_name = self
-                    .client_name
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty())
-                    .unwrap_or("Blanco");
-                let client_name: String =
-                    url::form_urlencoded::byte_serialize(client_name.as_bytes()).collect();
-                let url = {
-                    let scheme = match self.ssl_mode.as_deref() {
-                        Some("disabled") | None => "redis",
-                        _ => "rediss",
-                    };
-                    if let Some(password) = &self.password {
-                        if password.is_empty() {
-                            format!("{}://{}:{}/{}", scheme, conn_host, conn_port, db_index)
-                        } else if self.username.is_empty() {
-                            format!(
-                                "{}://:{}@{}:{}/{}",
-                                scheme, password, conn_host, conn_port, db_index
-                            )
-                        } else {
-                            format!(
-                                "{}://{}:{}@{}:{}/{}",
-                                scheme, self.username, password, conn_host, conn_port, db_index
-                            )
-                        }
-                    } else {
-                        format!("{}://{}:{}/{}", scheme, conn_host, conn_port, db_index)
-                    }
-                };
-                format!("{url}?client_name={client_name}")
+            DatabaseType::Redis => self.redis_connection_string(db_name, conn_host, conn_port),
+        }
+    }
+
+    /// The URL the Redis driver reads (`redis::config`): fred's own scheme,
+    /// seed nodes and Sentinel service, with Blanco's client name and TLS
+    /// options as further parameters. The database is a numeric index,
+    /// 0 when it is not one.
+    fn redis_connection_string(&self, db_name: &str, conn_host: &str, conn_port: u16) -> String {
+        let uses_tls = self
+            .ssl_mode
+            .as_deref()
+            .is_some_and(|mode| !mode.is_empty() && !mode.eq_ignore_ascii_case("disabled"));
+        let scheme = match (&self.redis_topology, uses_tls) {
+            (RedisTopology::Standalone, false) => "redis",
+            (RedisTopology::Standalone, true) => "rediss",
+            (RedisTopology::Cluster { .. }, false) => "redis-cluster",
+            (RedisTopology::Cluster { .. }, true) => "rediss-cluster",
+            (RedisTopology::Sentinel { .. }, false) => "redis-sentinel",
+            (RedisTopology::Sentinel { .. }, true) => "rediss-sentinel",
+        };
+        let raw = format!("{scheme}://{conn_host}:{conn_port}");
+        let mut url = match url::Url::parse(&raw) {
+            Ok(url) => url,
+            Err(error) => {
+                tracing::warn!("Invalid Redis host {conn_host:?}: {error}");
+                return raw;
+            }
+        };
+        if !self.username.is_empty() && url.set_username(&self.username).is_err() {
+            tracing::warn!("Redis URL cannot carry a user name");
+        }
+        if let Some(password) = self.password.as_deref().filter(|p| !p.is_empty()) {
+            if url.set_password(Some(password)).is_err() {
+                tracing::warn!("Redis URL cannot carry a password");
             }
         }
+        url.set_path(&format!("/{}", db_name.parse::<u8>().unwrap_or(0)));
+        {
+            let mut query = url.query_pairs_mut();
+            match &self.redis_topology {
+                RedisTopology::Standalone => {}
+                RedisTopology::Cluster { nodes } => {
+                    for node in nodes
+                        .iter()
+                        .map(|node| node.trim())
+                        .filter(|node| !node.is_empty())
+                    {
+                        query.append_pair("node", node);
+                    }
+                }
+                RedisTopology::Sentinel {
+                    service_name,
+                    nodes,
+                } => {
+                    query.append_pair("sentinelServiceName", service_name.trim());
+                    for node in nodes
+                        .iter()
+                        .map(|node| node.trim())
+                        .filter(|node| !node.is_empty())
+                    {
+                        query.append_pair("node", node);
+                    }
+                }
+            }
+            let client_name = self
+                .client_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or("Blanco");
+            query.append_pair("client_name", client_name);
+            if uses_tls {
+                for (key, path) in [
+                    ("tls_ca", &self.ssl_ca_cert_path),
+                    ("tls_cert", &self.ssl_cert_path),
+                    ("tls_key", &self.ssl_key_path),
+                ] {
+                    if let Some(path) = path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+                        query.append_pair(key, path);
+                    }
+                }
+                if self.trust_server_certificate {
+                    query.append_pair("tls_verify", "false");
+                }
+                // Through an SSH tunnel the URL names the tunnel's local end,
+                // while the certificate names the server.
+                if conn_host != self.host {
+                    query.append_pair("tls_server_name", &self.host);
+                }
+            }
+        }
+        url.to_string()
     }
 
     /// Check if this connection requires SSH tunneling
@@ -726,6 +816,54 @@ mod tests {
         assert_eq!(
             named.connection_string(None, None, None),
             "redis://localhost:6379/2?client_name=report+worker"
+        );
+    }
+
+    #[test]
+    fn redis_urls_encode_credentials_and_carry_tls_and_topology() {
+        let config = ConnectionConfig::new(
+            1,
+            "cache".into(),
+            DatabaseType::Redis,
+            "cache.example.com".into(),
+            6380,
+            "0".into(),
+            "app".into(),
+            Some("p@ss/w:rd#1".into()),
+        )
+        .with_ssl_config(
+            Some("required".into()),
+            None,
+            None,
+            Some("/etc/ssl/ca.pem".into()),
+        )
+        .with_trust_server_certificate(true);
+        let url = config.connection_string(None, Some("127.0.0.1"), Some(40001));
+        assert_eq!(
+            url,
+            "rediss://app:p%40ss%2Fw%3Ard%231@127.0.0.1:40001/0?client_name=Blanco\
+             &tls_ca=%2Fetc%2Fssl%2Fca.pem&tls_verify=false&tls_server_name=cache.example.com"
+        );
+        let parsed = url::Url::parse(&url).unwrap();
+        assert_eq!(parsed.password(), Some("p%40ss%2Fw%3Ard%231"));
+
+        let cluster = config
+            .with_ssl_config(Some("disabled".into()), None, None, None)
+            .with_redis_topology(RedisTopology::Cluster {
+                nodes: vec!["node2:7001".into(), " ".into()],
+            });
+        assert_eq!(
+            cluster.connection_string(None, None, None),
+            "redis-cluster://app:p%40ss%2Fw%3Ard%231@cache.example.com:6380/0?node=node2%3A7001&client_name=Blanco"
+        );
+        let sentinel = cluster.with_redis_topology(RedisTopology::Sentinel {
+            service_name: "main".into(),
+            nodes: Vec::new(),
+        });
+        assert!(
+            sentinel
+                .connection_string(Some("3"), None, None)
+                .starts_with("redis-sentinel://app:p%40ss%2Fw%3Ard%231@cache.example.com:6380/3?sentinelServiceName=main&")
         );
     }
 

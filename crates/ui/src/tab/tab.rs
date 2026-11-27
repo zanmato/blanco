@@ -393,7 +393,7 @@ const CHROME_TOP_RADIUS: Pixels = px(4.);
 const CHROME_FOOT_W: Pixels = px(8.);
 const CHROME_FOOT_H: Pixels = px(8.);
 
-fn chrome_tab_fill_path(bounds: &Bounds<Pixels>) -> gpui::Path<Pixels> {
+fn chrome_tab_fill_path(bounds: &Bounds<Pixels>) -> gpui::Path {
     let x = bounds.origin.x;
     let y = bounds.origin.y;
     let w = bounds.size.width;
@@ -424,7 +424,7 @@ fn chrome_tab_fill_path(bounds: &Bounds<Pixels>) -> gpui::Path<Pixels> {
         .unwrap_or_else(|_| PathBuilder::fill().build().unwrap())
 }
 
-fn chrome_tab_border_path(bounds: &Bounds<Pixels>, include_left: bool) -> gpui::Path<Pixels> {
+fn chrome_tab_border_path(bounds: &Bounds<Pixels>, include_left: bool) -> gpui::Path {
     let x = bounds.origin.x + px(0.5);
     let y = bounds.origin.y + px(0.5);
     let w = bounds.size.width - px(1.);

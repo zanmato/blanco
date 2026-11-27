@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 /// Schema version stored in SQLite's `PRAGMA user_version`. Bump it and append
 /// a step to [`MIGRATIONS`] for every schema change.
-pub const SCHEMA_VERSION: i64 = 14;
+pub const SCHEMA_VERSION: i64 = 15;
 
 /// The complete schema for a fresh database, at [`SCHEMA_VERSION`]. Keep it in
 /// sync with the migrations: a database created from this must be identical
@@ -39,7 +39,8 @@ const BASELINE: &[&str] = &[
         ask_secrets TEXT,
         ssh_jump_hosts TEXT,
         open_default_schema INTEGER NOT NULL DEFAULT 1,
-        client_name TEXT
+        client_name TEXT,
+        redis_topology TEXT
     )
     "#,
     r#"
@@ -218,6 +219,7 @@ const MIGRATIONS: &[Migration] = &[
     |pool| Box::pin(migrate_v11_to_v12(pool)),
     |pool| Box::pin(migrate_v12_to_v13(pool)),
     |pool| Box::pin(migrate_v13_to_v14(pool)),
+    |pool| Box::pin(migrate_v14_to_v15(pool)),
 ];
 
 /// Columns that may be missing from an unversioned database, per table, in the
@@ -425,6 +427,13 @@ async fn migrate_v13_to_v14(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         .execute(&mut *transaction)
         .await?;
     transaction.commit().await
+}
+
+async fn migrate_v14_to_v15(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    sqlx::query("ALTER TABLE connections ADD COLUMN redis_topology TEXT")
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 async fn existing_columns(pool: &SqlitePool, table: &str) -> Result<Vec<String>, sqlx::Error> {

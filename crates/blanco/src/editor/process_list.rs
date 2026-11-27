@@ -454,7 +454,8 @@ pub enum SessionAction {
 
 /// Whether a statement's single result was `false`, as PostgreSQL's
 /// `pg_cancel_backend` and `pg_terminate_backend` report a session they
-/// could not signal.
+/// could not signal, and Redis's `CLIENT KILL ID` and `CLIENT UNBLOCK`
+/// with a count of 0.
 fn returned_false(result: &blanco_core::QueryResult) -> bool {
     matches!(
         result
@@ -462,7 +463,7 @@ fn returned_false(result: &blanco_core::QueryResult) -> bool {
             .first()
             .and_then(|row| row.first())
             .and_then(|cell| cell.as_deref()),
-        Some("f" | "false")
+        Some("f" | "false" | "0")
     )
 }
 

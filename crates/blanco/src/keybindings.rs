@@ -5,7 +5,7 @@ use crate::app::{
     FormatQuery, ImportTableData, IncreaseEditorFontSize, LowerCaseKeywords, NewQueryTab,
     NewWindow, OpenReferencedRow, OpenSettings, OpenTerminal, RefreshConnections, ReopenClosedTab,
     ResetEditorFontSize, RollbackChanges, RunQuery, SaveTab, SaveTabAs, ToggleCommandPalette,
-    ToggleFilterBar, ToggleResults, ToggleSidebar, UpperCaseKeywords,
+    ToggleFilterBar, ToggleLineComment, ToggleResults, ToggleSidebar, UpperCaseKeywords,
 };
 use crate::settings::Settings;
 use crate::snippets_panel::{DuplicateSnippet, RenameSnippet};
@@ -81,6 +81,12 @@ pub const CUSTOMIZABLE_BINDINGS: &[BindingDef] = &[
         group: "Query",
         default: "shift-alt-f",
         context: None,
+    },
+    BindingDef {
+        action: "ToggleLineComment",
+        group: "Editor",
+        default: "secondary-/",
+        context: Some("SqlEditor"),
     },
     BindingDef {
         action: "UpperCaseKeywords",
@@ -389,6 +395,7 @@ fn key_binding(
         "ExplainQuery" => Box::new(ExplainQuery),
         "ExplainAnalyzeQuery" => Box::new(ExplainAnalyzeQuery),
         "FormatQuery" => Box::new(FormatQuery),
+        "ToggleLineComment" => Box::new(ToggleLineComment),
         "UpperCaseKeywords" => Box::new(UpperCaseKeywords),
         "LowerCaseKeywords" => Box::new(LowerCaseKeywords),
         "ToggleCommandPalette" => Box::new(ToggleCommandPalette),
@@ -614,6 +621,40 @@ mod tests {
             .keybindings
             .insert("FormatQuery".to_string(), "cmd-shift-f".to_string());
         assert_eq!(effective_keystroke(&settings, "FormatQuery"), "cmd-shift-f");
+    }
+
+    #[gpui::test]
+    fn line_comment_shortcut_can_be_rebound_and_disabled(cx: &mut gpui::TestAppContext) {
+        let mut settings = Settings::default();
+        let action = "ToggleLineComment";
+        assert_eq!(effective_keystroke(&settings, action), "secondary-/");
+        settings
+            .keybindings
+            .insert(action.into(), "secondary-shift-7".into());
+        assert_eq!(effective_keystroke(&settings, action), "secondary-shift-7");
+        cx.update(|cx| {
+            assert!(
+                key_binding(
+                    action,
+                    &effective_keystroke(&settings, action),
+                    Some("SqlEditor"),
+                    cx
+                )
+                .is_some()
+            );
+        });
+        settings.keybindings.insert(action.into(), String::new());
+        cx.update(|cx| {
+            assert!(
+                key_binding(
+                    action,
+                    &effective_keystroke(&settings, action),
+                    Some("SqlEditor"),
+                    cx
+                )
+                .is_none()
+            );
+        });
     }
 
     #[test]

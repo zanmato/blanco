@@ -68,14 +68,16 @@ impl DateTimePicker {
                 let year = date.year();
                 let mut state = CalendarState::new(window, cx)
                     .year_range((year.min(today_year) - 50, year.max(today_year) + 51));
-                state.set_date(Date::Single(Some(date)), window, cx);
+                state.set_date(Date::Single(civil_date(date)), window, cx);
                 state
             })
         });
         let time_field = shape.has_time().then(|| {
             cx.new(|cx| {
                 let mut state = TimeFieldState::new(window, cx).precision(TimePrecision::Second);
-                state.set_time(TimePrecision::Second.truncate(time), window, cx);
+                if let Some(time) = civil_time(time) {
+                    state.set_time(TimePrecision::Second.truncate(time), window, cx);
+                }
                 state
             })
         });
@@ -106,12 +108,13 @@ impl DateTimePicker {
             .calendar
             .as_ref()
             .and_then(|calendar| calendar.read(cx).date().start())
+            .and_then(naive_date)
             .unwrap_or(self.fallback_date);
         let time = self
             .time_field
             .as_ref()
-            .map(|time_field| {
-                let edited = time_field.read(cx).time();
+            .and_then(|time_field| naive_time(time_field.read(cx).time()))
+            .map(|edited| {
                 self.original_time
                     .filter(|original| original.with_nanosecond(0) == Some(edited))
                     .unwrap_or(edited)
@@ -130,11 +133,13 @@ impl DateTimePicker {
     ) {
         if let Some(calendar) = &self.calendar {
             calendar.update(cx, |calendar, cx| {
-                calendar.set_date(Date::Single(Some(date)), window, cx)
+                calendar.set_date(Date::Single(civil_date(date)), window, cx)
             });
         }
         if let Some(time_field) = &self.time_field {
-            time_field.update(cx, |time_field, cx| time_field.set_time(time, window, cx));
+            if let Some(time) = civil_time(time) {
+                time_field.update(cx, |time_field, cx| time_field.set_time(time, window, cx));
+            }
         }
     }
 
@@ -155,6 +160,46 @@ impl DateTimePicker {
     fn cancel(&mut self, cx: &mut Context<Self>) {
         cx.emit(DateTimePickerEvent::Cancel);
     }
+}
+
+// Cell values are chrono's, while gpui-component's calendar and time field
+// work in jiff's civil types, so values cross over at the picker's edges.
+fn civil_date(date: NaiveDate) -> Option<jiff::civil::Date> {
+    jiff::civil::Date::new(
+        i16::try_from(date.year()).ok()?,
+        i8::try_from(date.month()).ok()?,
+        i8::try_from(date.day()).ok()?,
+    )
+    .ok()
+}
+
+fn naive_date(date: jiff::civil::Date) -> Option<NaiveDate> {
+    NaiveDate::from_ymd_opt(
+        i32::from(date.year()),
+        u32::try_from(date.month()).ok()?,
+        u32::try_from(date.day()).ok()?,
+    )
+}
+
+fn civil_time(time: NaiveTime) -> Option<jiff::civil::Time> {
+    // chrono writes a leap second as a nanosecond count past one second.
+    let nanosecond = time.nanosecond().min(999_999_999);
+    jiff::civil::Time::new(
+        i8::try_from(time.hour()).ok()?,
+        i8::try_from(time.minute()).ok()?,
+        i8::try_from(time.second()).ok()?,
+        i32::try_from(nanosecond).ok()?,
+    )
+    .ok()
+}
+
+fn naive_time(time: jiff::civil::Time) -> Option<NaiveTime> {
+    NaiveTime::from_hms_nano_opt(
+        u32::try_from(time.hour()).ok()?,
+        u32::try_from(time.minute()).ok()?,
+        u32::try_from(time.second()).ok()?,
+        u32::try_from(time.subsec_nanosecond()).ok()?,
+    )
 }
 
 impl Render for DateTimePicker {

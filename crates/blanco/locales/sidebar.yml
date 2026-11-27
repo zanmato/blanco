@@ -36,6 +36,9 @@ sidebar:
       en: "All environments"
       sv: "Alla miljöer"
   tree:
+    hypertable:
+      en: "TimescaleDB hypertable"
+      sv: "TimescaleDB-hypertabell"
     unsaved_connection:
       en: "%{name} (unsaved)"
       sv: "%{name} (osparad)"

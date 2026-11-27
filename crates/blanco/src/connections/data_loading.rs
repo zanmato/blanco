@@ -53,6 +53,7 @@ pub struct DatabaseTable {
     /// The table this table is a partition or inheritance child of, when that
     /// table is in the same schema. The tree nests it under that table.
     pub parent: Option<TableParent>,
+    pub is_hypertable: bool,
 }
 
 /// The stored comment for an item of `kind` named `name`.
@@ -146,6 +147,37 @@ impl DatabaseMetadata {
                 .filter_map(|schema| sizes.get(&schema.name).copied())
                 .reduce(|total, size| total + size);
         }
+    }
+}
+
+/// A database whose schemas were listed when its connection was refreshed,
+/// so the refresh lists them again instead of leaving it closed and empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ReopenedDatabase {
+    pub name: String,
+    pub expanded: bool,
+    /// The schemas that were open, to load and open again.
+    pub open_schemas: Vec<String>,
+}
+
+impl DatabaseMetadata {
+    /// The databases a refresh should list again, with the schemas that were
+    /// open in them.
+    pub(super) fn reopened_databases(&self) -> Vec<ReopenedDatabase> {
+        self.databases
+            .iter()
+            .filter(|database| !database.schemas.is_empty())
+            .map(|database| ReopenedDatabase {
+                name: database.name.clone(),
+                expanded: database.is_expanded,
+                open_schemas: database
+                    .schemas
+                    .iter()
+                    .filter(|schema| schema.is_expanded && !schema.tables.is_empty())
+                    .map(|schema| schema.name.clone())
+                    .collect(),
+            })
+            .collect()
     }
 }
 
@@ -325,6 +357,11 @@ impl ConnectionsPanel {
                             .get_object_comments(Some(schema_name))
                             .await
                             .unwrap_or_default();
+                        let hypertables = connection
+                            .get_hypertables(Some(schema_name))
+                            .await
+                            .log_err()
+                            .unwrap_or_default();
                         let parents = connection
                             .get_table_parents(Some(schema_name))
                             .await
@@ -350,6 +387,8 @@ impl ConnectionsPanel {
                                 };
                                 items.push(DatabaseTable {
                                     comment: item_comment(&comments, kind, &n),
+                                    is_hypertable: kind == DatabaseItemType::Table
+                                        && hypertables.contains(&n),
                                     name: n,
                                     _schema: Some(schema_name.clone()),
                                     item_type: kind,
@@ -425,6 +464,18 @@ impl ConnectionsPanel {
                             let item_id = format!("connection:{}", connection_id);
                             this.set_item_loading(&item_id, false, cx);
 
+                            let reopened = this
+                                .reopen_after_refresh
+                                .remove(&connection_id)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .filter(|reopened| {
+                                    metadata
+                                        .databases
+                                        .iter()
+                                        .any(|database| database.name == reopened.name)
+                                })
+                                .collect::<Vec<_>>();
                             this.database_metadata.insert(connection_id, metadata);
                             this.loaded_connections.insert(connection_id);
                             if load != ConnectionLoad::Background {
@@ -436,6 +487,20 @@ impl ConnectionsPanel {
                             this.update_tree_items(cx);
                             if let Some(namespace) = namespace {
                                 this.open_namespace(namespace, cx);
+                            }
+
+                            for database in reopened {
+                                this.set_item_loading(
+                                    &format!("database:{connection_id}:{}", database.name),
+                                    true,
+                                    cx,
+                                );
+                                this.load_database_children(
+                                    connection_id,
+                                    database.name.clone(),
+                                    Some(database),
+                                    cx,
+                                );
                             }
 
                             cx.notify();
@@ -514,6 +579,7 @@ impl ConnectionsPanel {
         &mut self,
         connection_id: i64,
         database_name: String,
+        reopened: Option<ReopenedDatabase>,
         cx: &mut Context<Self>,
     ) {
         let db_service = DatabaseService::global(cx).clone();
@@ -614,7 +680,35 @@ impl ConnectionsPanel {
                                             is_expanded: false,
                                         })
                                         .collect();
-                                    database.is_expanded = true; // Mark as expanded
+                                    database.is_expanded =
+                                        reopened.as_ref().is_none_or(|reopened| reopened.expanded);
+                                }
+
+                                if let Some(reopened) = reopened {
+                                    let listed: Vec<String> = metadata
+                                        .databases
+                                        .iter()
+                                        .find(|db| db.name == database_name)
+                                        .map(|database| {
+                                            database
+                                                .schemas
+                                                .iter()
+                                                .map(|schema| schema.name.clone())
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
+                                    for schema_name in reopened
+                                        .open_schemas
+                                        .into_iter()
+                                        .filter(|schema_name| listed.contains(schema_name))
+                                    {
+                                        this.load_schema_children(
+                                            connection_id,
+                                            database_name.clone(),
+                                            schema_name,
+                                            cx,
+                                        );
+                                    }
                                 }
 
                                 this.update_tree_items(cx);
@@ -680,6 +774,11 @@ impl ConnectionsPanel {
                         .await
                         .unwrap_or_default();
 
+                    let hypertables = connection
+                        .get_hypertables(Some(&schema_name))
+                        .await
+                        .log_err()
+                        .unwrap_or_default();
                     let parents = connection
                         .get_table_parents(Some(&schema_name))
                         .await
@@ -707,6 +806,8 @@ impl ConnectionsPanel {
                             };
                             items.push(DatabaseTable {
                                 comment: item_comment(&comments, kind, &n),
+                                    is_hypertable: kind == DatabaseItemType::Table
+                                        && hypertables.contains(&n),
                                 name: n,
                                 _schema: Some(schema_name.clone()),
                                 item_type: kind,

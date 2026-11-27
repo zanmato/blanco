@@ -4,7 +4,6 @@ extern crate rust_i18n;
 rust_i18n::i18n!("locales", fallback = "en");
 
 pub(crate) mod actions;
-pub mod diff_view;
 pub mod draggable_tree;
 pub mod graph_view;
 #[cfg(test)]
@@ -17,7 +16,6 @@ pub mod tab;
 pub mod table;
 pub mod tree;
 
-pub use diff_view::{DiffSource, DiffView};
 pub use graph_view::{GraphEdge, GraphModel, GraphNode, GraphNodeField, GraphView};
 pub use icon::IconName;
 pub use size_indicator::SizeIndicator;

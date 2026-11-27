@@ -1,15 +1,21 @@
 //! "Select for comparison" / "Compare with selected" on result cells and rows,
 //! opening a side by side diff dialog.
 
-use gpui::{AppContext as _, Context, ParentElement as _, SharedString, Styled as _, Window, px};
+use gpui::{
+    AppContext as _, Context, IntoElement, ParentElement as _, SharedString, Styled as _, Window,
+    div, px,
+};
 use gpui_component::{
-    WindowExt as _,
+    ActiveTheme as _, StyledExt as _, WindowExt as _,
     button::Button,
     dialog::{DialogClose, DialogFooter},
+    diff::{Diff, DiffFile, DiffMode, DiffParseError, DiffState},
+    h_flex,
+    notification::NotificationType,
 };
+use similar::TextDiff;
 
 use blanco_core::connection_trait::ColumnType;
-use blanco_ui::{DiffSource, DiffView};
 
 use crate::app::{
     ClearCompareSelection, CompareCellWithSelected, CompareRowWithSelected, SelectCellForCompare,
@@ -22,6 +28,103 @@ use super::{ResultsPanel, ResultsTableDelegate};
 pub enum CompareKind {
     Cell,
     Row,
+}
+
+/// One side of a comparison: the text to diff and how to present it.
+/// `language` is a registered highlighter language name (e.g. `"json"`), or
+/// `None` for plain text.
+pub struct DiffSource {
+    pub title: SharedString,
+    pub text: String,
+    pub language: Option<SharedString>,
+}
+
+/// The path the compared value goes by in its patch. The diff shows the two
+/// sources' titles in its header instead, since a title such as
+/// `meta (row 1)` is no path a patch can carry.
+const COMPARED_PATH: &str = "value";
+
+/// The comparison of `left` with `right` as one file for gpui-component's
+/// diff, which shows patches but does not compute them. Every line of both
+/// values goes into the patch, so the diff can reveal the unchanged lines it
+/// folds away.
+pub fn compare_file(left: &DiffSource, right: &DiffSource) -> Result<DiffFile, DiffParseError> {
+    // A missing trailing newline would otherwise make the last lines differ
+    // ("a\n" vs "a"), which is noise when comparing values.
+    let terminated = |text: &str| {
+        if text.is_empty() || text.ends_with('\n') {
+            text.to_string()
+        } else {
+            format!("{text}\n")
+        }
+    };
+    let (left_text, right_text) = (terminated(&left.text), terminated(&right.text));
+    let file = if left_text == right_text {
+        DiffFile::unchanged(COMPARED_PATH, &left_text)
+    } else {
+        let context = left_text.lines().count().max(right_text.lines().count());
+        let patch = TextDiff::from_lines(left_text.as_str(), right_text.as_str())
+            .unified_diff()
+            .context_radius(context)
+            .header(&format!("a/{COMPARED_PATH}"), &format!("b/{COMPARED_PATH}"))
+            .to_string();
+        DiffFile::parse(&patch)?
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| DiffFile::unchanged(COMPARED_PATH, &left_text))
+    };
+    let language = left.language.clone().or_else(|| right.language.clone());
+    Ok(match language {
+        Some(language) => file.with_language(language),
+        None => file,
+    })
+}
+
+/// The diff's file header: both sides' titles and the counts of changed lines.
+fn compare_header(
+    left_title: SharedString,
+    right_title: SharedString,
+    file: &DiffFile,
+    cx: &gpui::App,
+) -> impl IntoElement + use<> {
+    let title = |text: SharedString| div().min_w(px(0.)).truncate().child(text);
+    let changes = if file.additions() == 0 && file.deletions() == 0 {
+        div()
+            .text_color(cx.theme().muted_foreground)
+            .child(t!("results.compare.no_differences"))
+            .into_any_element()
+    } else {
+        h_flex()
+            .gap_2()
+            .font_family(cx.theme().mono_font_family.clone())
+            .child(
+                div()
+                    .text_color(cx.theme().success)
+                    .child(format!("+{}", file.additions())),
+            )
+            .child(
+                div()
+                    .text_color(cx.theme().danger)
+                    .child(format!("-{}", file.deletions())),
+            )
+            .into_any_element()
+    };
+    h_flex()
+        .flex_1()
+        .min_w(px(0.))
+        .gap_2()
+        .text_sm()
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w(px(0.))
+                .gap_2()
+                .font_semibold()
+                .child(title(left_title))
+                .child(div().text_color(cx.theme().muted_foreground).child("→"))
+                .child(title(right_title)),
+        )
+        .child(div().flex_shrink_0().text_xs().child(changes))
 }
 
 /// Snapshot of the first half of a comparison. Holding the text rather than a
@@ -261,20 +364,34 @@ impl ResultsPanel {
             tracing::warn!("Nothing to compare at the requested position");
             return;
         };
-        let left = DiffSource {
-            title: selection.source.title.clone(),
-            text: selection.source.text.clone(),
-            language: selection.source.language.clone(),
+        let left = &selection.source;
+        let file = match compare_file(left, &right) {
+            Ok(file) => file,
+            Err(error) => {
+                tracing::error!("The comparison's patch did not parse: {error}");
+                let message: SharedString =
+                    t!("results.compare.patch_failed", error = error.to_string()).into();
+                window.push_notification((NotificationType::Error, message), cx);
+                return;
+            }
         };
+        let (left_title, right_title) = (left.title.clone(), right.title);
 
-        let diff_view = cx.new(|cx| DiffView::new(left, right, cx));
-        self.last_diff_view = Some(diff_view.clone());
+        let diff = cx.new(|cx| DiffState::new([file], cx).with_mode(DiffMode::Split));
+        self.last_diff = Some(diff.clone());
         window.open_dialog(cx, move |dialog, _window, _cx| {
+            let (left_title, right_title) = (left_title.clone(), right_title.clone());
             dialog
                 .title(t!("results.compare.title"))
                 .w(px(1100.))
                 .h(px(700.))
-                .child(diff_view.clone())
+                .child(
+                    Diff::new(&diff)
+                        .render_header(move |file, _window, cx| {
+                            compare_header(left_title.clone(), right_title.clone(), file, cx)
+                        })
+                        .size_full(),
+                )
                 .footer(
                     DialogFooter::new().child(
                         DialogClose::new().child(
@@ -354,6 +471,31 @@ mod tests {
         let source = cell_compare_source(&delegate, 0, 0).expect("cell exists");
         assert_eq!(source.text, "NULL");
         assert!(source.language.is_none());
+    }
+
+    fn source(text: &str) -> DiffSource {
+        DiffSource {
+            title: "side".into(),
+            text: text.to_string(),
+            language: None,
+        }
+    }
+
+    #[test]
+    fn compare_file_counts_changed_lines_and_keeps_every_line() {
+        let file = compare_file(&source("a\nb\nc\nd"), &source("a\nB\nc\nd\ne"))
+            .expect("the patch parses");
+        assert_eq!(file.additions(), 2);
+        assert_eq!(file.deletions(), 1);
+        assert_eq!(file.path().as_ref(), COMPARED_PATH);
+    }
+
+    #[test]
+    fn compare_file_of_equal_values_has_no_changes() {
+        // Only the trailing newline differs, which is not a difference.
+        let file = compare_file(&source("same\nlines"), &source("same\nlines\n"))
+            .expect("the patch parses");
+        assert_eq!((file.additions(), file.deletions()), (0, 0));
     }
 
     fn delegate_null() -> ResultsTableDelegate {

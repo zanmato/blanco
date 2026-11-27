@@ -5,7 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{ConnectionData, EnvironmentType};
-use database::{DatabaseType, SecretKind};
+use database::{DatabaseType, RedisTopology, SecretKind};
 
 /// Identifies the document format, so a wrong file is refused clearly.
 const FORMAT: &str = "blanco-connections";
@@ -71,6 +71,9 @@ struct ExportedConnection {
     /// The name a Redis connection gives itself with `CLIENT SETNAME`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     client_name: Option<String>,
+    /// A Redis connection's Cluster or Sentinel layout.
+    #[serde(default, skip_serializing_if = "RedisTopology::is_standalone")]
+    redis_topology: RedisTopology,
 }
 
 fn default_true() -> bool {
@@ -111,6 +114,7 @@ impl From<&ConnectionData> for ExportedConnection {
                 .map(|kind| kind.key().to_string())
                 .collect(),
             client_name: connection.client_name.clone(),
+            redis_topology: connection.redis_topology.clone(),
         }
     }
 }
@@ -149,6 +153,7 @@ impl ExportedConnection {
         connection.only_configured_database = self.only_configured_database;
         connection.open_default_schema = self.open_default_schema;
         connection.client_name = self.client_name;
+        connection.redis_topology = self.redis_topology;
         // A name this build does not know is skipped rather than refused.
         connection.ask_secrets = self
             .ask_on_connect

@@ -155,6 +155,9 @@ pub struct ConnectionsPanel {
     // re-materializing children on expand/collapse) always produces the same
     // colors, instead of being patched onto the flattened entries afterwards.
     connected_databases: std::collections::HashMap<i64, std::collections::HashSet<String>>,
+    /// The databases and schemas a refresh in progress opens again once the
+    /// connection's databases are listed, keyed by connection id.
+    reopen_after_refresh: std::collections::HashMap<i64, Vec<data_loading::ReopenedDatabase>>,
     initial_load_completed: bool,
     /// Show only connections with this environment tag.
     tag_filter: Option<EnvironmentType>,
@@ -353,6 +356,7 @@ impl ConnectionsPanel {
             expanded_tables,
             key_filters: std::collections::HashMap::new(),
             connected_databases,
+            reopen_after_refresh: std::collections::HashMap::new(),
             initial_load_completed: false,
             tag_filter: None,
         };
@@ -636,7 +640,12 @@ impl ConnectionsPanel {
                             tracing::debug!("Loading schemas for database: {}", database_name);
                             // Set loading state before starting async operation
                             self.set_item_loading(item_id, true, cx);
-                            self.load_database_children(connection_id, database_name.clone(), cx);
+                            self.load_database_children(
+                                connection_id,
+                                database_name.clone(),
+                                None,
+                                cx,
+                            );
                         }
                     }
                 }
@@ -1009,7 +1018,10 @@ impl ConnectionsPanel {
 
         self.set_item_loading(&format!("connection:{}", connection_id), true, cx);
         self.loaded_connections.remove(&connection_id);
-        self.database_metadata.remove(&connection_id);
+        if let Some(metadata) = self.database_metadata.remove(&connection_id) {
+            self.reopen_after_refresh
+                .insert(connection_id, metadata.reopened_databases());
+        }
         self.update_tree_items(cx);
         cx.notify();
 
@@ -1053,6 +1065,7 @@ impl ConnectionsPanel {
         self.expanded_connections.remove(&connection_id);
         self.database_metadata.remove(&connection_id);
         self.connected_databases.remove(&connection_id);
+        self.reopen_after_refresh.remove(&connection_id);
     }
 
     /// Disconnect a specific database within a connection

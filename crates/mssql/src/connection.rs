@@ -1366,7 +1366,7 @@ impl Connection for MssqlConnection {
                 };
                 functions.push(FunctionSignatureInfo {
                     schema: Some(schema_name.to_string()),
-                    name: name.clone(),
+                    name,
                     parameters: Vec::new(),
                     return_type,
                     comment: None,

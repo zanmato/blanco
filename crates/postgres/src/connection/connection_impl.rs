@@ -509,6 +509,36 @@ impl Connection for PostgresConnection {
         Ok(comments)
     }
 
+    async fn get_hypertables(
+        &self,
+        schema: Option<&str>,
+    ) -> Result<std::collections::HashSet<String>> {
+        if self.database_type != blanco_core::DatabaseType::PostgreSQL {
+            return Ok(std::collections::HashSet::new());
+        }
+        // The view cannot be referenced in the same statement as the check:
+        // PostgreSQL resolves it before evaluating WHERE, even without TimescaleDB.
+        let extension = self
+            .execute_query(
+                "SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'timescaledb'",
+                self.initial_database.as_deref(),
+                None,
+            )
+            .await?;
+        if extension.rows.is_empty() {
+            return Ok(std::collections::HashSet::new());
+        }
+        Ok(self
+            .list_schema_names(
+                "SELECT hypertable_name FROM timescaledb_information.hypertables \
+                 WHERE hypertable_schema = $1 ORDER BY hypertable_name",
+                schema,
+            )
+            .await?
+            .into_iter()
+            .collect())
+    }
+
     async fn get_table_parents(
         &self,
         schema: Option<&str>,

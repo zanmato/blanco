@@ -21,6 +21,7 @@ pub mod dialect;
 pub mod explain_plan;
 pub mod geometry;
 pub mod hstore;
+pub mod key_value;
 pub mod password_mask;
 pub mod statement_stream;
 pub mod table_extractor;
@@ -36,6 +37,9 @@ pub use connection_trait::{
     RedisType, RedisValue, ResultPayload, SchemaColumn, SchemaForeignKey, SchemaTableColumns,
     StatementTimer, TableInfo, TableMetadata, TableParent, TableSchemaInfo, WriteOperation,
     sizes_from_rows,
+};
+pub use key_value::{
+    DecodedValue, KeyEdit, KeyValuePage, RedisBytes, RedisElement, StreamEntry, quote_argument,
 };
 
 pub use connection_context::{

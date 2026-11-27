@@ -41,6 +41,7 @@ pub struct ParameterInput {
     pub label: String,            // e.g., "$1" or ":user_id"
     pub byte_offsets: Vec<usize>, // All byte offsets where this parameter appears (sorted descending for replacement)
     pub byte_length: usize,       // Length in bytes of the parameter text
+    position: Option<usize>,
     pub input: Entity<InputState>,
     pub empty_string: bool,
 }
@@ -83,6 +84,10 @@ impl ParameterForm {
                 }
             };
 
+            let position = match param.style {
+                ParameterStyle::Positional(n) => Some(n),
+                ParameterStyle::Named(_) => None,
+            };
             let byte_offset = param.byte_offset;
             let byte_length = param.raw_text.len();
 
@@ -105,6 +110,7 @@ impl ParameterForm {
                         label,
                         byte_offsets: vec![byte_offset],
                         byte_length,
+                        position,
                         input,
                         empty_string: initial.empty_string,
                     },
@@ -112,9 +118,16 @@ impl ParameterForm {
             }
         }
 
-        // Convert map to vec and sort by first offset (ascending for display)
+        // Numbered placeholders are listed by number, as `$3` written before
+        // `$1` is still the third value. Named ones keep the order they appear in.
         let mut param_inputs: Vec<ParameterInput> = param_map.into_values().collect();
-        param_inputs.sort_by_key(|p| p.byte_offsets[0]);
+        param_inputs.sort_by_key(|param| {
+            (
+                param.position.is_none(),
+                param.position,
+                param.byte_offsets.first().copied(),
+            )
+        });
 
         // The empty string toggle only applies to an empty field, so it is
         // enabled or disabled as the text changes.
@@ -165,6 +178,14 @@ impl ParameterForm {
             });
         }
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub fn labels(&self) -> Vec<&str> {
+        self.parameters
+            .iter()
+            .map(|param| param.label.as_str())
+            .collect()
     }
 
     pub fn get_substituted_query(&self, cx: &App) -> String {

@@ -46,8 +46,8 @@ tree-sitter-sql-polyglot = { git = "https://github.com/zanmato/Tree-sitter-sql-p
 # `gpui-fast` feature, so these must name the same gpui-fast packages or cargo
 # builds two copies of gpui. Keep the version requirement in step with the one
 # in gpui-component's workspace Cargo.toml.
-gpui = { package = "gpui-fast", version = "0.1.14" }
-gpui_platform = { package = "gpui-fast-platform", version = "0.1.14", features = [
+gpui = { package = "gpui-fast", version = "0.1.19" }
+gpui_platform = { package = "gpui-fast-platform", version = "0.1.19", features = [
     "font-kit",
     "x11",
     "wayland",
@@ -70,9 +70,11 @@ smallvec = "1"
 anyhow = { version = "1", features = ["backtrace"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1"
-similar = { version = "2", features = ["inline", "unicode"] }
+similar = "2"
 uuid = { version = "1.0", features = ["v4"] }
 chrono = "0.4"
+# The calendar and time field of gpui-component take jiff's civil dates and times.
+jiff = "1.0"
 tracing = "0.1.40"
 tracing-subscriber = { version = "0.3.22", features = ["env-filter"] }
 async-trait = "0.1"
@@ -158,9 +160,9 @@ opt-level = 3
 inherits = "release"
 debug = true
 
-# To develop against a local gpui-component clone next to this repository, uncomment:
+# To develop against a local gpui-component clone beside this checkout's folder, uncomment:
 # [patch."https://github.com/zanmato/gpui-component"]
-# gpui-base = { path = "../gpui-component/crates/base" }
-# gpui-component = { path = "../gpui-component/crates/component" }
-# gpui-component-macros = { path = "../gpui-component/crates/component-macros" }
-# gpui-kit-assets = { path = "../gpui-component/crates/assets" }
+# gpui-base = { path = "../../gpui-component/crates/base" }
+# gpui-component = { path = "../../gpui-component/crates/component" }
+# gpui-component-macros = { path = "../../gpui-component/crates/component-macros" }
+# gpui-kit-assets = { path = "../../gpui-component/crates/assets" }

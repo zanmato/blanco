@@ -14,6 +14,57 @@ Grammar fixes go to the fork with a corpus test in each dialect they touch, then
 
 The in-tree `crates/tree-sitter-redis` grammar highlights the editor when the active connection is a Redis (non-SQL) backend. We author it and commit its parser the same way the fork does: `crates/tree-sitter-redis/scripts/generate-parser.sh` runs `tree-sitter generate` and writes `src/parser.c.br` and `src/node-types.json.br`, which its build script inflates. Regenerate it after changing `grammar.js`, with the CLI release the fork uses (0.26.3) so both share a parser ABI. The command/subcommand catalog is codegenned from a live server (`COMMAND LIST` / `COMMAND DOCS`) into two committed artifacts: `grammar/keywords.js` (consumed by the grammar) and `bindings/rust/commands.rs` (exposed as `tree_sitter_redis::commands` + `tree_sitter_redis::subcommands_for`, consumed by the editor's Redis completion provider so highlighting and completion share one command set). Regenerate both after a Redis upgrade with `python3 crates/tree-sitter-redis/scripts/extract-redis-commands.py` (defaults to the docker-compose dev server on `127.0.0.1:6400`). The editor language is chosen per connection by `DatabaseType::editor_language()` (a SQL grammar's name, or `"redis"`). The Redis grammar is registered at startup in `main.rs` (`redis_syntax::register_language`). Redis tabs get `redis_completion::RedisCompletionProvider` (command/subcommand completion) instead of the SQL completion/selection-range/linting machinery, which is gated behind `supports_sql()`.
 
+## Redis
+
+`crates/redis` drives Redis through fred, built with rustls on ring (the
+provider the workspace already builds) and `sentinel-auth`. Its URL is
+fred's own (`redis`, `rediss`, `redis-cluster`, `redis-sentinel` and their
+TLS forms, `node=`, `sentinelServiceName=`) plus Blanco's parameters, which
+`redis::config` takes off first: `client_name`, and `tls_ca`, `tls_cert`,
+`tls_key`, `tls_verify=false` and `tls_server_name`, the server's host when
+an SSH tunnel's local end is in the URL. `ConnectionConfig` builds it through
+`url::Url`, so credentials are encoded, from the connection's SSL fields and
+its `RedisTopology` (standalone, Cluster with seed nodes, Sentinel with a
+service name), stored as JSON in `connections.redis_topology`. Cluster and
+Sentinel refuse SSH, since their servers are reached at the addresses they
+announce, and a cluster lists database 0 only. There is no sentinel password
+yet: fred authenticates to sentinels only with sentinel credentials, so
+sentinels must run without `requirepass`.
+
+Each `RedisConnection` holds two fred clients. The session runs what a query
+tab sends, so `SELECT`, `MULTI` and blocking pops stay there (a `SELECT` is
+made again after a reconnect). The catalog serves the sidebar's `SCAN`
+(`scan_cluster_buffered` on a cluster), the key inspector and its edits, so
+neither waits behind a blocking command nor sees the session's state.
+Commands that turn a connection into a push stream (`SUBSCRIBE`, `MONITOR`,
+`CLIENT REPLY`) are refused. `max_command_attempts` is 1, because fred would
+otherwise send a command again after its connection dropped, and an `INCR`
+typed once must not run twice. Lines starting with `#` are the editor's
+comments and are skipped. `command::tokenize` reads arguments as
+`redis-cli` does, escapes included, and yields bytes. Replies are shaped by
+command (`INFO`, `CLIENT LIST`, `SLOWLOG GET`, `SCAN` pages, field/value and
+member/score replies, `XINFO`, `XRANGE`) and otherwise laid out like
+`redis-cli`, nested arrays numbered and indented. Bytes that are not UTF-8
+show as `0x` hex.
+
+The key inspector (`results_panel/key_inspector.rs`) reads a key a page at a
+time (`Connection::read_key_page`, an opaque token from `KeyValueResult::next_page`):
+`LRANGE` and `ZRANGE` by index, `HSCAN` and `SSCAN` by cursor, `XRANGE` from
+the id after the last one, and strings over 4 MB by `GETRANGE`. Values are
+`RedisBytes` with what `redis::decode` finds in them (gzip, zstd, lz4,
+snappy and zlib frames, JSON, MessagePack, JWT). Edits are
+`blanco_core::KeyEdit`, applied with `Connection::apply_key_edit`: replacing a
+hash field, set member or sorted set member is one `MULTI`, and removing a
+list element is a script that first checks the element still holds the value
+shown. A binary value is edited as hex, a JSON one is stored back compact,
+and other decoded values are read only. `KeyEdit::command_text` feeds the
+read only guard and the confirmation shown on connections whose environment
+confirms writes. The process list reads `CLIENT LIST`, stops a blocked
+command with `CLIENT UNBLOCK id ERROR` and ends a client with `CLIENT KILL ID`.
+`cargo test -p redis` exercises paging, every edit and the session's
+separation against the compose server, and
+`results_panel/key_inspector_test.rs` the inspector itself.
+
 ## SQL function catalogs and signature help
 
 Built-in function completion and the signature-help popover read per-dialect
@@ -113,8 +164,14 @@ copy, export and edit use the EWKT. The expanded editor shows the GeoJSON of
 its text under it (`CellEditState::geometry_preview`), commits are checked
 with `invalid_geometry_edit`, and `geometry::carry_srid` gives WKT typed
 without an SRID the SRID of the value it replaces. The compose PostgreSQL
-runs the PostGIS image and `docker/postgres/init.sql` seeds a `gis` schema
-to try it on.
+runs `timescale/timescaledb-ha:pg18`, with PostGIS and TimescaleDB in the same
+SSL-enabled server. `docker/postgres/init.sql` seeds a `gis` schema to try
+geometry values on and a `timeseries.readings` hypertable for the sidebar.
+`get_hypertables` checks for the extension per database before reading its
+public information view. The sidebar keeps hypertables under Tables with
+`TableZap`. `cargo test -p postgres test_hypertables` tests both an empty
+database and one with TimescaleDB, creating and dropping private databases;
+set `BLANCO_RUN_DB_TESTS=1` to require the compose server.
 
 ## DuckDB
 

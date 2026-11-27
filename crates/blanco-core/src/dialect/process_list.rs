@@ -100,7 +100,12 @@ impl Dialect {
                  WHERE query_id != queryID() \
                  ORDER BY elapsed DESC"
             }
-            DatabaseType::SQLite | DatabaseType::DuckDb | DatabaseType::Redis => return None,
+            // The driver lays `CLIENT LIST` out in the columns above: id,
+            // user, db, flags, seconds idle and the last command. Redis
+            // reports no time a command has run, only the time since the
+            // last one.
+            DatabaseType::Redis => "CLIENT LIST",
+            DatabaseType::SQLite | DatabaseType::DuckDb => return None,
         })
     }
 
@@ -125,10 +130,10 @@ impl Dialect {
                 "KILL QUERY WHERE query_id = {}",
                 self.string_literal(id)
             )),
-            DatabaseType::MsSql
-            | DatabaseType::SQLite
-            | DatabaseType::DuckDb
-            | DatabaseType::Redis => None,
+            // A command can only be stopped while it blocks, waiting on a
+            // list, stream or sorted set. It then fails as a timeout would.
+            DatabaseType::Redis => Some(format!("CLIENT UNBLOCK {} ERROR", numeric(id)?)),
+            DatabaseType::MsSql | DatabaseType::SQLite | DatabaseType::DuckDb => None,
         }
     }
 
@@ -145,10 +150,8 @@ impl Dialect {
                 Some(format!("CANCEL SESSION '{}'", cockroach_session(id)?))
             }
             DatabaseType::MySQL | DatabaseType::MsSql => Some(format!("KILL {}", numeric(id)?)),
-            DatabaseType::ClickHouse
-            | DatabaseType::SQLite
-            | DatabaseType::DuckDb
-            | DatabaseType::Redis => None,
+            DatabaseType::Redis => Some(format!("CLIENT KILL ID {}", numeric(id)?)),
+            DatabaseType::ClickHouse | DatabaseType::SQLite | DatabaseType::DuckDb => None,
         }
     }
 
@@ -243,11 +246,19 @@ mod tests {
         );
         assert!(cockroach.can_cancel_queries() && cockroach.can_kill_sessions());
 
-        for db_type in [
-            DatabaseType::SQLite,
-            DatabaseType::DuckDb,
-            DatabaseType::Redis,
-        ] {
+        let redis = DatabaseType::Redis.dialect();
+        assert_eq!(
+            redis.cancel_query_statement("12").as_deref(),
+            Some("CLIENT UNBLOCK 12 ERROR")
+        );
+        assert_eq!(
+            redis.kill_session_statement("12").as_deref(),
+            Some("CLIENT KILL ID 12")
+        );
+        assert_eq!(redis.kill_session_statement("12 SKIPME no"), None);
+        assert!(redis.supports_process_list());
+
+        for db_type in [DatabaseType::SQLite, DatabaseType::DuckDb] {
             let dialect = db_type.dialect();
             assert!(!dialect.supports_process_list());
             assert!(!dialect.can_cancel_queries());

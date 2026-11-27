@@ -90,6 +90,14 @@ impl Platform for ExportPlatform {
         self.inner.unhide_other_apps()
     }
 
+    fn platform_info(&self) -> gpui::PlatformInfo {
+        self.inner.platform_info()
+    }
+
+    fn on_displays_changed(&self, callback: Box<dyn FnMut()>) {
+        self.inner.on_displays_changed(callback)
+    }
+
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
         self.inner.displays()
     }
@@ -272,7 +280,7 @@ impl Platform for ExportPlatform {
         self.inner.show_system_notification(notification)
     }
 
-    fn dismiss_system_notification(&self, tag: &str) {
+    fn dismiss_system_notification(&self, tag: &str) -> gpui::Task<()> {
         self.inner.dismiss_system_notification(tag)
     }
 

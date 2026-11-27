@@ -353,14 +353,6 @@ fn selection_quads(
     quads
 }
 
-impl IntoElement for SelectableLogEntry {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for SelectableLogEntry {
     type RequestLayoutState = ();
     type PrepaintState = Hitbox;

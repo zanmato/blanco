@@ -17,7 +17,7 @@ impl ResultsPanel {
     /// view of one table's rows, not a Redis key or a plan.
     pub(super) fn tab_supports_server_filter(&self, ix: usize, cx: &gpui::App) -> bool {
         self.result_tabs.get(ix).is_some_and(|tab| {
-            tab.key_value.is_none()
+            tab.key_inspector.is_none()
                 && tab.view_mode == ResultViewMode::Table
                 && tab.filter_base_query.is_some()
                 && tab.table_state.read(cx).delegate().supports_server_filter()

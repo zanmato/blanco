@@ -280,7 +280,11 @@ impl TreeDelegate for ConnectionsTreeDelegate {
         }
 
         let item_id: gpui::SharedString = item.id.clone();
-        let tooltip_label = item.label.clone();
+        let tooltip_label = if matches!(metadata.icon.icon, IconName::TableZap) {
+            format!("{} · {}", item.label, t!("sidebar.tree.hypertable")).into()
+        } else {
+            item.label.clone()
+        };
         let tooltip_comment: Option<SharedString> = metadata.comment.clone().map(Into::into);
 
         let size_indicator = metadata.relative_size.map(|relative| {

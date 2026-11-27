@@ -20,7 +20,7 @@ use gpui_component::{
 
 use blanco_core::QueryResult;
 use blanco_core::{
-    KeyValueResult, RedisValue, ResultPayload,
+    KeyValueResult, ResultPayload,
     explain_plan::{self, PlanNode, PlanTree},
 };
 use std::sync::Arc;
@@ -54,7 +54,9 @@ mod export_actions;
 pub mod filter_bar;
 mod foreign_key_popover;
 pub(crate) mod json_text;
-mod key_ttl;
+mod key_inspector;
+#[cfg(test)]
+mod key_inspector_test;
 mod key_value_editor;
 #[cfg(test)]
 mod multi_schema_test;
@@ -124,9 +126,9 @@ pub struct ResultTab {
     pub table_state: Entity<TableState<ResultsTableDelegate>>,
     pub view_mode: ResultViewMode,
     pub chart_view: Entity<ChartView>,
-    /// Set when this tab shows a non-tabular Redis key/value payload. When
-    /// present, the panel renders the key inspector instead of the table/chart.
-    pub key_value: Option<KeyValueResult>,
+    /// Set when this tab shows a Redis key. When present, the panel renders
+    /// the key inspector instead of the table/chart.
+    pub key_inspector: Option<Entity<key_inspector::KeyInspector>>,
     /// Parsed EXPLAIN output. Present when the tab's query was an EXPLAIN the
     /// backend returns in a structured form; the panel then defaults to the
     /// plan view with the raw table one toggle away.
@@ -158,8 +160,9 @@ pub struct ResultsPanel {
     db_type: database::DatabaseType,
     commit_in_progress: bool,
     copy_handler: CopyHandler,
-    /// Scroll position for the key/value inspector body (Redis key view).
-    key_value_scroll_handle: ScrollHandle,
+    /// The environment of the tab's connection, whose writes the key
+    /// inspector confirms where it asks for that.
+    environment_type: Option<blanco_core::EnvironmentType>,
     plan_scroll_handle: ScrollHandle,
     /// Horizontal scroll position for the result tab strip.
     tab_strip_scroll_handle: ScrollHandle,
@@ -167,7 +170,7 @@ pub struct ResultsPanel {
     /// switching result tabs and re-running the query.
     compare_selection: Option<compare::CompareSelection>,
     /// The most recently opened diff, kept so tests can inspect it.
-    last_diff_view: Option<Entity<blanco_ui::DiffView>>,
+    last_diff: Option<Entity<gpui_component::diff::DiffState>>,
     /// Whether the server-side filter bar is shown for table results.
     filter_bar_open: bool,
     /// Search field of the Columns menu.
@@ -220,11 +223,11 @@ impl ResultsPanel {
             focus_handle: cx.focus_handle(),
             commit_in_progress: false,
             copy_handler: CopyHandler::new(),
-            key_value_scroll_handle: ScrollHandle::new(),
+            environment_type: None,
             plan_scroll_handle: ScrollHandle::new(),
             tab_strip_scroll_handle: ScrollHandle::new(),
             compare_selection: None,
-            last_diff_view: None,
+            last_diff: None,
             filter_bar_open: AppSettings::global(cx).settings.results.filter_bar_open,
             column_search,
             dashboard_link: None,
@@ -343,7 +346,7 @@ impl ResultsPanel {
             table_state,
             view_mode: ResultViewMode::default(),
             chart_view,
-            key_value: None,
+            key_inspector: None,
             plan: None,
             filter_input,
             filter_bar: None,
@@ -440,7 +443,7 @@ impl ResultsPanel {
         use crate::editor::dashboard::PanelView;
 
         let tab = self.result_tabs.get(self.active_tab)?;
-        if tab.key_value.is_some() || !self.has_results {
+        if tab.key_inspector.is_some() || !self.has_results {
             return None;
         }
         let query = tab.filter_base_query.clone()?;
@@ -620,7 +623,30 @@ impl ResultsPanel {
                     });
                 }
                 ResultPayload::KeyValue(kv) => {
-                    tab.key_value = Some(kv);
+                    let inspector = cx.new(|cx| {
+                        key_inspector::KeyInspector::new(
+                            kv,
+                            self.connection_id,
+                            self.database_name.clone(),
+                            self.environment_type,
+                            window,
+                            cx,
+                        )
+                    });
+                    // A rename names the tab after the key's new name.
+                    tab._subscriptions.push(cx.subscribe(
+                        &inspector,
+                        |panel, inspector, event: &key_inspector::KeyInspectorEvent, cx| {
+                            let key_inspector::KeyInspectorEvent::Renamed(new_key) = event;
+                            for tab in &mut panel.result_tabs {
+                                if tab.key_inspector.as_ref() == Some(&inspector) {
+                                    tab.title = ResultTabTitle::Key(new_key.clone().into());
+                                }
+                            }
+                            cx.notify();
+                        },
+                    ));
+                    tab.key_inspector = Some(inspector);
                 }
             }
             self.result_tabs.push(tab);
@@ -741,8 +767,8 @@ impl ResultsPanel {
     }
 
     #[cfg(test)]
-    pub fn last_diff_view(&self) -> Option<Entity<blanco_ui::DiffView>> {
-        self.last_diff_view.clone()
+    pub fn last_diff(&self) -> Option<Entity<gpui_component::diff::DiffState>> {
+        self.last_diff.clone()
     }
 
     pub fn cancel_current_edit(&mut self, cx: &mut Context<Self>) {
@@ -1434,7 +1460,7 @@ impl ResultsPanel {
         let is_key_value = self
             .result_tabs
             .get(active)
-            .is_some_and(|t| t.key_value.is_some());
+            .is_some_and(|t| t.key_inspector.is_some());
         let is_table = matches!(active_view_mode, ResultViewMode::Table);
         let is_plan = matches!(active_view_mode, ResultViewMode::Plan);
         let has_plan = self
@@ -1840,184 +1866,10 @@ impl ResultsPanel {
         )
     }
 
-    /// Render the key inspector: a compact metadata header followed by a
-    /// scrollable, monospace value view shaped per the key's type.
-    ///
-    /// The key name already labels the result tab, so it is not repeated here.
-    /// The header mirrors the SQL table's column header (a monospace strip of
-    /// badges); which badges appear is backend-specific. For key/value stores
-    /// (Redis) it shows the value type and TTL.
-    fn render_key_value_inspector(
-        &self,
-        kv: &KeyValueResult,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        let border_color = cx.theme().border;
-        let mono = cx.theme().mono_font_family.clone();
-
-        let badge = |label: SharedString, value: String| {
-            h_flex()
-                .gap_1()
-                .items_center()
-                .child(div().text_color(muted).child(label))
-                .child(SharedString::from(value))
-        };
-        let ttl_value = match kv.ttl {
-            Some(seconds) => format!("{seconds}s"),
-            None => t!("results.key_value.ttl_none").into_owned(),
-        };
-
-        let key = kv.key.clone();
-        let ttl = kv.ttl;
-        let header = h_flex()
-            .gap_4()
-            .items_center()
-            .px_3()
-            .py(px(6.))
-            .border_b_1()
-            .border_color(border_color)
-            .font_family(mono.clone())
-            .text_size(px(12.))
-            .child(badge(
-                t!("results.key_value.type_badge").into(),
-                kv.key_type.as_str().to_string(),
-            ))
-            .child(badge(t!("results.key_value.ttl_badge").into(), ttl_value))
-            .when_some(kv.compression.clone(), |this, compression| {
-                this.child(badge(
-                    t!("results.key_value.compressed_badge").into(),
-                    compression,
-                ))
-            })
-            .child(div().flex_1())
-            .child(
-                Button::new("key-set-ttl")
-                    .ghost()
-                    .xsmall()
-                    .label(t!("results.key_value.set_ttl"))
-                    .on_click(cx.listener({
-                        let key = key.clone();
-                        move |panel, _, window, cx| {
-                            panel.open_ttl_dialog(key.clone(), ttl, window, cx)
-                        }
-                    })),
-            )
-            .when(ttl.is_some(), |this| {
-                this.child(
-                    Button::new("key-remove-ttl")
-                        .ghost()
-                        .xsmall()
-                        .label(t!("results.key_value.remove_ttl"))
-                        .on_click(cx.listener(move |panel, _, window, cx| {
-                            panel.set_key_ttl(key.clone(), None, window, cx)
-                        })),
-                )
-            });
-
-        v_flex().size_full().child(header).child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .child(
-                    div()
-                        .id("key-value-body")
-                        .size_full()
-                        .overflow_scroll()
-                        .track_scroll(&self.key_value_scroll_handle)
-                        .font_family(mono)
-                        .child(self.render_redis_value(&kv.value, cx)),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .bottom_0()
-                        .child(Scrollbar::vertical(&self.key_value_scroll_handle)),
-                ),
-        )
-    }
-
-    /// Render a Redis value as a simple key/value or list view. List, set and
-    /// sorted-set members render one per row; hashes and streams render as
-    /// field/value pairs.
-    fn render_redis_value(&self, value: &RedisValue, cx: &Context<Self>) -> impl IntoElement {
-        let border_color = cx.theme().border;
-        let muted = cx.theme().muted_foreground;
-
-        let row = |left: SharedString, right: Option<SharedString>| {
-            h_flex()
-                .gap_3()
-                .px_3()
-                .py_1()
-                .border_b_1()
-                .border_color(border_color)
-                .when_some(right.clone(), |this, _| {
-                    this.child(div().w(px(200.0)).text_color(muted).child(left.clone()))
-                })
-                .child(div().flex_1().child(right.unwrap_or(left)))
-        };
-
-        // Height grows with content so the inspector's outer container handles
-        // scrolling; `size_full`/`overflow_hidden` here would clip long values.
-        let mut container = v_flex().w_full().text_sm();
-        match value {
-            RedisValue::Str(s) => {
-                container = container.child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .whitespace_normal()
-                        .child(SharedString::from(s.clone())),
-                );
-            }
-            RedisValue::List(items) | RedisValue::Set(items) => {
-                for item in items {
-                    container = container.child(row(SharedString::from(item.clone()), None));
-                }
-            }
-            RedisValue::Hash(pairs) => {
-                for (field, val) in pairs {
-                    container = container.child(row(
-                        SharedString::from(field.clone()),
-                        Some(SharedString::from(val.clone())),
-                    ));
-                }
-            }
-            RedisValue::ZSet(members) => {
-                for (member, score) in members {
-                    container = container.child(row(
-                        SharedString::from(member.clone()),
-                        Some(SharedString::from(score.to_string())),
-                    ));
-                }
-            }
-            RedisValue::Stream(entries) => {
-                for (id, fields) in entries {
-                    let rendered = fields
-                        .iter()
-                        .map(|(f, v)| format!("{}={}", f, v))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    container = container.child(row(
-                        SharedString::from(id.clone()),
-                        Some(SharedString::from(rendered)),
-                    ));
-                }
-            }
-            RedisValue::None => {
-                container = container.child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .text_color(muted)
-                        .child(t!("results.key_value.missing_key")),
-                );
-            }
-        }
-        container
+    /// Remember the environment of the tab's connection, for the key
+    /// inspector's write confirmations.
+    pub fn set_environment_type(&mut self, environment_type: Option<blanco_core::EnvironmentType>) {
+        self.environment_type = environment_type;
     }
 }
 
@@ -2053,7 +1905,7 @@ impl Render for ResultsPanel {
         let active_key_value = self
             .result_tabs
             .get(active)
-            .and_then(|t| t.key_value.clone());
+            .and_then(|t| t.key_inspector.clone());
         let active_plan = self.result_tabs.get(active).and_then(|t| t.plan.clone());
 
         v_flex()
@@ -2116,9 +1968,7 @@ impl Render for ResultsPanel {
                     .min_h(px(200.0))
                     .child(
                         match (active_key_value, active_view_mode, active_chart_view) {
-                            (Some(kv), _, _) => {
-                                self.render_key_value_inspector(&kv, cx).into_any_element()
-                            }
+                            (Some(inspector), _, _) => inspector.into_any_element(),
                             (None, ResultViewMode::Plan, _) => match active_plan {
                                 Some(plan) => self.render_plan_view(&plan, cx).into_any_element(),
                                 None => DataTable::new(&self.table_state)

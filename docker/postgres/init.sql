@@ -1,5 +1,5 @@
--- PostGIS and a few tables to try geometry values on. The data directory is
--- a tmpfs, so this runs every time the container starts.
+-- The data directory is a tmpfs, so these extensions and sample tables are
+-- recreated every time the container starts.
 CREATE EXTENSION IF NOT EXISTS postgis;
 
 CREATE SCHEMA gis;
@@ -59,3 +59,19 @@ CREATE TABLE gis.regions (
 INSERT INTO gis.regions (name, area) VALUES
     ('Stockholm inner city', 'SRID=4326;POLYGON((18.03 59.31,18.11 59.31,18.11 59.35,18.03 59.35,18.03 59.31))'),
     ('Gothenburg centre', 'SRID=4326;POLYGON((11.93 57.69,12.01 57.69,12.01 57.72,11.93 57.72,11.93 57.69))');
+
+CREATE EXTENSION IF NOT EXISTS timescaledb;
+
+CREATE SCHEMA timeseries;
+CREATE TABLE timeseries.readings (
+    time timestamptz NOT NULL,
+    device text NOT NULL,
+    temperature double precision NOT NULL,
+    PRIMARY KEY (time, device)
+);
+SELECT create_hypertable('timeseries.readings', 'time',
+    chunk_time_interval => INTERVAL '1 day');
+
+INSERT INTO timeseries.readings (time, device, temperature)
+SELECT sample_time, 'sensor-1', 20 + 3 * sin(extract(epoch FROM sample_time) / 3600)
+FROM generate_series(now() - INTERVAL '2 days', now(), INTERVAL '1 hour') AS sample_time;

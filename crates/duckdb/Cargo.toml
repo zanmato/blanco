@@ -20,8 +20,9 @@ duckdb = { version = "~1.10506.0", features = ["bundled"] }
 tracing = { workspace = true }
 tokio = { version = "1", features = ["rt"] }
 
-# Not used by the build script. They give the crates libduckdb-sys's build
-# script is compiled from the features the whole workspace turns on, so
+# Only named by build.rs, which keeps the unused dependency lint quiet. They
+# give the crates libduckdb-sys's build script is compiled from the features
+# the whole workspace turns on, so
 # building one package (`cargo test -p database`) reuses the DuckDB build of
 # a workspace build instead of compiling its C++ again. Keep this list in step
 # with what `scripts/duckdb-build-inputs` reports.

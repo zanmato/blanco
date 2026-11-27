@@ -17,3 +17,27 @@ redis:
   no_command:
     en: "no command to run"
     sv: "inget kommando att köra"
+  tls_failed:
+    en: "could not set up TLS: %{error}"
+    sv: "det gick inte att konfigurera TLS: %{error}"
+  tls_file_unreadable:
+    en: "could not read %{path}: %{error}"
+    sv: "det gick inte att läsa %{path}: %{error}"
+  tls_certificate_needs_key:
+    en: "a client certificate needs its private key, and a key its certificate"
+    sv: "ett klientcertifikat behöver sin privata nyckel, och en nyckel sitt certifikat"
+  tls_no_system_certificates:
+    en: "no trusted certificates were found on this system. Choose a CA certificate file. %{error}"
+    sv: "inga betrodda certifikat hittades på datorn. Välj en fil med CA-certifikat. %{error}"
+  streaming_command:
+    en: "%{command} keeps sending messages until it is stopped, which a query tab cannot show. Run it in redis-cli in a terminal pane."
+    sv: "%{command} skickar meddelanden tills det stoppas, vilket en frågeflik inte kan visa. Kör det i redis-cli i en terminalpanel."
+  invalid_page:
+    en: "this page of the key cannot be read, reload the key"
+    sv: "den här delen av nyckeln går inte att läsa, läs in nyckeln igen"
+  key_exists:
+    en: "a key named %{key} already exists"
+    sv: "det finns redan en nyckel som heter %{key}"
+  list_element_changed:
+    en: "the list changed since it was read, so nothing was removed. Reload the key and try again."
+    sv: "listan har ändrats sedan den lästes, så inget togs bort. Läs in nyckeln igen och försök på nytt."

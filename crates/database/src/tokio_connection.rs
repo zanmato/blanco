@@ -292,6 +292,28 @@ impl Connection for TokioConnection {
             .await
     }
 
+    async fn read_key_page(
+        &self,
+        key: &str,
+        key_type: blanco_core::RedisType,
+        page: &str,
+    ) -> Result<blanco_core::KeyValuePage> {
+        let inner = Arc::clone(&self.inner);
+        let key = key.to_string();
+        let page = page.to_string();
+        self.run(async move { inner.read_key_page(&key, key_type, &page).await })
+            .await
+    }
+
+    async fn apply_key_edit(&self, key: &str, edit: &blanco_core::KeyEdit) -> Result<()> {
+        self.guard_read_only(&edit.command_text(key))?;
+        let inner = Arc::clone(&self.inner);
+        let key = key.to_string();
+        let edit = edit.clone();
+        self.run(async move { inner.apply_key_edit(&key, &edit).await })
+            .await
+    }
+
     async fn get_tables(&self, schema: Option<&str>) -> Result<Vec<String>> {
         let inner = Arc::clone(&self.inner);
         let schema = schema.map(str::to_string);
@@ -381,6 +403,16 @@ impl Connection for TokioConnection {
         let inner = Arc::clone(&self.inner);
         let schema = schema.map(str::to_string);
         self.run(async move { inner.get_object_comments(schema.as_deref()).await })
+            .await
+    }
+
+    async fn get_hypertables(
+        &self,
+        schema: Option<&str>,
+    ) -> Result<std::collections::HashSet<String>> {
+        let inner = Arc::clone(&self.inner);
+        let schema = schema.map(str::to_string);
+        self.run(async move { inner.get_hypertables(schema.as_deref()).await })
             .await
     }
 

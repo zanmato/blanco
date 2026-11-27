@@ -104,6 +104,21 @@ shell:
     run_on_prod:
       en: "Run on PROD"
       sv: "Kör på PROD"
+    decline_with_reason:
+      en: "Decline with Reason…"
+      sv: "Neka med motivering…"
+    reason_label:
+      en: "Tell the agent why the statement should not run."
+      sv: "Berätta för agenten varför satsen inte ska köras."
+    reason_placeholder:
+      en: "For example: use a transaction, or only touch last week's rows"
+      sv: "Till exempel: använd en transaktion, eller rör bara förra veckans rader"
+    reason_back:
+      en: "Back"
+      sv: "Tillbaka"
+    reason_send:
+      en: "Decline and Tell the Agent"
+      sv: "Neka och meddela agenten"
   database_file:
     open_prompt:
       en: "Open database"

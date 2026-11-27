@@ -1361,13 +1361,15 @@ impl EditorPanel {
 
         // Create query tab with the connection string
         let results_panel = cx.new(|cx| {
-            ResultsPanel::new(
+            let mut panel = ResultsPanel::new(
                 params.context.connection_id,
                 &params.context.database_name,
                 params.context.db_type,
                 window,
                 cx,
-            )
+            );
+            panel.set_environment_type(params.context.environment_type);
+            panel
         });
         // Re-render the editor when the results panel notifies, so toolbar
         // buttons that depend on panel state (e.g. Apply/Discard edits) stay
@@ -1496,13 +1498,15 @@ impl EditorPanel {
         let editor_id = editor.entity_id();
 
         let results_panel = cx.new(|cx| {
-            ResultsPanel::new(
+            let mut panel = ResultsPanel::new(
                 params.context.connection_id,
                 &params.context.database_name,
                 params.context.db_type,
                 window,
                 cx,
-            )
+            );
+            panel.set_environment_type(params.context.environment_type);
+            panel
         });
         self._subscriptions
             .push(cx.observe(&results_panel, |_, _, cx| cx.notify()));

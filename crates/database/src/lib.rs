@@ -19,7 +19,7 @@ mod tokio_connection;
 
 pub use connection_config::{
     postgres_ssl_mode, ConnectionConfig, ConnectionSecretStore, DatabaseType, NoSecretStore,
-    ParamStyles, SecretKind,
+    ParamStyles, RedisTopology, SecretKind,
 };
 pub use factories::{MysqlConnectionFactory, PostgresConnectionFactory, SqliteConnectionFactory};
 pub use secret_prompt::{NoSecretPrompt, SecretPrompt, SecretPromptCancelled, SecretPromptRequest};

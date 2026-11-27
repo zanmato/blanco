@@ -151,9 +151,11 @@ impl WriteConfirmation {
 }
 
 /// The user's answer to a write confirmation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WriteAnswer {
     Refuse,
+    /// Refuse, telling the agent why.
+    RefuseWithReason(String),
     Run,
     /// Run, and stop asking for these write kinds in this MCP session.
     RunAndRemember,

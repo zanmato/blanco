@@ -25,7 +25,7 @@ use super::tab_actions::CloseScope;
 use super::{EditorPanel, QueryTab, ScriptTab, TabType};
 use crate::app::{
     ExecuteSubstitutedQuery, ExplainAnalyzeQuery, ExplainQuery, FormatQuery, LowerCaseKeywords,
-    RenameTab, ToggleFilterBar, UpperCaseKeywords,
+    RenameTab, ToggleFilterBar, ToggleLineComment, UpperCaseKeywords,
 };
 use crate::app_settings::AppSettings;
 use crate::result_ext::ResultExt;
@@ -641,15 +641,23 @@ impl EditorPanel {
         editor: &gpui::Entity<gpui_component::input::EditorState>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        div().size_full().min_h_0().min_w_0().relative().child(
-            Editor::new(editor)
-                .bordered(false)
-                .h_full()
-                .w_full()
-                .rounded_none()
-                .font_family(cx.theme().mono_font_family.clone())
-                .text_size(px(AppSettings::global(cx).settings.editor.font_size)),
-        )
+        div()
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .relative()
+            .when(self.active_tab_edits_sql(), |this| {
+                this.key_context("SqlEditor")
+            })
+            .child(
+                Editor::new(editor)
+                    .bordered(false)
+                    .h_full()
+                    .w_full()
+                    .rounded_none()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_size(px(AppSettings::global(cx).settings.editor.font_size)),
+            )
     }
 
     /// The tab's main column (editor, results and the bottom bar) with the
@@ -1075,6 +1083,9 @@ impl Render for EditorPanel {
             )
             .on_action(cx.listener(|this, _: &FormatQuery, window, cx| {
                 this.format_current_query(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleLineComment, window, cx| {
+                this.toggle_line_comment(window, cx);
             }))
             .on_action(cx.listener(|this, _: &UpperCaseKeywords, window, cx| {
                 this.change_keyword_case(KeywordCase::Upper, window, cx);

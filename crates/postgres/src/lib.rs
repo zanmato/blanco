@@ -46,6 +46,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_hypertables_without_extension() -> Result<(), Box<dyn std::error::Error>> {
+        check_hypertable_detection(false).await
+    }
+
+    #[tokio::test]
+    async fn test_hypertables_with_extension() -> Result<(), Box<dyn std::error::Error>> {
+        check_hypertable_detection(true).await
+    }
+
+    async fn check_hypertable_detection(
+        install_extension: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let connection_string = default_connection_string();
+        let pool = match PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&connection_string)
+            .await
+        {
+            Ok(pool) => pool,
+            Err(error) => {
+                let test_name = if install_extension {
+                    "test_hypertables_with_extension"
+                } else {
+                    "test_hypertables_without_extension"
+                };
+                return handle_unreachable(test_name, &error);
+            }
+        };
+        // A fresh database tests absence even when the server's usual database
+        // has the extension, without dropping anything other tests may use.
+        let database = format!("blanco_hypertables_{}", uuid::Uuid::new_v4().simple());
+        sqlx::query(&format!("CREATE DATABASE {database} TEMPLATE template0"))
+            .execute(&pool)
+            .await?;
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let mut url = url::Url::parse(&connection_string)?;
+            url.set_path(&format!("/{database}"));
+            let connection_string = url.to_string();
+            let mut connection = crate::PostgresConnection::from_connection_string(&connection_string)?;
+            connection.connect(&connection_string).await?;
+            assert!(connection.get_hypertables(None).await?.is_empty());
+            if install_extension {
+                for statement in [
+                    "CREATE EXTENSION timescaledb",
+                    "CREATE SCHEMA metrics",
+                    "CREATE SCHEMA archive",
+                    "CREATE TABLE metrics.readings (time timestamptz NOT NULL, value double precision)",
+                    "CREATE TABLE metrics.ordinary (id integer)",
+                    "CREATE TABLE archive.readings (id integer)",
+                    "SELECT create_hypertable('metrics.readings', 'time')",
+                    "CREATE TABLE public.events (time timestamptz NOT NULL)",
+                    "SELECT create_hypertable('public.events', 'time')",
+                ] {
+                    connection.execute_query(statement, Some(&database), None).await?;
+                }
+                assert_eq!(
+                    connection.get_hypertables(Some("metrics")).await?,
+                    std::collections::HashSet::from(["readings".to_string()])
+                );
+                assert!(connection.get_hypertables(Some("archive")).await?.is_empty());
+                assert_eq!(
+                    connection.get_hypertables(None).await?,
+                    std::collections::HashSet::from(["events".to_string()])
+                );
+                connection
+                    .execute_query("DROP TABLE metrics.readings", Some(&database), None)
+                    .await?;
+                assert!(connection.get_hypertables(Some("metrics")).await?.is_empty());
+            }
+            connection.close().await?;
+            Ok(())
+        }
+        .await;
+        let cleanup = sqlx::query(&format!("DROP DATABASE {database} WITH (FORCE)"))
+            .execute(&pool)
+            .await;
+        result?;
+        cleanup?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_postgres_data_type_serialization() -> Result<(), Box<dyn std::error::Error>> {
         async {
             let connection_string = default_connection_string();

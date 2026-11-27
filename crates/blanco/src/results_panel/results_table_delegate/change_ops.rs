@@ -175,7 +175,7 @@ impl ResultsTableDelegate {
                         ),
                     };
 
-                    let mut sorted_pk = pk_columns.clone();
+                    let mut sorted_pk = pk_columns;
                     sorted_pk.sort_by(|a, b| a.0.cmp(&b.0));
                     let key = (change.table_name.clone(), sorted_pk);
                     if !update_operations.contains_key(&key) {

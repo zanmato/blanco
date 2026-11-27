@@ -7,10 +7,9 @@ use std::ops::Range;
 use gpui::{
     App, Bounds, ContentMask, Corners, DispatchPhase, Edges, Element, ElementId, Entity,
     FocusHandle, Font, FontStyle, FontWeight, GlobalElementId, Hitbox, Hsla, InputHandler,
-    InspectorElementId, InteractiveElement, Interactivity, IntoElement, LayoutId, MouseButton,
-    MouseMoveEvent, Pixels, Point, ShapedLine, SharedString, StrikethroughStyle, TextRun,
-    UTF16Selection, UnderlineStyle, WeakEntity, Window, fill, font, point, px, quad, relative,
-    size,
+    InspectorElementId, InteractiveElement, Interactivity, LayoutId, MouseButton, MouseMoveEvent,
+    Pixels, Point, ShapedLine, SharedString, StrikethroughStyle, TextRun, UTF16Selection,
+    UnderlineStyle, WeakEntity, Window, fill, font, point, px, quad, relative, size,
 };
 
 use crate::palette::TerminalPalette;
@@ -342,14 +341,6 @@ impl TerminalElement {
 impl InteractiveElement for TerminalElement {
     fn interactivity(&mut self) -> &mut Interactivity {
         &mut self.interactivity
-    }
-}
-
-impl IntoElement for TerminalElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 

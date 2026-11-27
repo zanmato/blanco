@@ -27,8 +27,8 @@ use crate::{
         NewSqliteDatabase, NewWindow, OpenDashboard, OpenDatabaseFile, OpenNewConnectionModal,
         OpenProcessList, OpenSettings, OpenSqlFile, OpenTerminal, RefreshConnections,
         ReopenClosedTab, RestoreDatabase, RollbackChanges, RunQuery, RunSqlFile, SaveTab,
-        SaveTabAs, SwitchTheme, ToggleFilterBar, ToggleRenderWhitespace, ToggleResults,
-        ToggleSidebar, ToggleWordWrap, UpperCaseKeywords,
+        SaveTabAs, SwitchTheme, ToggleFilterBar, ToggleLineComment, ToggleRenderWhitespace,
+        ToggleResults, ToggleSidebar, ToggleWordWrap, UpperCaseKeywords,
     },
     connections::ConnectionsPanel,
     editor::EditorPanel,
@@ -109,6 +109,7 @@ pub enum CommandType {
     ExplainQuery,
     ExplainAnalyzeQuery,
     FormatQuery,
+    ToggleLineComment,
     UpperCaseKeywords,
     LowerCaseKeywords,
     ToggleFilterBar,
@@ -792,6 +793,7 @@ fn keybinding_for_command(cmd: &CommandType, window: &Window) -> Option<gpui_com
     use gpui_component::kbd::Kbd;
     let action: Box<dyn gpui::Action> = match cmd {
         CommandType::FormatQuery => Box::new(FormatQuery),
+        CommandType::ToggleLineComment => Box::new(ToggleLineComment),
         CommandType::UpperCaseKeywords => Box::new(UpperCaseKeywords),
         CommandType::LowerCaseKeywords => Box::new(LowerCaseKeywords),
         CommandType::ToggleFilterBar => Box::new(ToggleFilterBar),
@@ -830,6 +832,7 @@ fn execute_command(cmd: &CommandType, window: &mut Window, cx: &mut App) {
             window.dispatch_action(Box::new(ExplainAnalyzeQuery), cx)
         }
         CommandType::FormatQuery => window.dispatch_action(Box::new(FormatQuery), cx),
+        CommandType::ToggleLineComment => window.dispatch_action(Box::new(ToggleLineComment), cx),
         CommandType::UpperCaseKeywords => window.dispatch_action(Box::new(UpperCaseKeywords), cx),
         CommandType::LowerCaseKeywords => window.dispatch_action(Box::new(LowerCaseKeywords), cx),
         CommandType::ToggleFilterBar => window.dispatch_action(Box::new(ToggleFilterBar), cx),
@@ -1345,7 +1348,11 @@ fn build_commands(
         bound_leaf("OpenTerminal", view.clone(), CommandType::OpenTerminal),
         bound_leaf("ToggleSidebar", view.clone(), CommandType::ToggleSidebar),
         bound_leaf("CommitChanges", edit.clone(), CommandType::CommitChanges),
-        bound_leaf("RollbackChanges", edit, CommandType::RollbackChanges),
+        bound_leaf(
+            "RollbackChanges",
+            edit.clone(),
+            CommandType::RollbackChanges,
+        ),
         leaf(
             t!("palette.commands.clear_comparison_selection"),
             results.clone(),
@@ -1450,8 +1457,7 @@ fn build_commands(
         ));
     }
 
-    // Keyword case reads the grammar of an SQL editor tab, so Redis tabs and
-    // tabs without an editor do without it.
+    // SQL editing commands do not apply to Redis or tabs without an editor.
     if editor_panel
         .upgrade()
         .is_some_and(|panel| panel.read(cx).active_tab_edits_sql())
@@ -1469,6 +1475,7 @@ fn build_commands(
                     CommandType::UpperCaseKeywords,
                 ),
                 bound_leaf("LowerCaseKeywords", query, CommandType::LowerCaseKeywords),
+                bound_leaf("ToggleLineComment", edit, CommandType::ToggleLineComment),
             ],
         );
     }
@@ -1833,7 +1840,7 @@ mod visual_tests {
         );
     }
 
-    /// The keyword case commands are offered on SQL editor tabs only.
+    /// SQL editing commands are offered on SQL editor tabs only.
     #[gpui::test]
     async fn keyword_case_commands_need_an_sql_tab(cx: &mut TestAppContext) {
         for (db_type, offered) in [
@@ -1848,7 +1855,11 @@ mod visual_tests {
                     .map(|command| command.label)
                     .collect()
             });
-            for label in ["Upper case keywords", "Lower case keywords"] {
+            for label in [
+                "Upper case keywords",
+                "Lower case keywords",
+                "Toggle line comment",
+            ] {
                 assert_eq!(
                     labels.iter().any(|existing| existing == label),
                     offered,

@@ -434,6 +434,51 @@ async fn test_parameter_form_binds_null_or_empty_string_and_clears(cx: &mut Test
     );
 }
 
+/// Numbered placeholders are listed by number whatever order the query
+/// writes them in, and named ones follow in the order they appear.
+#[gpui::test]
+async fn test_parameter_form_lists_numbered_placeholders_by_number(cx: &mut TestAppContext) {
+    use crate::editor::parameter_form::ParameterForm;
+    use sql_parser::statement_parser::{ParameterStyle, QueryParameter};
+
+    let harness = TestHarness::new(cx);
+    let mut cx = VisualTestContext::from_window(harness.window_handle.into(), cx);
+
+    let query = "SELECT :b, $10, $2, :a, $1, $2";
+    let mut params = Vec::new();
+    let mut search_from = 0;
+    for (raw_text, style) in [
+        (":b", ParameterStyle::Named("b".to_string())),
+        ("$10", ParameterStyle::Positional(10)),
+        ("$2", ParameterStyle::Positional(2)),
+        (":a", ParameterStyle::Named("a".to_string())),
+        ("$1", ParameterStyle::Positional(1)),
+        ("$2", ParameterStyle::Positional(2)),
+    ] {
+        let byte_offset = search_from + query[search_from..].find(raw_text).unwrap();
+        search_from = byte_offset + raw_text.len();
+        params.push(QueryParameter {
+            style,
+            byte_offset,
+            raw_text: raw_text.to_string(),
+        });
+    }
+
+    let form = harness
+        .editor_panel
+        .update_in(&mut cx, |_panel, window, cx| {
+            cx.new(|cx| ParameterForm::new(query.to_string(), params, &HashMap::new(), window, cx))
+        });
+
+    let labels = form.read_with(&cx, |f, _| {
+        f.labels()
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(labels, ["$1", "$2", "$10", ":b", ":a"]);
+}
+
 /// Poll the persisted query history until it reaches the expected length. The
 /// recording insert runs just after the results land, so a short retry loop
 /// avoids racing the background write.

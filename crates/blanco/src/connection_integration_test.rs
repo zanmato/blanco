@@ -945,7 +945,7 @@ async fn test_redis_inspect_key(cx: &mut TestAppContext) {
     assert_eq!(inspected.key_type, blanco_core::RedisType::String);
     assert_eq!(
         inspected.value,
-        blanco_core::RedisValue::Str("hello".to_string())
+        blanco_core::RedisValue::Str(blanco_core::RedisElement::plain("hello"))
     );
 }
 
@@ -1356,6 +1356,9 @@ fn test_process_list_finds_cancels_and_kills_sessions() {
             "SELECT sleepEachRow(1) AS {marker} FROM numbers(30) SETTINGS max_block_size = 1"
                 .to_string(),
         ),
+        // A blocking pop is the only Redis command that waits. CLIENT LIST
+        // names a client's last command, not its arguments.
+        (redis_case(), 9206, "BLPOP {marker} 30".to_string()),
     ];
 
     let service = DatabaseService::new(runtime.handle().clone());
@@ -1415,10 +1418,10 @@ fn test_process_list_finds_cancels_and_kills_sessions() {
                         .iter()
                         .filter_map(|row| ServerSession::from_row(row))
                         .find(|session| {
-                            session
-                                .query
-                                .as_deref()
-                                .is_some_and(|query| query.contains(MARKER))
+                            session.query.as_deref().is_some_and(|query| {
+                                query.contains(MARKER)
+                                    || (case.db_type == DatabaseType::Redis && query == "blpop")
+                            })
                         });
                     if let Some(session) = found {
                         return session;
@@ -2074,7 +2077,7 @@ fn test_column_and_index_ddl_round_trip() {
             data_type: added.display_type(),
             nullable: added.is_nullable,
             default: added.default_value.clone(),
-            comment: added.comment.clone(),
+            comment: added.comment,
             ..ColumnSpec::default()
         };
         let alter = ColumnOperation::Alter {

@@ -53,7 +53,8 @@ results in the app. `list_connections` lists the saved database connections; `ru
 the connection and the user's settings: the `writes` field of `list_connections` says what happens \
 (\"refused\", \"confirm\" or \"run\"). Check it before telling the user that Blanco \
 will ask them to confirm a statement, and never promise a confirmation that field does not \
-announce. A declined statement must not be retried. Prefer writing SQL into a tab and running it \
+announce. A declined statement must not be retried as it was; when the user gives a reason for \
+declining, act on it. Prefer writing SQL into a tab and running it \
 with `run_tab` when the user should see it.";
 
 #[derive(Clone)]
@@ -391,15 +392,25 @@ impl BlancoMcpServer {
             sql: sql.to_string(),
             rememberable_kinds: rememberable_kinds.clone(),
         };
-        let answer = tokio::time::timeout(
-            CONFIRM_TIMEOUT,
-            self.bridge.confirm_write(confirmation),
-        )
-        .await
-        .map_err(|_| {
-            "The user did not answer the confirmation dialog in time; the statement was not run."
-                .to_string()
-        })??;
+        // rmcp keeps running a handler whose request the client cancelled
+        // (an agent's own tool timeout is often shorter than ours) and only
+        // cancels its token. Giving up here drops the dialog's reply, which
+        // turns its Run button off, so the user cannot run a statement whose
+        // result nobody reads.
+        let answer = tokio::select! {
+            answer = tokio::time::timeout(CONFIRM_TIMEOUT, self.bridge.confirm_write(confirmation)) => {
+                answer.map_err(|_| {
+                    "The user did not answer the confirmation dialog in time; the statement was not run."
+                        .to_string()
+                })??
+            }
+            () = request.ct.cancelled() => {
+                return Err(
+                    "The request was cancelled before the user answered; the statement was not run."
+                        .to_string(),
+                );
+            }
+        };
         match answer {
             WriteAnswer::Run => Ok(()),
             WriteAnswer::RunAndRemember => {
@@ -410,6 +421,9 @@ impl BlancoMcpServer {
             WriteAnswer::Refuse => {
                 Err("The user declined to run this statement in Blanco.".to_string())
             }
+            WriteAnswer::RefuseWithReason(reason) => Err(format!(
+                "The user declined to run this statement in Blanco and gave this reason: {reason}"
+            )),
         }
     }
 }

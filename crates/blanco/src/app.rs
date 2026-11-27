@@ -20,6 +20,7 @@ use gpui_component::{
     dialog::{DialogAction, DialogClose, DialogFooter},
     global_state::GlobalState,
     h_flex,
+    input::{Textarea, TextareaState},
     kbd::Kbd,
     menu::AppMenuBar,
     notification::{Notification, NotificationType},
@@ -423,6 +424,10 @@ pub struct EditConnection {
 #[action(namespace = blanco_app, no_json)]
 pub struct FormatQuery;
 
+#[derive(Action, Clone, PartialEq, Eq)]
+#[action(namespace = blanco_app, no_json)]
+pub struct ToggleLineComment;
+
 /// Upper case the keywords of the selection, or of the statement at the
 /// cursor, leaving names, literals and comments as they are.
 #[derive(Action, Clone, PartialEq, Eq)]
@@ -651,8 +656,10 @@ impl BlancoApp {
         cx.observe_window_activation(window, move |_, window, cx| {
             if window.is_window_active() {
                 crate::windows::note_activated(window_id, cx);
-                cx.dismiss_system_notification(MCP_CONFIRMATION_NOTIFICATION_TAG);
-                cx.dismiss_system_notification(crate::backup::NOTIFICATION_TAG);
+                cx.dismiss_system_notification(MCP_CONFIRMATION_NOTIFICATION_TAG)
+                    .detach();
+                cx.dismiss_system_notification(crate::backup::NOTIFICATION_TAG)
+                    .detach();
             }
         })
     }
@@ -860,6 +867,7 @@ impl BlancoApp {
     }
 
     /// The dialog an MCP write waits on. Run and "Don't ask again" run it;
+    /// "Decline with reason" refuses with the user's words for the agent;
     /// Cancel, Escape, or the dialog going away for any other reason refuse
     /// through `ConfirmReply`'s drop. Clicking the backdrop does nothing, because the
     /// click that focuses Blanco's window would otherwise refuse the write.
@@ -895,14 +903,24 @@ impl BlancoApp {
             connection = confirmation.connection_name
         )
         .into_owned();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        let reason_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(3, 6)
+                .placeholder(t!("shell.mcp_write.reason_placeholder"))
+        });
+        let giving_reason = Rc::new(Cell::new(false));
+        window.open_dialog(cx, move |dialog, window, cx| {
             let reply_on_run = reply.clone();
             let reply_on_remember = reply.clone();
+            let reply_on_reason = reply.clone();
             let reply_on_close = reply.clone();
             let abandoned = abandoned.get();
             let waiting_count = waiting.len();
+            let is_giving_reason = giving_reason.get() && !abandoned;
+            let width = px(760.).min(window.viewport_size().width - px(48.));
             dialog
                 .title(title.clone())
+                .w(width)
                 .overlay_closable(false)
                 .child(
                     v_flex()
@@ -926,6 +944,21 @@ impl BlancoApp {
                                 .border_color(cx.theme().border)
                                 .child(sql_view.clone()),
                         )
+                        .when(is_giving_reason, |this| {
+                            this.child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(SharedString::from(t!(
+                                                "shell.mcp_write.reason_label"
+                                            ))),
+                                    )
+                                    .child(Textarea::new(&reason_input)),
+                            )
+                        })
                         .when(abandoned, |this| {
                             this.child(
                                 div()
@@ -947,7 +980,39 @@ impl BlancoApp {
                             )
                         }),
                 )
-                .footer(
+                .footer(if is_giving_reason {
+                    let reason_input = reason_input.clone();
+                    let giving_reason = giving_reason.clone();
+                    DialogFooter::new()
+                        .child(
+                            Button::new("mcp-write-reason-back")
+                                .label(t!("shell.mcp_write.reason_back"))
+                                .outline()
+                                .on_click(move |_, window, _| {
+                                    giving_reason.set(false);
+                                    window.refresh();
+                                }),
+                        )
+                        .child(
+                            DialogAction::new().child(
+                                Button::new("mcp-write-reason-send")
+                                    .debug_selector(|| "mcp-write-reason-send".to_string())
+                                    .primary()
+                                    .label(t!("shell.mcp_write.reason_send"))
+                                    .on_click(move |_, _, cx| {
+                                        let reason =
+                                            reason_input.read(cx).value().trim().to_string();
+                                        reply_on_reason.answer(if reason.is_empty() {
+                                            WriteAnswer::Refuse
+                                        } else {
+                                            WriteAnswer::RefuseWithReason(reason)
+                                        });
+                                    }),
+                            ),
+                        )
+                } else {
+                    let reason_input = reason_input.clone();
+                    let giving_reason = giving_reason.clone();
                     DialogFooter::new()
                         .child(
                             DialogClose::new().child(
@@ -955,6 +1020,18 @@ impl BlancoApp {
                                     .label(t!("shell.common.cancel"))
                                     .outline(),
                             ),
+                        )
+                        .child(
+                            Button::new("mcp-write-decline-with-reason")
+                                .debug_selector(|| "mcp-write-decline-with-reason".to_string())
+                                .label(t!("shell.mcp_write.decline_with_reason"))
+                                .outline()
+                                .disabled(abandoned)
+                                .on_click(move |_, window, cx| {
+                                    giving_reason.set(true);
+                                    reason_input.focus_handle(cx).focus(window, cx);
+                                    window.refresh();
+                                }),
                         )
                         .when_some(remember_label.clone(), |footer, label| {
                             footer.child(
@@ -982,8 +1059,8 @@ impl BlancoApp {
                                     .disabled(abandoned)
                                     .on_click(move |_, _, _| reply_on_run.answer(WriteAnswer::Run)),
                             ),
-                        ),
-                )
+                        )
+                })
                 .on_close(move |_, _, _| reply_on_close.answer(WriteAnswer::Refuse))
         });
     }
@@ -3192,6 +3269,10 @@ impl Render for BlancoApp {
                 this.editor_panel
                     .update(cx, |panel, cx| panel.format_current_query(window, cx));
             }))
+            .on_action(cx.listener(|this, _: &ToggleLineComment, window, cx| {
+                this.editor_panel
+                    .update(cx, |panel, cx| panel.toggle_line_comment(window, cx));
+            }))
             .on_action(cx.listener(|this, _: &UpperCaseKeywords, window, cx| {
                 this.editor_panel.update(cx, |panel, cx| {
                     panel.change_keyword_case(KeywordCase::Upper, window, cx)
@@ -3591,6 +3672,11 @@ fn build_menu() -> Vec<Menu> {
                 MenuItem::action(t!("menu.paste"), gpui_component::input::Paste),
                 MenuItem::separator(),
                 MenuItem::action(t!("menu.select_all"), gpui_component::input::SelectAll),
+                MenuItem::separator(),
+                MenuItem::action(
+                    t!("settings.keybindings.actions.ToggleLineComment"),
+                    ToggleLineComment,
+                ),
             ],
             disabled: false,
         },
@@ -3913,6 +3999,44 @@ mod tests {
             has_dialog(&mut cx),
             "the write is still answered in the dialog"
         );
+    }
+
+    #[gpui::test]
+    async fn test_mcp_write_can_be_declined_with_a_reason(cx: &mut TestAppContext) {
+        let harness = FullAppHarness::new(cx);
+        let mut cx = VisualTestContext::from_window(harness.window_handle.into(), cx);
+        let app = harness.app;
+        cx.run_until_parked();
+        cx.update(|window, cx| window.close_all_dialogs(cx));
+
+        let answer = request_write_confirmation(&app, "DELETE FROM a", &mut cx);
+        let decline = cx
+            .debug_bounds("mcp-write-decline-with-reason")
+            .expect("the dialog offers declining with a reason")
+            .center();
+        cx.simulate_click(decline, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            has_dialog(&mut cx),
+            "asking for a reason keeps the dialog open"
+        );
+        assert!(answer.try_recv().is_err(), "nothing is answered yet");
+
+        cx.simulate_input("Only delete last week's rows");
+        let send = cx
+            .debug_bounds("mcp-write-reason-send")
+            .expect("the reason can be sent")
+            .center();
+        cx.simulate_click(send, gpui::Modifiers::none());
+        cx.run_until_parked();
+
+        assert_eq!(
+            answer.try_recv(),
+            Ok(WriteAnswer::RefuseWithReason(
+                "Only delete last week's rows".to_string()
+            ))
+        );
+        assert!(!has_dialog(&mut cx));
     }
 
     #[gpui::test]

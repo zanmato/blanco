@@ -85,6 +85,10 @@ impl PlatformWindow for ExportWindow {
         self.inner.visual_viewport_bounds()
     }
 
+    fn on_display_changed(&self, callback: Box<dyn FnMut()>) {
+        self.inner.on_display_changed(callback)
+    }
+
     fn on_visual_viewport_changed(&self, callback: Box<dyn FnMut()>) {
         self.inner.on_visual_viewport_changed(callback)
     }

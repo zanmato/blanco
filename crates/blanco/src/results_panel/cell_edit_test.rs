@@ -768,7 +768,6 @@ async fn test_inline_edit_arrows_do_not_reach_the_table(cx: &mut TestAppContext)
 async fn compare_cells_opens_a_diff_dialog(cx: &mut TestAppContext) {
     use crate::app::{CompareCellWithSelected, SelectCellForCompare};
     use crate::results_panel::compare::CompareKind;
-    use blanco_ui::diff_view::DiffRowKind;
     use gpui_component::WindowExt as _;
 
     let harness = TestHarness::new(cx);
@@ -823,19 +822,20 @@ async fn compare_cells_opens_a_diff_dialog(cx: &mut TestAppContext) {
     let has_dialog = cx.update(|window, cx| window.has_active_dialog(cx));
     assert!(has_dialog, "comparing should open the diff dialog");
 
-    let diff_view = results_panel
-        .read_with(&cx, |panel, _| panel.last_diff_view())
-        .expect("diff view should be stored");
-    let kinds = diff_view.read_with(&cx, |view, _| view.row_kinds());
-    assert_eq!(
-        kinds
+    let diff = results_panel
+        .read_with(&cx, |panel, _| panel.last_diff())
+        .expect("the diff should be stored");
+    let changes = diff.read_with(&cx, |diff, _| {
+        diff.files()
             .iter()
-            .filter(|kind| **kind == DiffRowKind::Modified)
-            .count(),
-        1,
-        "only the second line differs between the two values: {kinds:?}"
+            .map(|file| (file.additions(), file.deletions()))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        changes,
+        vec![(1, 1)],
+        "only the second line differs between the two values"
     );
-    assert_eq!(kinds.first(), Some(&DiffRowKind::Equal));
 }
 
 /// A read that matches nothing still yields the table's header (rebuilt from

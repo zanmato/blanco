@@ -1,7 +1,7 @@
 use sqlx::Row;
 
 use crate::{AppDatabase, ConnectionData, EnvironmentType};
-use database::{DatabaseType, SecretKind};
+use database::{DatabaseType, RedisTopology, SecretKind};
 
 /// The secrets a connection asks for, as stored: their keys separated by
 /// commas, or NULL when there are none.
@@ -12,6 +12,26 @@ fn ask_secrets_column(kinds: &[SecretKind]) -> Option<String> {
             .map(|kind| kind.key())
             .collect::<Vec<_>>()
             .join(",")
+    })
+}
+
+/// The stored form of a Redis topology, `None` for a standalone server.
+fn redis_topology_column(topology: &RedisTopology) -> Option<String> {
+    match topology {
+        RedisTopology::Standalone => None,
+        topology => serde_json::to_string(topology)
+            .map_err(|error| tracing::error!("Failed to store a Redis topology: {error}"))
+            .ok(),
+    }
+}
+
+fn parse_redis_topology(stored: Option<String>) -> RedisTopology {
+    let Some(stored) = stored.filter(|stored| !stored.is_empty()) else {
+        return RedisTopology::Standalone;
+    };
+    serde_json::from_str(&stored).unwrap_or_else(|error| {
+        tracing::warn!("Unreadable Redis topology {stored:?}, connecting to one server: {error}");
+        RedisTopology::Standalone
     })
 }
 
@@ -51,7 +71,7 @@ impl AppDatabase {
                         ssl_mode = ?, ssl_key_path = ?, ssl_cert_path = ?, ssl_ca_cert_path = ?,
                         trust_server_certificate = ?, read_only = ?,
                         only_configured_database = ?, idle_timeout_minutes = ?, ask_secrets = ?, ssh_jump_hosts = ?,
-                        open_default_schema = ?, client_name = ?
+                        open_default_schema = ?, client_name = ?, redis_topology = ?
                     WHERE id = ?
                     "#,
                 )
@@ -81,6 +101,7 @@ impl AppDatabase {
                 .bind(&conn.ssh_jump_hosts)
                 .bind(if conn.open_default_schema { 1 } else { 0 })
                 .bind(&conn.client_name)
+                .bind(redis_topology_column(&conn.redis_topology))
                 .bind(id)
                 .execute(&pool)
                 .await?;
@@ -89,8 +110,8 @@ impl AppDatabase {
                 // Insert new connection
                 let result = sqlx::query(
                     r#"
-                    INSERT INTO connections (name, db_type, host, port, database_name, username, database_path, last_used_at, created_at, is_active, environment_type, ssh_host, ssh_port, ssh_user, ssh_private_key_path, ssl_mode, ssl_key_path, ssl_cert_path, ssl_ca_cert_path, trust_server_certificate, read_only, only_configured_database, idle_timeout_minutes, ask_secrets, ssh_jump_hosts, open_default_schema, client_name)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO connections (name, db_type, host, port, database_name, username, database_path, last_used_at, created_at, is_active, environment_type, ssh_host, ssh_port, ssh_user, ssh_private_key_path, ssl_mode, ssl_key_path, ssl_cert_path, ssl_ca_cert_path, trust_server_certificate, read_only, only_configured_database, idle_timeout_minutes, ask_secrets, ssh_jump_hosts, open_default_schema, client_name, redis_topology)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     "#,
                 )
                 .bind(&conn.name)
@@ -120,6 +141,7 @@ impl AppDatabase {
                 .bind(&conn.ssh_jump_hosts)
                 .bind(if conn.open_default_schema { 1 } else { 0 })
                 .bind(&conn.client_name)
+                .bind(redis_topology_column(&conn.redis_topology))
                 .execute(&pool)
                 .await?;
 
@@ -136,7 +158,7 @@ impl AppDatabase {
             .run(async move {
             let rows = sqlx::query(
                 r#"
-                SELECT id, name, db_type, host, port, database_name, username, database_path, last_used_at, is_active, environment_type, ssh_host, ssh_port, ssh_user, ssh_private_key_path, ssl_mode, ssl_key_path, ssl_cert_path, ssl_ca_cert_path, trust_server_certificate, read_only, only_configured_database, idle_timeout_minutes, ask_secrets, ssh_jump_hosts, open_default_schema, client_name
+                SELECT id, name, db_type, host, port, database_name, username, database_path, last_used_at, is_active, environment_type, ssh_host, ssh_port, ssh_user, ssh_private_key_path, ssl_mode, ssl_key_path, ssl_cert_path, ssl_ca_cert_path, trust_server_certificate, read_only, only_configured_database, idle_timeout_minutes, ask_secrets, ssh_jump_hosts, open_default_schema, client_name, redis_topology
                 FROM connections
                 ORDER BY name
                 "#,
@@ -190,6 +212,7 @@ impl AppDatabase {
                         ask_secrets: parse_ask_secrets(row.get("ask_secrets")),
                         open_default_schema: row.get::<i64, _>("open_default_schema") != 0,
                         client_name: row.get::<Option<String>, _>("client_name"),
+                        redis_topology: parse_redis_topology(row.get("redis_topology")),
                     }
                 })
                 .collect();
@@ -332,6 +355,10 @@ mod tests {
         connection.environment_type = EnvironmentType::PROD;
         connection.idle_timeout_minutes = Some(15);
         connection.client_name = Some("reports".to_string());
+        connection.redis_topology = RedisTopology::Sentinel {
+            service_name: "main".to_string(),
+            nodes: vec!["sentinel-2:26379".to_string()],
+        };
 
         let saved_id = db
             .save_connection(&connection)
@@ -357,6 +384,7 @@ mod tests {
         assert_eq!(loaded.environment_type, EnvironmentType::PROD);
         assert_eq!(loaded.idle_timeout_minutes, Some(15));
         assert_eq!(loaded.client_name.as_deref(), Some("reports"));
+        assert_eq!(loaded.redis_topology, connection.redis_topology);
 
         // SSH fields
         assert_eq!(loaded.ssh_host.as_deref(), Some("bastion.example.com"));

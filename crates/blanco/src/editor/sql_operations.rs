@@ -416,6 +416,118 @@ pub(crate) fn keyword_case_edit(
     Some((start..end, replacement))
 }
 
+struct LineCommentEdit {
+    range: Range<usize>,
+    replacement: String,
+    selection: Range<usize>,
+}
+
+fn line_comment_edit(text: &str, selection: Range<usize>) -> Option<LineCommentEdit> {
+    let before = text.get(..selection.start)?;
+    text.get(selection.clone())?;
+    let start = before.rfind('\n').map_or(0, |offset| offset + 1);
+    // A selection ending at the next line's start does not include that line.
+    let last = if !selection.is_empty() && text.get(..selection.end)?.ends_with('\n') {
+        selection.end - 1
+    } else {
+        selection.end
+    };
+    let end = text
+        .get(last..)?
+        .find('\n')
+        .map_or(text.len(), |offset| last + offset);
+    let source = text.get(start..end)?;
+    let lines: Vec<_> = source.split('\n').collect();
+    let uncomment = lines
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .all(|line| line.trim_start_matches([' ', '\t']).starts_with("--"));
+    let mut changes = Vec::new();
+    let mut offset = start;
+    for line in &lines {
+        let content = line.trim_start_matches([' ', '\t']);
+        let indentation = line.len() - content.len();
+        if !content.trim().is_empty() {
+            let removed = if uncomment {
+                if content.starts_with("-- ") { 3 } else { 2 }
+            } else {
+                0
+            };
+            changes.push((
+                offset + indentation,
+                removed,
+                if uncomment { "" } else { "-- " },
+            ));
+        } else if lines.len() == 1 && selection.is_empty() {
+            changes.push((offset + indentation, 0, "-- "));
+        }
+        offset += line.len() + 1;
+    }
+    if changes.is_empty() {
+        return None;
+    }
+    let map_offset = |position: usize| {
+        let mut mapped = position;
+        for &(offset, removed, inserted) in &changes {
+            if position >= offset {
+                mapped = mapped - removed.min(position - offset) + inserted.len();
+            }
+        }
+        mapped
+    };
+    let selection = map_offset(selection.start)..map_offset(selection.end);
+    let mut replacement = String::new();
+    let mut copied = start;
+    for (offset, removed, inserted) in changes {
+        replacement.push_str(text.get(copied..offset)?);
+        replacement.push_str(inserted);
+        copied = offset + removed;
+    }
+    replacement.push_str(text.get(copied..end)?);
+    Some(LineCommentEdit {
+        range: start..end,
+        replacement,
+        selection,
+    })
+}
+
+impl EditorPanel {
+    pub(crate) fn toggle_line_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self
+            .tabs
+            .get(self.active_tab_ix)
+            .and_then(TabType::connection_tab)
+        else {
+            return;
+        };
+        if !tab.context.db_type.supports_sql() {
+            return;
+        }
+        let editor = tab.editor.clone();
+        let state = editor.read(cx);
+        if !state.is_editable() {
+            return;
+        }
+        let reversed = state.is_selection_reversed();
+        let Some(edit) = line_comment_edit(&state.text().to_string(), state.selected_range())
+        else {
+            return;
+        };
+        editor.update(cx, |state, cx| {
+            let text_edit = lsp_types::TextEdit {
+                range: lsp_types::Range {
+                    start: state.text().offset_to_position(edit.range.start),
+                    end: state.text().offset_to_position(edit.range.end),
+                },
+                new_text: edit.replacement,
+            };
+            // One replacement keeps all selected lines in the same undo step.
+            state.apply_lsp_edits(&vec![text_edit], window, cx);
+            state.set_selected_range_with_direction(edit.selection, reversed, window, cx);
+        });
+    }
+}
+
 impl EditorPanel {
     /// Change the case of the keywords in the selection, or in the statement
     /// at the cursor when nothing is selected.
@@ -480,11 +592,11 @@ impl EditorPanel {
 
 #[cfg(test)]
 mod format_tests {
-    use gpui::{TestAppContext, VisualTestContext};
-    use gpui_component::input::Undo;
+    use gpui::{AppContext as _, TestAppContext, VisualTestContext};
+    use gpui_component::input::{Redo, Undo};
 
-    use super::{KeywordCase, keyword_case_edit};
-    use crate::app::{LowerCaseKeywords, UpperCaseKeywords};
+    use super::{KeywordCase, keyword_case_edit, line_comment_edit};
+    use crate::app::{LowerCaseKeywords, ToggleLineComment, UpperCaseKeywords};
     use crate::test_harness::{TestHarness, set_editor_text};
 
     /// Format replaces exactly the statement at the cursor when multibyte
@@ -617,6 +729,155 @@ mod format_tests {
         let editor = editor_of(&harness, &cx);
         editor.read_with(&cx, |editor, _| {
             assert_eq!(editor.text().to_string(), "get select")
+        });
+    }
+
+    #[test]
+    fn line_comment_handles_lines_indentation_and_endpoints() {
+        let cases = [
+            ("select 1", 3..3, "-- select 1", 6..6),
+            (
+                "  select 1\n\tselect 2\nselect 3",
+                3..21,
+                "  -- select 1\n\t-- select 2\nselect 3",
+                6..27,
+            ),
+            ("one\ntwo\nthree", 0..4, "-- one\ntwo\nthree", 3..7),
+            ("one\ntwo\nthree", 1..5, "-- one\n-- two\nthree", 4..11),
+            ("-- one\n--two", 0..12, "one\ntwo", 0..7),
+            ("-- one\ntwo", 0..10, "-- -- one\n-- two", 3..16),
+            (
+                "select 'å'\r\n\tselect '猫'",
+                0..26,
+                "-- select 'å'\r\n\t-- select '猫'",
+                3..32,
+            ),
+            ("\n", 1..1, "\n-- ", 4..4),
+            ("", 0..0, "-- ", 3..3),
+            ("  ", 2..2, "  -- ", 5..5),
+        ];
+        for (text, selection, expected, expected_selection) in cases {
+            let edit = line_comment_edit(text, selection).expect("comment edit");
+            let mut result = text.to_string();
+            result.replace_range(edit.range, &edit.replacement);
+            assert_eq!(result, expected, "source: {text:?}");
+            assert_eq!(edit.selection, expected_selection, "source: {text:?}");
+        }
+    }
+
+    #[test]
+    fn line_comment_preserves_blank_lines_and_round_trips() {
+        for text in ["  one\n\n\ttwo\n", "å\r\n  \r\n猫", "--one\n-- two"] {
+            let edit = line_comment_edit(text, 0..text.len()).expect("comment edit");
+            let mut result = text.to_string();
+            result.replace_range(edit.range, &edit.replacement);
+            let edit = line_comment_edit(&result, edit.selection).expect("uncomment edit");
+            result.replace_range(edit.range, &edit.replacement);
+            // Existing comments without a space are normalized when re-commented.
+            assert_eq!(result, text.replace("--one", "-- one"));
+        }
+        assert!(line_comment_edit("  \r\n\t", 0..5).is_none());
+    }
+
+    #[gpui::test]
+    async fn line_comment_shortcut_preserves_direction_and_undo(cx: &mut TestAppContext) {
+        let harness = TestHarness::new(cx);
+        let mut cx = VisualTestContext::from_window(harness.window_handle.into(), cx);
+        cx.update(|_, cx| {
+            let bindings = crate::keybindings::customizable_key_bindings(
+                &crate::settings::Settings::default(),
+                cx,
+            );
+            cx.bind_keys(bindings);
+        });
+        let sql = "  select 'å';\n\tselect 2;\nselect 3;";
+        set_editor_text(&harness, sql, &mut cx);
+        let editor = editor_of(&harness, &cx);
+        let end = sql.find("select 3").expect("last line");
+        editor.update_in(&mut cx, |editor, window, cx| {
+            editor.focus(window, cx);
+            editor.set_selected_range_with_direction(0..end, true, window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("secondary-/");
+        cx.run_until_parked();
+        let commented = "  -- select 'å';\n\t-- select 2;\nselect 3;";
+        editor.read_with(&cx, |editor, _| {
+            assert_eq!(editor.text().to_string(), commented);
+            assert_eq!(editor.selected_range(), 0..end + 6);
+            assert!(editor.is_selection_reversed());
+        });
+        cx.simulate_keystrokes("secondary-/");
+        cx.run_until_parked();
+        editor.read_with(&cx, |editor, _| {
+            assert_eq!(editor.text().to_string(), sql);
+            assert_eq!(editor.selected_range(), 0..end);
+            assert!(editor.is_selection_reversed());
+        });
+        cx.dispatch_action(Undo);
+        cx.run_until_parked();
+        editor.read_with(&cx, |editor, _| {
+            assert_eq!(editor.text().to_string(), commented)
+        });
+        cx.dispatch_action(Undo);
+        cx.run_until_parked();
+        editor.read_with(&cx, |editor, _| assert_eq!(editor.text().to_string(), sql));
+        cx.dispatch_action(Redo);
+        cx.run_until_parked();
+        editor.read_with(&cx, |editor, _| {
+            assert_eq!(editor.text().to_string(), commented)
+        });
+    }
+
+    #[gpui::test]
+    async fn line_comment_custom_shortcut_and_non_editor_focus(cx: &mut TestAppContext) {
+        let harness = TestHarness::new(cx);
+        let mut cx = VisualTestContext::from_window(harness.window_handle.into(), cx);
+        cx.update(|_, cx| {
+            let mut settings = crate::settings::Settings::default();
+            settings
+                .keybindings
+                .insert("ToggleLineComment".into(), "secondary-shift-7".into());
+            cx.bind_keys(crate::keybindings::customizable_key_bindings(&settings, cx));
+        });
+        set_editor_text(&harness, "select 1", &mut cx);
+        let editor = editor_of(&harness, &cx);
+        editor.update_in(&mut cx, |editor, window, cx| editor.focus(window, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("secondary-/");
+        cx.run_until_parked();
+        editor.read_with(&cx, |editor, _| {
+            assert_eq!(editor.text().to_string(), "select 1")
+        });
+        cx.simulate_keystrokes("secondary-shift-7");
+        cx.run_until_parked();
+        editor.read_with(&cx, |editor, _| {
+            assert_eq!(editor.text().to_string(), "-- select 1")
+        });
+        let input = cx.update(|window, cx| {
+            let input = cx.new(|cx| gpui_component::input::InputState::new(window, cx));
+            input.update(cx, |input, cx| input.focus(window, cx));
+            input
+        });
+        cx.simulate_keystrokes("secondary-shift-7");
+        cx.run_until_parked();
+        editor.read_with(&cx, |editor, _| {
+            assert_eq!(editor.text().to_string(), "-- select 1")
+        });
+        drop(input);
+    }
+
+    #[gpui::test]
+    async fn line_comment_leaves_redis_tabs_alone(cx: &mut TestAppContext) {
+        let harness = TestHarness::new_with_db_type(cx, database::DatabaseType::Redis);
+        let mut cx = VisualTestContext::from_window(harness.window_handle.into(), cx);
+        set_editor_text(&harness, "get key", &mut cx);
+        let editor = editor_of(&harness, &cx);
+        editor.update_in(&mut cx, |editor, window, cx| editor.focus(window, cx));
+        cx.dispatch_action(ToggleLineComment);
+        cx.run_until_parked();
+        editor.read_with(&cx, |editor, _| {
+            assert_eq!(editor.text().to_string(), "get key")
         });
     }
 

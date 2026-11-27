@@ -389,7 +389,7 @@ fn build_object_item(
     item_key: String,
     table: &DatabaseTable,
 ) -> (DatabaseItemType, TreeItem<TreeItemMetadata>) {
-    let (icon, color, kind) = icon_for_item_type(table.item_type);
+    let (icon, color, kind) = icon_for_table(table);
 
     let metadata = TreeItemMetadata {
         connection_id,
@@ -538,7 +538,7 @@ fn fold_keys_into_namespaces(
     let entries = leaves
         .into_iter()
         .map(|leaf| {
-            let segments: Vec<String> = leaf.label.split(separator).map(str::to_string).collect();
+            let segments = namespace_segments(&leaf.label, separator);
             (segments, leaf)
         })
         .collect();
@@ -549,6 +549,29 @@ fn fold_keys_into_namespaces(
         &folder_icon,
         entries,
     )
+}
+
+/// The namespace levels of a key: its text split on `separator`, except
+/// inside a Redis Cluster hash tag (`user:{tenant:42}:profile`), whose
+/// braces pick the key's slot and keep what they hold together.
+fn namespace_segments(key: &str, separator: char) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut in_tag = false;
+    for character in key.chars() {
+        match character {
+            '{' if !in_tag => in_tag = true,
+            '}' if in_tag => in_tag = false,
+            character if character == separator && !in_tag => {
+                segments.push(std::mem::take(&mut current));
+                continue;
+            }
+            _ => {}
+        }
+        current.push(character);
+    }
+    segments.push(current);
+    segments
 }
 
 /// One level of the namespace fold: group entries by their leading segment,
@@ -627,6 +650,16 @@ fn fold_namespace_level(
     folders
 }
 
+fn icon_for_table(table: &DatabaseTable) -> (IconName, TreeIconColor, TreeItemKind) {
+    let (icon, color, kind) = icon_for_item_type(table.item_type);
+    let icon = if table.item_type == DatabaseItemType::Table && table.is_hypertable {
+        IconName::TableZap
+    } else {
+        icon
+    };
+    (icon, color, kind)
+}
+
 /// Pick the icon, color, and metadata kind to render for a given object kind.
 fn icon_for_item_type(item_type: DatabaseItemType) -> (IconName, TreeIconColor, TreeItemKind) {
     match item_type {
@@ -669,6 +702,32 @@ fn schema_object(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hypertables_keep_table_behavior_with_a_distinct_icon() {
+        let mut table = DatabaseTable {
+            name: "metrics".to_string(),
+            _schema: Some("public".to_string()),
+            item_type: DatabaseItemType::Table,
+            size_bytes: None,
+            relative_size: None,
+            comment: None,
+            parent: None,
+            is_hypertable: false,
+        };
+        let (icon, _, kind) = icon_for_table(&table);
+        assert!(matches!(icon, IconName::Sheet));
+        assert_eq!(kind, TreeItemKind::Table);
+
+        table.is_hypertable = true;
+        let (icon, color, kind) = icon_for_table(&table);
+        assert!(matches!(icon, IconName::TableZap));
+        assert!(matches!(color, TreeIconColor::Green));
+        assert_eq!(kind, TreeItemKind::Table);
+
+        table.item_type = DatabaseItemType::View;
+        assert!(matches!(icon_for_table(&table).0, IconName::Eye));
+    }
 
     fn object(
         item_type: DatabaseItemType,
@@ -858,5 +917,16 @@ mod tests {
             ids(&sub_partitioned.children),
             ["table:measurements_2026_eu"]
         );
+    }
+
+    #[test]
+    fn key_namespaces_keep_hash_tags_whole() {
+        assert_eq!(
+            namespace_segments("user:{tenant:42}:profile", ':'),
+            ["user", "{tenant:42}", "profile"]
+        );
+        assert_eq!(namespace_segments("a:b:", ':'), ["a", "b", ""]);
+        // An unclosed brace is no tag, but text without separators after it.
+        assert_eq!(namespace_segments("odd:{open:x", ':'), ["odd", "{open:x"]);
     }
 }

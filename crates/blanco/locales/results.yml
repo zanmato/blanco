@@ -369,9 +369,6 @@ results:
     ttl_badge:
       en: "ttl:"
       sv: "ttl:"
-    compressed_badge:
-      en: "compressed:"
-      sv: "komprimerad:"
     set_ttl:
       en: "Set TTL…"
       sv: "Ange TTL…"
@@ -381,6 +378,154 @@ results:
     missing_key:
       en: "(key does not exist)"
       sv: "(nyckeln finns inte)"
+  key_inspector:
+    filter_placeholder:
+      en: "Filter loaded elements"
+      sv: "Filtrera inlästa element"
+    read_failed:
+      en: "Could not read the key: %{error}"
+      sv: "Kunde inte läsa nyckeln: %{error}"
+    edit_failed:
+      en: "Could not change the key: %{error}"
+      sv: "Kunde inte ändra nyckeln: %{error}"
+    confirm_delete_title:
+      en: "Delete %{key}?"
+      sv: "Ta bort %{key}?"
+    delete_key:
+      en: "Delete Key"
+      sv: "Ta bort nyckel"
+    confirm_write_title:
+      en: "Run this change?"
+      sv: "Köra den här ändringen?"
+    run:
+      en: "Run"
+      sv: "Kör"
+    environment_note:
+      en: "This connection is tagged %{environment}."
+      sv: "Anslutningen är märkt %{environment}."
+    cancel:
+      en: "Cancel"
+      sv: "Avbryt"
+    rename_title:
+      en: "Rename %{key}"
+      sv: "Byt namn på %{key}"
+    rename:
+      en: "Rename"
+      sv: "Byt namn"
+    rename_menu:
+      en: "Rename…"
+      sv: "Byt namn…"
+    field:
+      en: "Field"
+      sv: "Fält"
+    score:
+      en: "Score"
+      sv: "Poäng"
+    value:
+      en: "Value"
+      sv: "Värde"
+    member:
+      en: "Member"
+      sv: "Medlem"
+    stream_fields:
+      en: "Fields"
+      sv: "Fält"
+    not_hex:
+      en: "A binary value is edited as hex, such as 0x0aff"
+      sv: "Ett binärt värde redigeras som hex, till exempel 0x0aff"
+    invalid_json:
+      en: "Not valid JSON: %{error}"
+      sv: "Ogiltig JSON: %{error}"
+    invalid_score:
+      en: "The score must be a number"
+      sv: "Poängen måste vara ett tal"
+    stream_line:
+      en: "“%{line}” is not field=value"
+      sv: "”%{line}” är inte fält=värde"
+    stream_empty:
+      en: "An entry needs at least one field=value line"
+      sv: "En post behöver minst en rad fält=värde"
+    loaded_of:
+      en: "%{loaded} of %{total} loaded"
+      sv: "%{loaded} av %{total} inlästa"
+    size_badge:
+      en: "size:"
+      sv: "storlek:"
+    encoding_badge:
+      en: "encoding:"
+      sv: "kodning:"
+    memory_badge:
+      en: "memory:"
+      sv: "minne:"
+    decoded_badge:
+      en: "decoded:"
+      sv: "avkodad:"
+    reload:
+      en: "Reload"
+      sv: "Läs in igen"
+    edit_value:
+      en: "Edit"
+      sv: "Redigera"
+    show_decoded:
+      en: "Show Decoded"
+      sv: "Visa avkodat"
+    show_stored:
+      en: "Show Stored Bytes"
+      sv: "Visa lagrade byte"
+    copy:
+      en: "Copy"
+      sv: "Kopiera"
+    load_more:
+      en: "Load More"
+      sv: "Läs in fler"
+    partial_string:
+      en: "Only the start of this value is read. Read all of it to edit it."
+      sv: "Bara början av värdet är inläst. Läs in hela för att redigera det."
+    add_field:
+      en: "Add Field"
+      sv: "Lägg till fält"
+    add_entry:
+      en: "Add Entry"
+      sv: "Lägg till post"
+    add_element:
+      en: "Add Element"
+      sv: "Lägg till element"
+    add_member:
+      en: "Add Member"
+      sv: "Lägg till medlem"
+    filter_loaded_only:
+      en: "The filter only searches what is loaded."
+      sv: "Filtret söker bara i det som är inläst."
+    binary_note:
+      en: "Binary, edited as hex."
+      sv: "Binärt, redigeras som hex."
+    read_only_note:
+      en: "Shown decoded, so it cannot be edited here. Edit it in a query tab."
+      sv: "Visas avkodat och kan därför inte redigeras här. Redigera det i en frågeflik."
+    stream_note:
+      en: "One field=value per line. The server gives the entry its id."
+      sv: "Ett fält=värde per rad. Servern ger posten dess id."
+    add:
+      en: "Add"
+      sv: "Lägg till"
+    save:
+      en: "Save"
+      sv: "Spara"
+    add_first:
+      en: "Add First"
+      sv: "Lägg till först"
+    add_last:
+      en: "Add Last"
+      sv: "Lägg till sist"
+    remove:
+      en: "Remove"
+      sv: "Ta bort"
+    close:
+      en: "Close"
+      sv: "Stäng"
+    unsupported_type:
+      en: "Blanco cannot show %{type_name} values yet. Read them with the module's commands in a query tab."
+      sv: "Blanco kan inte visa värden av typen %{type_name} än. Läs dem med modulens kommandon i en frågeflik."
   key_ttl:
     seconds_placeholder:
       en: "Seconds"
@@ -439,6 +584,12 @@ results:
     close:
       en: "Close"
       sv: "Stäng"
+    no_differences:
+      en: "No differences"
+      sv: "Inga skillnader"
+    patch_failed:
+      en: "Could not show the comparison: %{error}"
+      sv: "Kunde inte visa jämförelsen: %{error}"
   deferred:
     row_gone:
       en: "Could not load the full value: the row is no longer in the table"

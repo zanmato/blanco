@@ -165,6 +165,36 @@ connection_dialog:
   client_name:
     en: "Client Name"
     sv: "Klientnamn"
+  redis_topology:
+    en: "Servers"
+    sv: "Servrar"
+  redis_topology_standalone:
+    en: "One server"
+    sv: "En server"
+  redis_topology_cluster:
+    en: "Redis Cluster"
+    sv: "Redis Cluster"
+  redis_topology_sentinel:
+    en: "Sentinel"
+    sv: "Sentinel"
+  redis_sentinel_host:
+    en: "Sentinel Host"
+    sv: "Sentinel-värd"
+  redis_service_name:
+    en: "Primary Name (as Sentinel knows it)"
+    sv: "Primärens namn (som Sentinel känner den)"
+  redis_cluster_nodes:
+    en: "Further Nodes (optional)"
+    sv: "Fler noder (valfritt)"
+  redis_sentinel_nodes:
+    en: "Further Sentinels (optional)"
+    sv: "Fler sentinels (valfritt)"
+  redis_nodes_placeholder:
+    en: "host:port, host:port"
+    sv: "värd:port, värd:port"
+  redis_verify_certificate:
+    en: "Verify the server certificate"
+    sv: "Kontrollera servercertifikatet"
   errors:
     idle_timeout_not_number:
       en: "Disconnect when idle must be a whole number of minutes."
@@ -196,6 +226,18 @@ connection_dialog:
     redis_database_index:
       en: "Database must be a numeric index (e.g. 0)"
       sv: "Databasen måste vara ett numeriskt index (t.ex. 0)"
+    redis_topology_ssh:
+      en: "A Redis Cluster or Sentinel cannot be reached through an SSH tunnel, since its servers are reached at the addresses they announce"
+      sv: "Ett Redis Cluster eller en Sentinel kan inte nås genom en SSH-tunnel, eftersom servrarna nås på de adresser de själva anger"
+    redis_node_invalid:
+      en: "%{node} is not a host:port"
+      sv: "%{node} är inte på formen värd:port"
+    redis_cluster_database:
+      en: "A Redis Cluster has database 0 only"
+      sv: "Ett Redis Cluster har bara databas 0"
+    redis_service_name_required:
+      en: "Sentinel needs the name of the primary to connect to"
+      sv: "Sentinel behöver namnet på primären att ansluta till"
     ssh_host_required:
       en: "SSH host is required"
       sv: "SSH-värd måste anges"

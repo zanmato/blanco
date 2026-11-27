@@ -4,7 +4,10 @@ extern crate rust_i18n;
 rust_i18n::i18n!("locales", fallback = "en");
 
 pub mod command;
+pub mod config;
 pub mod connection;
+mod decode;
+mod keys;
 
 pub use connection::RedisConnection;
 

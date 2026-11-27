@@ -526,6 +526,9 @@ settings:
       FormatQuery:
         en: Format SQL
         sv: Formatera SQL
+      ToggleLineComment:
+        en: Toggle line comment
+        sv: Växla radkommentar
       UpperCaseKeywords:
         en: Upper case keywords
         sv: Nyckelord med versaler

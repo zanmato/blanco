@@ -15,11 +15,10 @@ use gpui::{
     ParentElement, Render, Styled, Window, div, prelude::FluentBuilder,
 };
 use gpui_component::{
-    ActiveTheme, Icon, IconName, IndexPath, Sizable as _, WindowExt as _,
+    ActiveTheme, Icon, IconName, IndexPath, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputState},
-    notification::NotificationType,
     select::{Select, SelectState},
     switch::Switch,
     v_flex,
@@ -53,6 +52,7 @@ pub struct NewConnectionModal {
     mssql_form: MssqlForm,
     redis_form: redis::RedisForm,
     is_testing: bool,
+    test_feedback: Option<Result<(), String>>,
     editing_connection_id: Option<i64>,
     db_type_locked: bool,
     #[cfg(test)]
@@ -180,6 +180,7 @@ impl NewConnectionModal {
             mssql_form,
             redis_form,
             is_testing: false,
+            test_feedback: None,
             editing_connection_id,
             db_type_locked,
             #[cfg(test)]
@@ -282,10 +283,12 @@ impl NewConnectionModal {
             return;
         }
 
+        self.test_feedback = None;
         let connector_type = self.get_selected_connector_type(cx);
 
         if let Some(error) = self.validate(&connector_type, cx) {
-            window.push_notification((NotificationType::Error, error), cx);
+            self.test_feedback = Some(Err(error));
+            cx.notify();
             return;
         }
 
@@ -301,13 +304,10 @@ impl NewConnectionModal {
             match self.build_connection_data(&connector_type, name, environment_type, cx) {
                 Some(data) => data,
                 None => {
-                    window.push_notification(
-                        (
-                            NotificationType::Error,
-                            t!("connection_dialog.errors.required_fields"),
-                        ),
-                        cx,
-                    );
+                    self.test_feedback = Some(Err(
+                        t!("connection_dialog.errors.required_fields").into_owned()
+                    ));
+                    cx.notify();
                     return;
                 }
             };
@@ -318,13 +318,10 @@ impl NewConnectionModal {
         let config = match data_with_id.to_connection_config() {
             Some(c) => c,
             None => {
-                window.push_notification(
-                    (
-                        NotificationType::Error,
-                        t!("connection_dialog.errors.config_failed"),
-                    ),
-                    cx,
-                );
+                self.test_feedback = Some(Err(
+                    t!("connection_dialog.errors.config_failed").into_owned()
+                ));
+                cx.notify();
                 return;
             }
         };
@@ -334,13 +331,10 @@ impl NewConnectionModal {
 
         let db_service = database::DatabaseService::global(cx).clone();
 
-        // `spawn_in` hands the async block an `AsyncWindowContext` so the result
-        // can be surfaced as a window notification rather than inline in the
-        // modal's scrollable body.
         cx.spawn_in(window, async move |this, window| {
             let result = db_service.test_connection(&config).await;
 
-            this.update_in(window, |modal, window, cx| {
+            this.update_in(window, |modal, _window, cx| {
                 modal.is_testing = false;
                 cx.notify();
 
@@ -354,22 +348,9 @@ impl NewConnectionModal {
                     );
                 }
 
-                match result {
-                    Ok(()) => window.push_notification(
-                        (
-                            NotificationType::Success,
-                            t!("connection_dialog.test_succeeded"),
-                        ),
-                        cx,
-                    ),
-                    Err(err) => window.push_notification(
-                        (
-                            NotificationType::Error,
-                            t!("connection_dialog.test_failed", error = format!("{err:#}")),
-                        ),
-                        cx,
-                    ),
-                }
+                modal.test_feedback = Some(result.map_err(|err| {
+                    t!("connection_dialog.test_failed", error = format!("{err:#}")).into_owned()
+                }));
             })
             .ok();
         })
@@ -808,6 +789,34 @@ impl Render for NewConnectionModal {
                                     .text_color(cx.theme().muted_foreground)
                                     .child(t!("connection_dialog.idle_timeout_help")),
                             ),
+                    )
+                })
+                .when_some(self.test_feedback.as_ref(), |this, result| {
+                    let color = if result.is_ok() {
+                        cx.theme().green
+                    } else {
+                        cx.theme().danger
+                    };
+                    this.child(
+                        h_flex()
+                            .items_start()
+                            .gap_2()
+                            .p_3()
+                            .rounded(cx.theme().radius)
+                            .bg(color.opacity(0.1))
+                            .text_color(color)
+                            .child(
+                                Icon::new(if result.is_ok() {
+                                    IconName::Check
+                                } else {
+                                    IconName::CircleX
+                                })
+                                .size_4(),
+                            )
+                            .child(div().flex_1().min_w_0().text_sm().child(match result {
+                                Ok(()) => t!("connection_dialog.test_succeeded").into_owned(),
+                                Err(error) => error.clone(),
+                            })),
                     )
                 })
                 .when(self.is_testing, |this| {

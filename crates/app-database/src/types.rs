@@ -181,6 +181,8 @@ pub struct ConnectionData {
     /// The name Redis connections give themselves with `CLIENT SETNAME`.
     /// `None` uses `Blanco`.
     pub client_name: Option<String>,
+    /// How a Redis connection's servers are laid out.
+    pub redis_topology: database::RedisTopology,
 }
 
 impl std::fmt::Debug for ConnectionData {
@@ -222,6 +224,7 @@ impl std::fmt::Debug for ConnectionData {
             .field("idle_timeout_minutes", &self.idle_timeout_minutes)
             .field("ask_secrets", &self.ask_secrets)
             .field("client_name", &self.client_name)
+            .field("redis_topology", &self.redis_topology)
             .finish()
     }
 }
@@ -303,6 +306,7 @@ impl ConnectionData {
             idle_timeout_minutes: None,
             ask_secrets: Vec::new(),
             client_name: None,
+            redis_topology: database::RedisTopology::Standalone,
         }
     }
 
@@ -348,6 +352,7 @@ impl ConnectionData {
             idle_timeout_minutes: None,
             ask_secrets: Vec::new(),
             client_name: None,
+            redis_topology: database::RedisTopology::Standalone,
         }
     }
 
@@ -497,7 +502,8 @@ impl ConnectionData {
                 .with_read_only(self.read_only)
                 .with_idle_timeout_minutes(self.idle_timeout_minutes)
                 .with_ask_secrets(self.ask_secrets.clone())
-                .with_client_name(self.client_name.clone()),
+                .with_client_name(self.client_name.clone())
+                .with_redis_topology(self.redis_topology.clone()),
         )
     }
 }

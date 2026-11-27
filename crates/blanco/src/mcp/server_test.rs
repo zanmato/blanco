@@ -10,9 +10,11 @@ use app_database::AppDatabase;
 use axum::http::{HeaderName, HeaderValue};
 use database::{ConnectionConfig, DatabaseService};
 use rmcp::ServiceExt as _;
-use rmcp::model::CallToolRequestParams;
+use rmcp::model::{CallToolRequest, CallToolRequestParams, ClientRequest};
+use rmcp::service::PeerRequestOptions;
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use super::bridge::{McpBridgeClient, McpRequest, TabSummary, WriteAnswer, send_reply};
@@ -26,6 +28,10 @@ struct TestServer {
     confirmations: Arc<Mutex<Vec<Vec<String>>>>,
     /// The tab id every foreground request named, in order.
     requested_tabs: Arc<Mutex<Vec<Option<u64>>>>,
+    /// How the fake foreground answers write confirmations. `None` holds the
+    /// reply in `held_replies` without answering, as an open dialog does.
+    confirm_answer: Arc<Mutex<Option<WriteAnswer>>>,
+    held_replies: Arc<Mutex<Vec<smol::channel::Sender<WriteAnswer>>>>,
     cancellation: CancellationToken,
     _bridge_task: tokio::task::JoinHandle<()>,
     _serve_task: tokio::task::JoinHandle<anyhow::Result<()>>,
@@ -42,6 +48,8 @@ impl Drop for TestServer {
 async fn start_test_server() -> TestServer {
     let confirmations = Arc::new(Mutex::new(Vec::new()));
     let requested_tabs = Arc::new(Mutex::new(Vec::new()));
+    let confirm_answer = Arc::new(Mutex::new(Some(WriteAnswer::RunAndRemember)));
+    let held_replies = Arc::new(Mutex::new(Vec::new()));
     let runtime_handle = tokio::runtime::Handle::current();
     let app_database = AppDatabase::new_in_memory(runtime_handle.clone())
         .await
@@ -62,6 +70,8 @@ async fn start_test_server() -> TestServer {
     let bridge_task = tokio::spawn({
         let confirmations = confirmations.clone();
         let requested_tabs = requested_tabs.clone();
+        let confirm_answer = confirm_answer.clone();
+        let held_replies = held_replies.clone();
         async move {
             while let Ok(request) = receiver.recv().await {
                 requested_tabs
@@ -110,9 +120,13 @@ async fn start_test_server() -> TestServer {
                             .lock()
                             .expect("confirmations lock")
                             .push(confirmation.rememberable_kinds);
-                        reply
-                            .try_send(WriteAnswer::RunAndRemember)
-                            .expect("answer the confirmation");
+                        let answer = confirm_answer.lock().expect("answer lock").clone();
+                        match answer {
+                            Some(answer) => {
+                                reply.try_send(answer).expect("answer the confirmation")
+                            }
+                            None => held_replies.lock().expect("held lock").push(reply),
+                        }
                     }
                     _ => {}
                 }
@@ -137,6 +151,8 @@ async fn start_test_server() -> TestServer {
         token,
         confirmations,
         requested_tabs,
+        confirm_answer,
+        held_replies,
         cancellation,
         _bridge_task: bridge_task,
         _serve_task: serve_task,
@@ -354,6 +370,74 @@ async fn remembered_write_kinds_skip_the_dialog_for_that_session_only() {
 
     first.cancel().await.expect("close first client");
     second.cancel().await.expect("close second client");
+}
+
+fn run_sql_params(sql: &str) -> CallToolRequestParams {
+    CallToolRequestParams::new("run_sql").with_arguments(serde_json::Map::from_iter([
+        ("connection_id".to_string(), serde_json::json!(1)),
+        ("sql".to_string(), serde_json::json!(sql)),
+    ]))
+}
+
+/// An agent that gives up on a write (its own tool timeout, usually) cancels
+/// the request. The dialog's reply must close then, which turns its Run
+/// button off, rather than staying live until Blanco's own timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_write_request_lets_go_of_its_dialog() {
+    let server = start_test_server().await;
+    *server.confirm_answer.lock().expect("lock") = None;
+    let client = connect(&server).await;
+
+    let handle = client
+        .peer()
+        .send_cancellable_request(
+            ClientRequest::CallToolRequest(CallToolRequest::new(run_sql_params(
+                "CREATE TABLE never (id INTEGER)",
+            ))),
+            PeerRequestOptions::no_options(),
+        )
+        .await
+        .expect("send run_sql");
+    let reply = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(reply) = server.held_replies.lock().expect("lock").pop() {
+                return reply;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the write asks for confirmation");
+    assert!(!reply.is_closed());
+
+    handle
+        .cancel(Some("tool timeout".to_string()))
+        .await
+        .expect("cancel the request");
+    tokio::time::timeout(Duration::from_secs(5), reply.closed())
+        .await
+        .expect("the server stops waiting on the dialog");
+
+    client.cancel().await.expect("close client");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_declined_write_tells_the_agent_the_reason() {
+    let server = start_test_server().await;
+    *server.confirm_answer.lock().expect("lock") = Some(WriteAnswer::RefuseWithReason(
+        "Wrap it in a transaction".to_string(),
+    ));
+    let client = connect(&server).await;
+
+    let result = client
+        .call_tool(run_sql_params("CREATE TABLE refused (id INTEGER)"))
+        .await
+        .expect("call run_sql");
+    assert_eq!(result.is_error, Some(true));
+    let text = format!("{result:?}");
+    assert!(text.contains("Wrap it in a transaction"), "{text}");
+
+    client.cancel().await.expect("close client");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

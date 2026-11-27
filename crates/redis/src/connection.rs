@@ -1,12 +1,17 @@
-use anyhow::{Result, anyhow};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use blanco_core::{
-    Connection, KeyListing, KeyValueResult, QueryResult, RedisType, RedisValue, StatementTimer,
+    Connection, KeyEdit, KeyListing, KeyValuePage, KeyValueResult, QueryResult, RedisType,
+    StatementTimer,
 };
 use fred::prelude::*;
 use fred::types::{ClusterHash, CustomCommand};
+use futures::StreamExt as _;
 
 use crate::command::{key_to_string, reply_to_query_result, tokenize, value_to_string};
+use crate::config::{self, Topology};
 
 /// Number of logical databases to assume when `CONFIG GET databases` is
 /// unavailable (the Redis default).
@@ -16,63 +21,125 @@ const DEFAULT_DATABASE_COUNT: u8 = 16;
 /// keyspace can't stall the sidebar.
 const SCAN_KEY_CAP: usize = 1000;
 
-/// The `client_name` query parameter of a connection URL is Blanco's, not
-/// the driver's: it is taken off and sent with `CLIENT SETNAME`.
-const CLIENT_NAME_PARAM: &str = "client_name";
+/// Times a dropped connection is opened again before its commands fail.
+const RECONNECT_ATTEMPTS: u32 = 10;
+
+/// Keys asked for per `SCAN` round trip.
+const SCAN_COUNT: u32 = 500;
+
+/// Commands that turn the connection into a stream of pushed messages until
+/// it is reset, which a query tab cannot show and which would leave the
+/// session unusable for the next command.
+const STREAMING_COMMANDS: &[&str] = &[
+    "SUBSCRIBE",
+    "PSUBSCRIBE",
+    "SSUBSCRIBE",
+    "MONITOR",
+    "SYNC",
+    "PSYNC",
+];
+
+/// Commands that wait on the server for data, which fred has to know to
+/// keep its pipelining from queueing other commands behind them.
+const BLOCKING_COMMANDS: &[&str] = &[
+    "BLPOP",
+    "BRPOP",
+    "BLMOVE",
+    "BRPOPLPUSH",
+    "BLMPOP",
+    "BZPOPMIN",
+    "BZPOPMAX",
+    "BZMPOP",
+    "WAIT",
+    "WAITAOF",
+];
 
 pub struct RedisConnection {
-    client: Client,
+    /// Runs what the user types. `SELECT`, `MULTI`, `CLIENT SETNAME` and
+    /// blocking commands typed in a query tab stay on this connection.
+    pub(crate) session: Client,
+    /// The sidebar's listings and the key inspector's reads and edits, on a
+    /// connection of their own so they neither wait behind a blocking
+    /// command in the session nor see its `SELECT` or open `MULTI`.
+    pub(crate) catalog: Client,
     display_name: String,
     client_name: Option<String>,
+    topology: Topology,
+    /// The database a `SELECT` in the session moved to, chosen again when
+    /// the session reconnects.
+    session_database: Arc<Mutex<Option<i64>>>,
 }
 
 impl RedisConnection {
-    /// Build (but do not yet connect) a Redis client from a `redis://` /
-    /// `rediss://` URL. Call [`Connection::connect`] to establish the link.
+    /// Build (but do not yet connect) a Redis client from a connection URL
+    /// (see [`config`]). Call [`Connection::connect`] to establish the link.
     pub fn from_connection_string(connection_string: &str) -> Result<Self> {
-        let (connection_string, client_name) = take_client_name(connection_string);
-        let connection_string = connection_string.as_str();
-        let config = Config::from_url(connection_string)
-            .map_err(|e| anyhow!(t!("redis.invalid_url", error = e)))?;
-        let client = Builder::from_config(config)
-            .build()
-            .map_err(|e| anyhow!(t!("redis.client_failed", error = e)))?;
-
-        // Derive a display name from the URL without leaking the password.
-        let display_name = match url::Url::parse(connection_string) {
-            Ok(url) => {
-                let host = url.host_str().unwrap_or("localhost");
-                let port = url.port().unwrap_or(6379);
-                let db = url.path().trim_start_matches('/');
-                if db.is_empty() {
-                    format!("{host}:{port}")
-                } else {
-                    format!("{host}:{port}/{db}")
-                }
-            }
-            Err(_) => connection_string.to_string(),
+        let options = config::parse(connection_string)?;
+        let build = |config: Config| {
+            let mut builder = Builder::from_config(config);
+            builder
+                .set_policy(ReconnectPolicy::new_exponential(
+                    RECONNECT_ATTEMPTS,
+                    100,
+                    5_000,
+                    2,
+                ))
+                .with_connection_config(|connection| {
+                    // A command whose connection dropped may have run, so it
+                    // is not sent again: an INCR or LPUSH typed once must not
+                    // happen twice.
+                    connection.max_command_attempts = 1;
+                });
+            builder
+                .build()
+                .map_err(|e| anyhow!(t!("redis.client_failed", error = e)))
         };
-
         Ok(Self {
-            client,
-            display_name,
-            client_name,
+            session: build(options.config.clone())?,
+            catalog: build(options.config)?,
+            display_name: options.display_name,
+            client_name: options.client_name,
+            topology: options.topology,
+            session_database: Arc::new(Mutex::new(None)),
         })
     }
 
-    /// Run a raw command (already tokenized into name + args) and return the
-    /// decoded reply.
-    async fn run_command(&self, parts: &[String]) -> Result<Value> {
+    /// Run a raw command (already tokenized into name + args) in the session
+    /// and return the decoded reply.
+    async fn run_command(&self, parts: &[Vec<u8>]) -> Result<Value> {
         let (name, args) = parts
             .split_first()
             .ok_or_else(|| anyhow!(t!("redis.empty_command")))?;
-        let custom = CustomCommand::new(name.to_uppercase(), ClusterHash::FirstKey, false);
-        let args: Vec<Value> = args.iter().map(|a| Value::from(a.as_str())).collect();
+        let name = String::from_utf8_lossy(name).to_uppercase();
+        let subcommand = args
+            .first()
+            .map(|argument| String::from_utf8_lossy(argument).to_uppercase());
+        if STREAMING_COMMANDS.contains(&name.as_str())
+            || (name == "CLIENT" && subcommand.as_deref() == Some("REPLY"))
+        {
+            bail!(t!("redis.streaming_command", command = name));
+        }
+        let blocking = BLOCKING_COMMANDS.contains(&name.as_str())
+            || (matches!(name.as_str(), "XREAD" | "XREADGROUP")
+                && args
+                    .iter()
+                    .any(|argument| argument.eq_ignore_ascii_case(b"BLOCK")));
+        let custom = CustomCommand::new(name.clone(), ClusterHash::FirstKey, blocking);
+        let values: Vec<Value> = args
+            .iter()
+            .map(|argument| Value::Bytes(argument.clone().into()))
+            .collect();
         let reply: Value = self
-            .client
-            .custom(custom, args)
+            .session
+            .custom(custom, values)
             .await
             .map_err(|e| anyhow!("{e}"))?;
+        if name == "SELECT"
+            && let Some(database) = subcommand.and_then(|database| database.parse::<i64>().ok())
+            && let Ok(mut selected) = self.session_database.lock()
+        {
+            *selected = Some(database);
+        }
         Ok(reply)
     }
 
@@ -85,240 +152,89 @@ impl RedisConnection {
         self.run_command(&parts).await
     }
 
-    /// Iterate the keyspace with SCAN, returning up to `limit` keys matching
-    /// `pattern` and whether more matched.
+    /// Iterate the keyspace with SCAN, on every primary of a cluster,
+    /// returning up to `limit` keys matching `pattern` and whether more
+    /// matched.
     async fn scan_keys(&self, pattern: &str, limit: usize) -> Result<KeyListing> {
-        let mut cursor = "0".to_string();
         let mut keys = Vec::new();
-        loop {
-            let parts = vec![
-                "SCAN".to_string(),
-                cursor.clone(),
-                "MATCH".to_string(),
-                pattern.to_string(),
-                "COUNT".to_string(),
-                "500".to_string(),
-            ];
-            let reply = self.run_command(&parts).await?;
-            let Value::Array(items) = reply else {
-                break;
-            };
-            cursor = items
-                .first()
-                .and_then(value_to_string)
-                .unwrap_or_else(|| "0".to_string());
-            if let Some(Value::Array(batch)) = items.get(1) {
-                for key in batch {
-                    if let Some(key) = value_to_string(key) {
-                        keys.push(key);
-                    }
+        // One key past the limit says whether the listing is cut short. The
+        // stream stops scanning once it is dropped.
+        let wanted = limit.saturating_add(1);
+        if self.topology == Topology::Cluster {
+            let mut stream = self
+                .catalog
+                .scan_cluster_buffered(pattern, Some(SCAN_COUNT), None);
+            while keys.len() < wanted {
+                match stream.next().await {
+                    Some(key) => keys.push(key_to_string(&key.map_err(|e| anyhow!("{e}"))?)),
+                    None => break,
                 }
             }
-            if cursor == "0" || keys.len() > limit {
-                break;
+        } else {
+            let mut stream = self.catalog.scan_buffered(pattern, Some(SCAN_COUNT), None);
+            while keys.len() < wanted {
+                match stream.next().await {
+                    Some(key) => keys.push(key_to_string(&key.map_err(|e| anyhow!("{e}"))?)),
+                    None => break,
+                }
             }
         }
-        // A sweep that stopped early, or found more than asked for, leaves
-        // keys behind.
-        let truncated = cursor != "0" || keys.len() > limit;
+        let truncated = keys.len() > limit;
         keys.truncate(limit);
         Ok(KeyListing { keys, truncated })
     }
 
-    /// Name this client connection for `CLIENT LIST`.
-    async fn set_client_name(&self) {
-        if let Some(name) = &self.client_name
-            && let Err(error) = self
-                .run_command(&["CLIENT".into(), "SETNAME".into(), name.clone()])
-                .await
-        {
-            tracing::warn!("Failed to set the Redis client name: {error:#}");
+    /// Name a client connection for `CLIENT LIST`.
+    async fn set_client_name(client: &Client, name: &str) {
+        let custom = CustomCommand::new("CLIENT", ClusterHash::Random, false);
+        let named: Result<Value, _> = client
+            .custom(custom, vec![Value::from("SETNAME"), Value::from(name)])
+            .await;
+        if let Err(error) = named {
+            tracing::warn!("Failed to set the Redis client name: {error}");
         }
     }
 
-    /// Read the decoded value of `key`, dispatching on its Redis type.
-    async fn decode_value(
-        &self,
-        key_type: RedisType,
-        key: &str,
-    ) -> Result<(RedisValue, Option<String>)> {
-        let value = match key_type {
-            RedisType::String => {
-                let reply = self
-                    .run_command(&["GET".to_string(), key.to_string()])
-                    .await?;
-                let raw: &[u8] = match &reply {
-                    Value::Bytes(bytes) => bytes,
-                    Value::String(text) => text.as_bytes(),
-                    _ => &[],
-                };
-                if let Some((compression, text)) = decompress(raw) {
-                    return Ok((RedisValue::Str(text), Some(compression.to_string())));
+    /// Name the client on connecting and again on every reconnect, which
+    /// opens a server connection that has no name yet, and run `after` on
+    /// each reconnect too.
+    async fn start_client(
+        client: &Client,
+        name: Option<String>,
+        session_database: Option<Arc<Mutex<Option<i64>>>>,
+    ) -> Result<()> {
+        client.init().await.map_err(|e| anyhow!("{e}"))?;
+        if let Some(name) = &name {
+            Self::set_client_name(client, name).await;
+        }
+        let reconnected = client.clone();
+        let _reconnect_handler = client.on_reconnect(move |_| {
+            let client = reconnected.clone();
+            let name = name.clone();
+            let session_database = session_database.clone();
+            async move {
+                if let Some(name) = &name {
+                    Self::set_client_name(&client, name).await;
                 }
-                RedisValue::Str(value_to_string(&reply).unwrap_or_default())
+                let database = session_database
+                    .as_ref()
+                    .and_then(|selected| selected.lock().ok().and_then(|selected| *selected));
+                if let Some(database) = database
+                    && let Err(error) = client.select(database).await
+                {
+                    tracing::warn!("Failed to select Redis database {database} again: {error}");
+                }
+                Ok(())
             }
-            RedisType::List => {
-                let reply = self
-                    .run_command(&[
-                        "LRANGE".to_string(),
-                        key.to_string(),
-                        "0".to_string(),
-                        "-1".to_string(),
-                    ])
-                    .await?;
-                RedisValue::List(array_to_strings(reply))
-            }
-            RedisType::Set => {
-                let reply = self
-                    .run_command(&["SMEMBERS".to_string(), key.to_string()])
-                    .await?;
-                RedisValue::Set(array_to_strings(reply))
-            }
-            RedisType::Hash => {
-                let reply = self
-                    .run_command(&["HGETALL".to_string(), key.to_string()])
-                    .await?;
-                RedisValue::Hash(reply_to_field_pairs(reply))
-            }
-            RedisType::ZSet => {
-                let reply = self
-                    .run_command(&[
-                        "ZRANGE".to_string(),
-                        key.to_string(),
-                        "0".to_string(),
-                        "-1".to_string(),
-                        "WITHSCORES".to_string(),
-                    ])
-                    .await?;
-                let members = reply_to_field_pairs(reply)
-                    .into_iter()
-                    .map(|(member, score)| (member, score.parse::<f64>().unwrap_or(0.0)))
-                    .collect();
-                RedisValue::ZSet(members)
-            }
-            RedisType::Stream => {
-                let reply = self
-                    .run_command(&[
-                        "XRANGE".to_string(),
-                        key.to_string(),
-                        "-".to_string(),
-                        "+".to_string(),
-                    ])
-                    .await?;
-                RedisValue::Stream(parse_stream_entries(reply))
-            }
-            RedisType::None => RedisValue::None,
-        };
-        Ok((value, None))
+        });
+        Ok(())
     }
 }
 
-/// Split Blanco's `client_name` parameter off a connection URL.
-fn take_client_name(connection_string: &str) -> (String, Option<String>) {
-    let Ok(mut url) = url::Url::parse(connection_string) else {
-        return (connection_string.to_string(), None);
-    };
-    let mut client_name = None;
-    let others: Vec<(String, String)> = url
-        .query_pairs()
-        .filter_map(|(key, value)| {
-            if key == CLIENT_NAME_PARAM {
-                client_name = Some(value.to_string()).filter(|name| !name.is_empty());
-                None
-            } else {
-                Some((key.to_string(), value.to_string()))
-            }
-        })
-        .collect();
-    if others.is_empty() {
-        url.set_query(None);
-    } else {
-        url.query_pairs_mut().clear().extend_pairs(others);
-    }
-    (url.to_string(), client_name)
-}
-
-/// The value inside a gzip, zstd or lz4 frame, recognised by its magic bytes,
-/// with the compression's name. `None` for anything else, or a frame whose
-/// content is not text.
-fn decompress(bytes: &[u8]) -> Option<(&'static str, String)> {
-    use std::io::Read as _;
-
-    // Decompressed values are capped so a hostile value cannot exhaust memory.
-    const LIMIT: u64 = 64 * 1024 * 1024;
-    let mut out = Vec::new();
-    let compression = if bytes.starts_with(&[0x1f, 0x8b]) {
-        flate2::read::GzDecoder::new(bytes)
-            .take(LIMIT)
-            .read_to_end(&mut out)
-            .ok()?;
-        "gzip"
-    } else if bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
-        zstd::stream::read::Decoder::new(bytes)
-            .ok()?
-            .take(LIMIT)
-            .read_to_end(&mut out)
-            .ok()?;
-        "zstd"
-    } else if bytes.starts_with(&[0x04, 0x22, 0x4d, 0x18]) {
-        lz4_flex::frame::FrameDecoder::new(bytes)
-            .take(LIMIT)
-            .read_to_end(&mut out)
-            .ok()?;
-        "lz4"
-    } else {
-        return None;
-    };
-    Some((compression, String::from_utf8(out).ok()?))
-}
-
-/// Flatten a Redis array reply into display strings, dropping nils.
-fn array_to_strings(value: Value) -> Vec<String> {
-    match value {
-        Value::Array(items) => items.iter().filter_map(value_to_string).collect(),
-        other => value_to_string(&other).into_iter().collect(),
-    }
-}
-
-/// Decode a field/value reply that may arrive as a RESP3 map or a flat RESP2
-/// array `[f1, v1, f2, v2, ...]` into ordered pairs.
-fn reply_to_field_pairs(value: Value) -> Vec<(String, String)> {
-    match value {
-        Value::Map(map) => map
-            .iter()
-            .map(|(k, v)| (key_to_string(k), value_to_string(v).unwrap_or_default()))
-            .collect(),
-        Value::Array(items) => items
-            .chunks(2)
-            .filter_map(|chunk| match chunk {
-                [field, val] => Some((
-                    value_to_string(field).unwrap_or_default(),
-                    value_to_string(val).unwrap_or_default(),
-                )),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-/// Parse an `XRANGE` reply: an array of `[id, [f1, v1, f2, v2, ...]]` entries.
-fn parse_stream_entries(value: Value) -> Vec<(String, Vec<(String, String)>)> {
-    let Value::Array(entries) = value else {
-        return Vec::new();
-    };
-    entries
-        .into_iter()
-        .filter_map(|entry| {
-            let Value::Array(parts) = entry else {
-                return None;
-            };
-            let mut parts = parts.into_iter();
-            let id = value_to_string(&parts.next()?).unwrap_or_default();
-            let fields = parts.next().map(reply_to_field_pairs).unwrap_or_default();
-            Some((id, fields))
-        })
-        .collect()
+/// The name the catalog connection takes beside the session's. Client names
+/// cannot hold spaces.
+fn catalog_client_name(name: &str) -> String {
+    format!("{name}-sidebar")
 }
 
 #[async_trait]
@@ -332,34 +248,32 @@ impl Connection for RedisConnection {
     }
 
     async fn connect(&mut self, _connection_string: &str) -> Result<()> {
-        self.client.init().await.map_err(|e| anyhow!("{e}"))?;
-        self.set_client_name().await;
-        // A reconnect opens a new server connection, which has no name yet.
-        if let Some(name) = self.client_name.clone() {
-            let client = self.client.clone();
-            self.client.on_reconnect(move |_| {
-                let client = client.clone();
-                let name = name.clone();
-                async move {
-                    let custom = CustomCommand::new("CLIENT", ClusterHash::FirstKey, false);
-                    let named: Result<Value, _> = client
-                        .custom(
-                            custom,
-                            vec![Value::from("SETNAME"), Value::from(name.as_str())],
-                        )
-                        .await;
-                    if let Err(error) = named {
-                        tracing::warn!("Failed to set the Redis client name: {error}");
-                    }
-                    Ok(())
-                }
-            });
-        }
+        Self::start_client(
+            &self.session,
+            self.client_name.clone(),
+            Some(Arc::clone(&self.session_database)),
+        )
+        .await?;
+        Self::start_client(
+            &self.catalog,
+            self.client_name.as_deref().map(catalog_client_name),
+            None,
+        )
+        .await?;
         Ok(())
     }
 
     async fn ping(&self) -> Result<()> {
-        self.run_command(&["PING".to_string()]).await.map(|_| ())
+        self.catalog_command("PING", Vec::new()).await.map(|_| ())
+    }
+
+    async fn close(&self) -> Result<()> {
+        for client in [&self.session, &self.catalog] {
+            if let Err(error) = client.quit().await {
+                tracing::debug!("Closing a Redis connection failed: {error}");
+            }
+        }
+        Ok(())
     }
 
     async fn execute_query(
@@ -386,7 +300,9 @@ impl Connection for RedisConnection {
         let mut results = Vec::new();
         for line in query.lines() {
             let line = line.trim();
-            if line.is_empty() {
+            // `#` starts a comment line in Blanco's Redis editor, where the
+            // results of earlier runs are noted.
+            if line.is_empty() || line.starts_with('#') {
                 continue;
             }
             let timer = StatementTimer::start();
@@ -419,27 +335,48 @@ impl Connection for RedisConnection {
     }
 
     async fn get_databases(&self) -> Result<Vec<String>> {
-        // Try CONFIG GET databases; fall back to the Redis default of 16.
-        let count = match self
-            .run_command(&[
-                "CONFIG".to_string(),
-                "GET".to_string(),
-                "databases".to_string(),
-            ])
-            .await
-        {
-            Ok(Value::Array(items)) => items
-                .get(1)
-                .and_then(value_to_string)
-                .and_then(|s| s.parse::<u8>().ok())
-                .unwrap_or(DEFAULT_DATABASE_COUNT),
+        // A cluster serves database 0 only.
+        if self.topology == Topology::Cluster {
+            return Ok(vec!["0".to_string()]);
+        }
+        let reply = self
+            .catalog_command("CONFIG", vec!["GET".into(), "databases".into()])
+            .await;
+        let configured = match reply {
+            Ok(Value::Array(items)) => items.get(1).and_then(value_to_string),
             Ok(Value::Map(map)) => map
                 .iter()
                 .find(|(k, _)| key_to_string(k) == "databases")
-                .and_then(|(_, v)| value_to_string(v))
-                .and_then(|s| s.parse::<u8>().ok())
+                .and_then(|(_, v)| value_to_string(v)),
+            Ok(_) => None,
+            // Managed servers often refuse CONFIG. INFO keyspace still names
+            // the databases holding keys.
+            Err(error) => {
+                tracing::debug!("CONFIG GET databases failed: {error:#}");
+                None
+            }
+        };
+        let count = match configured.and_then(|count| count.parse::<u8>().ok()) {
+            Some(count) => count,
+            None => self
+                .catalog_command("INFO", vec!["keyspace".into()])
+                .await
+                .ok()
+                .as_ref()
+                .and_then(value_to_string)
+                .and_then(|info| {
+                    info.lines()
+                        .filter_map(|line| {
+                            line.strip_prefix("db")?
+                                .split(':')
+                                .next()?
+                                .parse::<u8>()
+                                .ok()
+                        })
+                        .max()
+                })
+                .map(|highest| highest.saturating_add(1).max(DEFAULT_DATABASE_COUNT))
                 .unwrap_or(DEFAULT_DATABASE_COUNT),
-            _ => DEFAULT_DATABASE_COUNT,
         };
         Ok((0..count).map(|i| i.to_string()).collect())
     }
@@ -466,11 +403,14 @@ impl Connection for RedisConnection {
     }
 
     async fn set_key_ttl(&self, key: &str, ttl: Option<i64>) -> Result<()> {
-        let parts = match ttl {
-            Some(seconds) => vec!["EXPIRE".to_string(), key.to_string(), seconds.to_string()],
-            None => vec!["PERSIST".to_string(), key.to_string()],
+        match ttl {
+            Some(seconds) => {
+                self.catalog_command("EXPIRE", vec![key.into(), seconds.into()])
+                    .await?
+            }
+            None => self.catalog_command("PERSIST", vec![key.into()]).await?,
         };
-        self.run_command(&parts).await.map(|_| ())
+        Ok(())
     }
 
     fn supports_schemas(&self) -> bool {
@@ -478,65 +418,27 @@ impl Connection for RedisConnection {
     }
 
     async fn inspect_key(&self, _database_name: Option<&str>, key: &str) -> Result<KeyValueResult> {
-        let type_reply = self
-            .run_command(&["TYPE".to_string(), key.to_string()])
-            .await?;
-        let key_type =
-            RedisType::from_type_reply(&value_to_string(&type_reply).unwrap_or_default());
+        self.inspect(key).await
+    }
 
-        // TTL in seconds: -1 = no expiry, -2 = key missing; both map to None.
-        let ttl_reply = self
-            .run_command(&["TTL".to_string(), key.to_string()])
-            .await?;
-        let ttl = match ttl_reply {
-            Value::Integer(seconds) if seconds >= 0 => Some(seconds),
-            _ => None,
-        };
+    async fn read_key_page(
+        &self,
+        key: &str,
+        key_type: RedisType,
+        page: &str,
+    ) -> Result<KeyValuePage> {
+        self.page(key, key_type, page).await
+    }
 
-        let (value, compression) = self.decode_value(key_type, key).await?;
-
-        Ok(KeyValueResult {
-            key: key.to_string(),
-            key_type,
-            ttl,
-            value,
-            compression,
-        })
+    async fn apply_key_edit(&self, key: &str, edit: &KeyEdit) -> Result<()> {
+        self.edit(key, edit).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn client_name_is_taken_off_the_url() {
-        let (url, name) = take_client_name("redis://localhost:6379/0?client_name=blanco&x=1");
-        assert_eq!(name.as_deref(), Some("blanco"));
-        assert_eq!(url, "redis://localhost:6379/0?x=1");
-        let (url, name) = take_client_name("redis://localhost:6379/0");
-        assert_eq!((url.as_str(), name), ("redis://localhost:6379/0", None));
-    }
-
-    #[test]
-    fn compressed_values_are_recognised() {
-        use std::io::Write as _;
-
-        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        gzip.write_all(b"hello").unwrap();
-        let gzip = gzip.finish().unwrap();
-        assert_eq!(decompress(&gzip), Some(("gzip", "hello".to_string())));
-
-        let zstd = zstd::encode_all(&b"hello"[..], 0).unwrap();
-        assert_eq!(decompress(&zstd), Some(("zstd", "hello".to_string())));
-
-        let mut lz4 = lz4_flex::frame::FrameEncoder::new(Vec::new());
-        lz4.write_all(b"hello").unwrap();
-        let lz4 = lz4.finish().unwrap();
-        assert_eq!(decompress(&lz4), Some(("lz4", "hello".to_string())));
-
-        assert_eq!(decompress(b"plain text"), None);
-    }
+    use blanco_core::{RedisBytes, RedisElement, RedisValue};
 
     /// A Redis to test against: `REDIS_TEST_URL`, by default the compose
     /// server, using database 15. Missing servers skip the test unless
@@ -545,10 +447,12 @@ mod tests {
         let url = std::env::var("REDIS_TEST_URL")
             .unwrap_or_else(|_| "redis://:blanco@127.0.0.1:6400/15".to_string());
         let url = match client_name {
+            Some(name) if url.contains('?') => format!("{url}&client_name={name}"),
             Some(name) => format!("{url}?client_name={name}"),
             None => url,
         };
-        let mut connection = RedisConnection::from_connection_string(&url).ok()?;
+        let mut connection = RedisConnection::from_connection_string(&url)
+            .unwrap_or_else(|error| panic!("{url}: {error:#}"));
         let connected = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             Connection::connect(&mut connection, &url),
@@ -611,6 +515,65 @@ mod tests {
         };
         let name = redis.run_line("CLIENT GETNAME").await.unwrap();
         assert_eq!(value_to_string(&name).as_deref(), Some("blanco-test"));
+        let sidebar: Value = redis
+            .catalog_command("CLIENT", vec!["GETNAME".into()])
+            .await
+            .unwrap();
+        assert_eq!(
+            value_to_string(&sidebar).as_deref(),
+            Some("blanco-test-sidebar")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_session_keeps_its_state_away_from_the_sidebar() {
+        let Some(redis) = test_connection(None).await else {
+            return;
+        };
+        redis.run_line("SELECT 14").await.unwrap();
+        redis.run_line("SET session:select:key x").await.unwrap();
+        // The sidebar still lists database 15, where the key is not.
+        let listing = redis.list_keys("session:select:*", 10).await.unwrap();
+        assert!(listing.keys.is_empty(), "{listing:?}");
+        redis.run_line("DEL session:select:key").await.unwrap();
+        redis.run_line("SELECT 15").await.unwrap();
+
+        // An open MULTI queues the session's commands, not the sidebar's.
+        redis.run_line("MULTI").await.unwrap();
+        redis.run_line("SET session:multi:key x").await.unwrap();
+        assert!(redis.inspect("session:multi:key").await.is_ok());
+        redis.run_line("EXEC").await.unwrap();
+        redis.run_line("DEL session:multi:key").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn streaming_commands_are_refused() {
+        let Some(redis) = test_connection(None).await else {
+            return;
+        };
+        let error = redis.run_line("subscribe news").await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            t!("redis.streaming_command", command = "SUBSCRIBE")
+        );
+        redis.run_line("PING").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn escaped_bytes_are_stored_as_bytes() {
+        let Some(redis) = test_connection(None).await else {
+            return;
+        };
+        redis
+            .run_line(r#"SET escape:key "\xff\x00\n""#)
+            .await
+            .unwrap();
+        let inspected = redis.inspect("escape:key").await.unwrap();
+        assert_eq!(
+            inspected.value,
+            RedisValue::Str(RedisElement::plain(RedisBytes(vec![0xff, 0x00, b'\n'])))
+        );
+        redis.run_line("DEL escape:key").await.unwrap();
     }
 
     #[tokio::test]
@@ -623,14 +586,288 @@ mod tests {
         let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         gzip.write_all(br#"{"user": 1}"#).unwrap();
         let _: () = redis
-            .client
+            .catalog
             .set("gz:key", gzip.finish().unwrap(), None, None, false)
             .await
             .unwrap();
 
         let inspected = redis.inspect_key(None, "gz:key").await.unwrap();
-        assert_eq!(inspected.compression.as_deref(), Some("gzip"));
-        assert_eq!(inspected.value, RedisValue::Str(r#"{"user": 1}"#.into()));
+        let RedisValue::Str(element) = inspected.value else {
+            panic!("not a string: {:?}", inspected.value);
+        };
+        let decoded = element.decoded.unwrap();
+        assert_eq!(decoded.formats, vec!["gzip", "JSON"]);
+        assert_eq!(decoded.text, "{\n  \"user\": 1\n}");
         redis.run_line("DEL gz:key").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn large_collections_are_read_in_pages() {
+        let Some(redis) = test_connection(None).await else {
+            return;
+        };
+        redis
+            .run_line("DEL paged:list paged:hash paged:zset paged:set paged:stream")
+            .await
+            .unwrap();
+        for index in 0..1200 {
+            redis
+                .run_line(&format!("RPUSH paged:list item{index}"))
+                .await
+                .unwrap();
+            redis
+                .run_line(&format!("HSET paged:hash field{index} {index}"))
+                .await
+                .unwrap();
+            redis
+                .run_line(&format!("ZADD paged:zset {index} member{index}"))
+                .await
+                .unwrap();
+            redis
+                .run_line(&format!("SADD paged:set member{index}"))
+                .await
+                .unwrap();
+            redis
+                .run_line(&format!("XADD paged:stream * n {index}"))
+                .await
+                .unwrap();
+        }
+        for key in [
+            "paged:list",
+            "paged:hash",
+            "paged:zset",
+            "paged:set",
+            "paged:stream",
+        ] {
+            let inspected = redis.inspect(key).await.unwrap();
+            assert_eq!(inspected.length, Some(1200), "{key}");
+            let mut value = inspected.value;
+            let mut next = inspected.next_page;
+            let mut pages = 1;
+            while let Some(page) = next {
+                let read = redis.page(key, inspected.key_type, &page).await.unwrap();
+                value.append(read.value);
+                next = read.next_page;
+                pages += 1;
+            }
+            assert_eq!(value.len(), 1200, "{key}");
+            assert!(pages > 1, "{key} came in one page");
+            if key == "paged:list" {
+                let RedisValue::List(items) = &value else {
+                    unreachable!()
+                };
+                assert_eq!(items[700].shown(), "item700");
+            }
+            if key == "paged:zset" {
+                let RedisValue::ZSet(members) = &value else {
+                    unreachable!()
+                };
+                assert_eq!(members[999].1, 999.0);
+            }
+        }
+        redis
+            .run_line("DEL paged:list paged:hash paged:zset paged:set paged:stream")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn edits_change_each_type() {
+        let Some(redis) = test_connection(None).await else {
+            return;
+        };
+        let bytes = |text: &str| RedisBytes::from(text);
+        redis
+            .run_line("DEL edit:hash edit:list edit:set edit:zset edit:string edit:renamed")
+            .await
+            .unwrap();
+
+        redis
+            .edit(
+                "edit:string",
+                &KeyEdit::SetString {
+                    value: bytes("one"),
+                    only_new: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            redis
+                .edit(
+                    "edit:string",
+                    &KeyEdit::SetString {
+                        value: bytes("two"),
+                        only_new: true
+                    }
+                )
+                .await
+                .is_err()
+        );
+        redis.set_key_ttl("edit:string", Some(500)).await.unwrap();
+        redis
+            .edit(
+                "edit:string",
+                &KeyEdit::SetString {
+                    value: bytes("two"),
+                    only_new: false,
+                },
+            )
+            .await
+            .unwrap();
+        let inspected = redis.inspect("edit:string").await.unwrap();
+        assert!(inspected.ttl.is_some(), "the TTL is kept");
+        assert_eq!(
+            inspected.value,
+            RedisValue::Str(RedisElement::plain(bytes("two")))
+        );
+
+        redis
+            .edit(
+                "edit:hash",
+                &KeyEdit::HashSet {
+                    field: bytes("a"),
+                    value: bytes("1"),
+                },
+            )
+            .await
+            .unwrap();
+        redis
+            .edit(
+                "edit:hash",
+                &KeyEdit::HashReplace {
+                    old_field: bytes("a"),
+                    field: bytes("b"),
+                    value: bytes("2"),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            redis.inspect("edit:hash").await.unwrap().value,
+            RedisValue::Hash(vec![(
+                RedisElement::plain(bytes("b")),
+                RedisElement::plain(bytes("2"))
+            )])
+        );
+
+        for item in ["x", "y", "x"] {
+            redis
+                .edit(
+                    "edit:list",
+                    &KeyEdit::ListPush {
+                        value: bytes(item),
+                        head: false,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        // The second x goes, the first stays.
+        redis
+            .edit(
+                "edit:list",
+                &KeyEdit::ListRemove {
+                    index: 2,
+                    value: bytes("x"),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            redis
+                .edit(
+                    "edit:list",
+                    &KeyEdit::ListRemove {
+                        index: 0,
+                        value: bytes("y")
+                    }
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            redis.inspect("edit:list").await.unwrap().value,
+            RedisValue::List(vec![
+                RedisElement::plain(bytes("x")),
+                RedisElement::plain(bytes("y"))
+            ])
+        );
+
+        redis
+            .edit("edit:set", &KeyEdit::SetAdd { member: bytes("m") })
+            .await
+            .unwrap();
+        redis
+            .edit(
+                "edit:set",
+                &KeyEdit::SetReplace {
+                    old: bytes("m"),
+                    member: bytes("n"),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            redis.inspect("edit:set").await.unwrap().value,
+            RedisValue::Set(vec![RedisElement::plain(bytes("n"))])
+        );
+
+        redis
+            .edit(
+                "edit:zset",
+                &KeyEdit::ZSetAdd {
+                    member: bytes("m"),
+                    score: 1.5,
+                },
+            )
+            .await
+            .unwrap();
+        redis
+            .edit(
+                "edit:zset",
+                &KeyEdit::ZSetReplace {
+                    old: bytes("m"),
+                    member: bytes("n"),
+                    score: 2.5,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            redis.inspect("edit:zset").await.unwrap().value,
+            RedisValue::ZSet(vec![(RedisElement::plain(bytes("n")), 2.5)])
+        );
+
+        redis
+            .edit(
+                "edit:zset",
+                &KeyEdit::Rename {
+                    new_key: "edit:renamed".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            redis
+                .edit(
+                    "edit:set",
+                    &KeyEdit::Rename {
+                        new_key: "edit:renamed".into()
+                    }
+                )
+                .await
+                .is_err()
+        );
+        redis.edit("edit:renamed", &KeyEdit::Delete).await.unwrap();
+        assert_eq!(
+            redis.inspect("edit:renamed").await.unwrap().key_type,
+            RedisType::None
+        );
+
+        redis
+            .run_line("DEL edit:hash edit:list edit:set edit:zset edit:string edit:renamed")
+            .await
+            .unwrap();
     }
 }
