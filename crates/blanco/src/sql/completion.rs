@@ -4,7 +4,7 @@ mod enum_values;
 mod fetch;
 mod keywords;
 
-use blanco_core::{ColumnInfo, DatabaseType, FunctionSignatureInfo, QueryableEntity};
+use blanco_core::{ColumnInfo, DatabaseType, Dialect, FunctionSignatureInfo, QueryableEntity};
 pub use cache::{CacheEntry, MetadataCache};
 pub use context::{generate_table_abbreviation, resolve_table_alias};
 pub use fetch::{
@@ -27,8 +27,8 @@ use futures::future::Shared;
 use gpui::{App, AppContext as _, BackgroundExecutor, Pixels, Task, Window, px};
 use gpui_component::input::{CompletionProvider, Rope, RopeExt};
 use lsp_types::{
-    CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, CompletionTextEdit,
-    InsertTextFormat, Range, TextEdit,
+    CompletionContext, CompletionItem, CompletionItemKind, CompletionItemLabelDetails,
+    CompletionResponse, CompletionTextEdit, InsertTextFormat, Range, TextEdit,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -75,12 +75,14 @@ struct TableRef {
 }
 
 /// A column offered for completion, with its data type when known (real table
-/// columns have a type; CTE/derived-table projection columns do not).
+/// columns have a type; CTE/derived-table projection columns do not) and the
+/// name of the relation it comes from, as the query refers to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ColumnCandidate {
     name: String,
     data_type: Option<String>,
     comment: Option<String>,
+    source: String,
 }
 
 fn entity_type_label(entity_type: blanco_core::EntityType) -> std::borrow::Cow<'static, str> {
@@ -131,14 +133,40 @@ enum ItemGroup {
     Keyword,
 }
 
-/// Where a set of completable columns comes from.
+/// A relation of the query whose columns can be completed.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ColumnSource {
+struct ColumnSource {
+    /// The name the query refers to the relation by: its alias, else its
+    /// table or CTE name. Shown beside each column and used to qualify a
+    /// column that more than one relation has.
+    qualifier: String,
+    columns: SourceColumns,
+}
+
+/// Where a relation's columns are found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SourceColumns {
     /// Columns fetched (and cached) from a real database table.
     Table(TableRef),
     /// Columns known statically from a CTE or derived-table (subquery)
     /// projection, so no database lookup is needed.
     Static(Vec<String>),
+}
+
+impl ColumnSource {
+    fn table(qualifier: &str, schema: String, table: String) -> Self {
+        Self {
+            qualifier: qualifier.to_string(),
+            columns: SourceColumns::Table(TableRef { schema, table }),
+        }
+    }
+
+    fn listed(qualifier: &str, columns: Vec<String>) -> Self {
+        Self {
+            qualifier: qualifier.to_string(),
+            columns: SourceColumns::Static(columns),
+        }
+    }
 }
 
 /// What the completion request resolves to once the SQL context has been
@@ -535,7 +563,7 @@ impl SqlCompletionProvider {
             return None;
         };
         for source in sources {
-            let ColumnSource::Table(table) = source else {
+            let SourceColumns::Table(table) = source.columns else {
                 continue;
             };
             let Ok(columns) = self.get_cached_columns(&table.schema, &table.table).await else {
@@ -649,18 +677,20 @@ fn lookup_derived_relation<'a>(
 }
 
 /// The column sources of a CTE or derived table: the columns it names, and the
-/// tables it selects `*` from.
-fn derived_sources(relation: &DerivedRelation, current_schema: &str) -> Vec<ColumnSource> {
+/// tables it selects `*` from. All of them are the relation's columns, so they
+/// go by the name the query gives it, `qualifier`.
+fn derived_sources(
+    relation: &DerivedRelation,
+    qualifier: &str,
+    current_schema: &str,
+) -> Vec<ColumnSource> {
     let mut sources = Vec::new();
     if !relation.columns.is_empty() {
-        sources.push(ColumnSource::Static(relation.columns.clone()));
+        sources.push(ColumnSource::listed(qualifier, relation.columns.clone()));
     }
     for table_name in &relation.all_columns_of {
         let (schema, table) = split_schema_qualified(table_name, current_schema);
-        push_unique(
-            &mut sources,
-            ColumnSource::Table(TableRef { schema, table }),
-        );
+        push_unique(&mut sources, ColumnSource::table(qualifier, schema, table));
     }
     sources
 }
@@ -694,7 +724,7 @@ fn plan_completion(
         // A CTE or derived-table referenced by this name -> its columns.
         if let Some(relation) = lookup_derived_relation(context, name) {
             return CompletionPlan::Columns {
-                sources: derived_sources(relation, current_schema),
+                sources: derived_sources(relation, name, current_schema),
             };
         }
 
@@ -702,7 +732,7 @@ fn plan_completion(
         if let Some(table) = resolve_table_alias(&context.table_aliases, name) {
             let (schema, table) = split_schema_qualified(&table, current_schema);
             return CompletionPlan::Columns {
-                sources: vec![ColumnSource::Table(TableRef { schema, table })],
+                sources: vec![ColumnSource::table(name, schema, table)],
             };
         }
 
@@ -719,10 +749,11 @@ fn plan_completion(
         // Otherwise treat it as a table in the current schema -> its columns.
         if is_valid_identifier(name) && !is_sql_keyword(name) {
             return CompletionPlan::Columns {
-                sources: vec![ColumnSource::Table(TableRef {
-                    schema: current_schema.to_string(),
-                    table: name.to_string(),
-                })],
+                sources: vec![ColumnSource::table(
+                    name,
+                    current_schema.to_string(),
+                    name.to_string(),
+                )],
             };
         }
 
@@ -741,7 +772,7 @@ fn plan_completion(
             // (e.g. `FROM cte c` or `FROM (subquery) c`).
             if let Some(relation) = lookup_derived_relation(context, &alias.alias) {
                 covered_derived.push(&relation.name);
-                for source in derived_sources(relation, current_schema) {
+                for source in derived_sources(relation, &alias.alias, current_schema) {
                     push_unique(&mut sources, source);
                 }
                 continue;
@@ -749,7 +780,7 @@ fn plan_completion(
             let (schema, table) = split_schema_qualified(&alias.table_name, current_schema);
             push_unique(
                 &mut sources,
-                ColumnSource::Table(TableRef { schema, table }),
+                ColumnSource::table(&alias.alias, schema, table),
             );
         }
 
@@ -760,7 +791,7 @@ fn plan_completion(
                 .iter()
                 .any(|covered| ident_eq(covered, &relation.name))
             {
-                for source in derived_sources(relation, current_schema) {
+                for source in derived_sources(relation, &relation.name, current_schema) {
                     push_unique(&mut sources, source);
                 }
             }
@@ -795,11 +826,14 @@ fn filter_and_sort(items: &[String], current_word: &str) -> Vec<String> {
     filtered
 }
 
+/// Column items, each showing its data type and the relation it comes from.
+/// A name that several relations have is offered once per relation, and
+/// inserted qualified so the statement says which one it means.
 fn build_column_items(
     columns: &[ColumnCandidate],
     current_word: &str,
     range: Range,
-    table: &str,
+    dialect: Dialect,
 ) -> Vec<CompletionItem> {
     let needle = current_word.to_lowercase();
     let mut filtered: Vec<&ColumnCandidate> = if current_word.is_empty() {
@@ -811,28 +845,32 @@ fn build_column_items(
             .collect()
     };
     filtered.sort_by_key(|column| column.name.len());
-    let source_detail = t!("completion.column_from", table = table);
 
     filtered
         .into_iter()
         .map(|column| {
-            let column_name = column.name.clone();
-            // Prefer the data type as the detail hint; fall back to the source
-            // table when the type is unknown (CTE / derived-table columns).
-            let detail = column
-                .data_type
-                .clone()
-                .unwrap_or_else(|| source_detail.to_string());
+            let ambiguous = columns.iter().any(|other| {
+                ident_eq(&other.name, &column.name) && !ident_eq(&other.source, &column.source)
+            });
+            let insert = if ambiguous {
+                format!("{}.{}", dialect.path_segment(&column.source), column.name)
+            } else {
+                column.name.clone()
+            };
             CompletionItem {
-                label: column_name.clone(),
+                label: column.name.clone(),
+                label_details: Some(CompletionItemLabelDetails {
+                    detail: None,
+                    description: Some(column.source.clone()),
+                }),
                 kind: Some(CompletionItemKind::FIELD),
                 text_edit: Some(CompletionTextEdit::Edit(TextEdit::new(
                     range,
-                    column_name.clone(),
+                    insert.clone(),
                 ))),
-                detail: Some(detail),
+                detail: column.data_type.clone(),
                 documentation: comment_documentation(column.comment.as_deref()),
-                insert_text: Some(column_name),
+                insert_text: Some(insert),
                 ..Default::default()
             }
         })
@@ -1311,11 +1349,11 @@ impl CompletionProvider for SqlCompletionProvider {
                 // Debounce table/column fetches that are not yet cached.
                 let needs_fetch = match &plan {
                     CompletionPlan::Columns { sources } => {
-                        sources.iter().any(|source| match source {
-                            ColumnSource::Table(t) => provider
+                        sources.iter().any(|source| match &source.columns {
+                            SourceColumns::Table(t) => provider
                                 .try_get_cached_columns(&t.schema, &t.table)
                                 .is_none(),
-                            ColumnSource::Static(_) => false,
+                            SourceColumns::Static(_) => false,
                         })
                     }
                     CompletionPlan::SchemaTables { schema } => {
@@ -1349,8 +1387,8 @@ impl CompletionProvider for SqlCompletionProvider {
                         // adding up.
                         let column_fetches =
                             futures::future::join_all(sources.iter().map(|source| async {
-                                match source {
-                                    ColumnSource::Table(table_ref) => provider
+                                match &source.columns {
+                                    SourceColumns::Table(table_ref) => provider
                                         .get_cached_columns(&table_ref.schema, &table_ref.table)
                                         .await
                                         .inspect_err(|error| {
@@ -1361,7 +1399,7 @@ impl CompletionProvider for SqlCompletionProvider {
                                             );
                                         })
                                         .ok(),
-                                    ColumnSource::Static(_) => None,
+                                    SourceColumns::Static(_) => None,
                                 }
                             }));
                         let (fetched_columns, user_functions) = futures::join!(
@@ -1369,50 +1407,59 @@ impl CompletionProvider for SqlCompletionProvider {
                             provider.get_cached_functions(&provider.current_schema)
                         );
 
-                        // Union columns across all in-scope sources, keeping the
-                        // first occurrence so columns from earlier relations win
-                        // on name collisions. Keep the full column metadata of
-                        // real tables so foreign-key join conditions can be built.
+                        // Every relation in scope offers its columns. A CTE's
+                        // listed columns and the tables it selects `*` from
+                        // are one relation, so a name repeated among them is
+                        // offered once, the first time. Keep the full column
+                        // metadata of real tables so foreign-key join
+                        // conditions can be built.
                         let mut all_columns: Vec<ColumnCandidate> = Vec::new();
                         let mut seen = std::collections::HashSet::new();
                         let mut fetched_tables: Vec<(TableRef, Arc<Vec<ColumnInfo>>)> = Vec::new();
+                        let mut push_column = |candidate: ColumnCandidate| {
+                            if seen.insert((
+                                candidate.source.to_lowercase(),
+                                candidate.name.to_lowercase(),
+                            )) {
+                                all_columns.push(candidate);
+                            }
+                        };
                         for (source, fetched) in sources.iter().zip(fetched_columns) {
-                            match source {
-                                ColumnSource::Table(table_ref) => {
+                            match &source.columns {
+                                SourceColumns::Table(table_ref) => {
                                     if let Some(columns) = fetched {
                                         for column in columns.iter() {
-                                            if seen.insert(column.name.clone()) {
-                                                all_columns.push(ColumnCandidate {
-                                                    name: column.name.clone(),
-                                                    data_type: Some(column.data_type.clone()),
-                                                    comment: column.comment.clone(),
-                                                });
-                                            }
+                                            push_column(ColumnCandidate {
+                                                name: column.name.clone(),
+                                                data_type: Some(column.data_type.clone()),
+                                                comment: column.comment.clone(),
+                                                source: source.qualifier.clone(),
+                                            });
                                         }
                                         fetched_tables.push((table_ref.clone(), columns));
                                     }
                                 }
-                                ColumnSource::Static(columns) => {
+                                SourceColumns::Static(columns) => {
                                     for column in columns {
-                                        if seen.insert(column.clone()) {
-                                            all_columns.push(ColumnCandidate {
-                                                name: column.clone(),
-                                                data_type: None,
-                                                comment: None,
-                                            });
-                                        }
+                                        push_column(ColumnCandidate {
+                                            name: column.clone(),
+                                            data_type: None,
+                                            comment: None,
+                                            source: source.qualifier.clone(),
+                                        });
                                     }
                                 }
                             }
                         }
-                        let detail = match sources.as_slice() {
-                            [ColumnSource::Table(single)] => single.table.clone(),
-                            _ => t!("completion.query_columns").into_owned(),
-                        };
 
                         let mut groups = vec![(
                             ItemGroup::Column,
-                            build_column_items(&all_columns, &context.current_word, range, &detail),
+                            build_column_items(
+                                &all_columns,
+                                &context.current_word,
+                                range,
+                                provider.driver.dialect(),
+                            ),
                         )];
                         // After `name.` only that relation's columns fit.
                         if !context.is_dot_notation {
@@ -1539,22 +1586,28 @@ pub(crate) mod tests {
     }
 
     /// A single-table `Columns` plan, the common case in these tests.
-    fn columns_plan(schema: &str, table: &str) -> CompletionPlan {
+    fn columns_plan(qualifier: &str, schema: &str, table: &str) -> CompletionPlan {
         CompletionPlan::Columns {
-            sources: vec![ColumnSource::Table(TableRef {
-                schema: schema.to_string(),
-                table: table.to_string(),
-            })],
+            sources: vec![table_source(qualifier, schema, table)],
         }
     }
 
     /// A `Columns` plan made of statically-known columns (CTE / derived table).
-    fn static_columns_plan(columns: &[&str]) -> CompletionPlan {
+    fn static_columns_plan(qualifier: &str, columns: &[&str]) -> CompletionPlan {
         CompletionPlan::Columns {
-            sources: vec![ColumnSource::Static(
-                columns.iter().map(|c| c.to_string()).collect(),
-            )],
+            sources: vec![listed_source(qualifier, columns)],
         }
+    }
+
+    fn table_source(qualifier: &str, schema: &str, table: &str) -> ColumnSource {
+        ColumnSource::table(qualifier, schema.to_string(), table.to_string())
+    }
+
+    fn listed_source(qualifier: &str, columns: &[&str]) -> ColumnSource {
+        ColumnSource::listed(
+            qualifier,
+            columns.iter().map(|column| column.to_string()).collect(),
+        )
     }
 
     fn ctx(rope: &str, cursor: usize) -> TsCompletionContext {
@@ -1932,7 +1985,7 @@ pub(crate) mod tests {
             &schemas(&["public", "sales"]),
             true,
         );
-        assert_eq!(plan, columns_plan("public", "foo"));
+        assert_eq!(plan, columns_plan("foo", "public", "foo"));
     }
 
     #[test]
@@ -1946,7 +1999,7 @@ pub(crate) mod tests {
             &schemas(&["public", "sales"]),
             true,
         );
-        assert_eq!(plan, columns_plan("sales", "orders"));
+        assert_eq!(plan, columns_plan("o", "sales", "orders"));
     }
 
     #[test]
@@ -1967,7 +2020,7 @@ pub(crate) mod tests {
             enclosing_call: None,
         };
         let plan = plan_completion(&context, "public", &schemas(&["public", "sales"]), true);
-        assert_eq!(plan, columns_plan("public", "shipments"));
+        assert_eq!(plan, columns_plan("sales", "public", "shipments"));
     }
 
     #[test]
@@ -1975,7 +2028,7 @@ pub(crate) mod tests {
         // MySQL/SQLite: `db.` should not be treated as a schema drill-down.
         let sql = "SELECT * FROM sales.";
         let plan = plan_completion(&ctx(sql, sql.len()), "public", &schemas(&["sales"]), false);
-        assert_eq!(plan, columns_plan("public", "sales"));
+        assert_eq!(plan, columns_plan("sales", "public", "sales"));
     }
 
     #[test]
@@ -1987,7 +2040,7 @@ pub(crate) mod tests {
             &schemas(&["public", "sales"]),
             true,
         );
-        assert_eq!(plan, columns_plan("sales", "orders"));
+        assert_eq!(plan, columns_plan("o", "sales", "orders"));
     }
 
     #[test]
@@ -2019,14 +2072,8 @@ pub(crate) mod tests {
             plan,
             CompletionPlan::Columns {
                 sources: vec![
-                    ColumnSource::Table(TableRef {
-                        schema: "public".to_string(),
-                        table: "users".to_string(),
-                    }),
-                    ColumnSource::Table(TableRef {
-                        schema: "sales".to_string(),
-                        table: "orders".to_string(),
-                    }),
+                    table_source("u", "public", "users"),
+                    table_source("o", "sales", "orders"),
                 ]
             }
         );
@@ -2037,7 +2084,7 @@ pub(crate) mod tests {
         // Columns of a CTE referenced unqualified should be offered statically.
         let sql = "WITH cte AS (SELECT a, b FROM users) SELECT * FROM cte WHERE ";
         let plan = plan_completion(&ctx_end(sql), "public", &schemas(&["public"]), true);
-        assert_eq!(plan, static_columns_plan(&["a", "b"]));
+        assert_eq!(plan, static_columns_plan("cte", &["a", "b"]));
     }
 
     #[test]
@@ -2045,7 +2092,7 @@ pub(crate) mod tests {
         // `c.` where `c` aliases the CTE should resolve to the CTE's columns.
         let sql = "WITH cte AS (SELECT a, b FROM users) SELECT * FROM cte c WHERE c.";
         let plan = plan_completion(&ctx(sql, sql.len()), "public", &schemas(&["public"]), true);
-        assert_eq!(plan, static_columns_plan(&["a", "b"]));
+        assert_eq!(plan, static_columns_plan("c", &["a", "b"]));
     }
 
     #[test]
@@ -2053,14 +2100,14 @@ pub(crate) mod tests {
         // A derived table (subquery in FROM) exposes its projection columns.
         let sql = "SELECT * FROM (SELECT a, b FROM users) sub WHERE ";
         let plan = plan_completion(&ctx_end(sql), "public", &schemas(&["public"]), true);
-        assert_eq!(plan, static_columns_plan(&["a", "b"]));
+        assert_eq!(plan, static_columns_plan("sub", &["a", "b"]));
     }
 
     #[test]
     fn test_plan_derived_table_columns_via_dot() {
         let sql = "SELECT * FROM (SELECT a, b FROM users) sub WHERE sub.";
         let plan = plan_completion(&ctx(sql, sql.len()), "public", &schemas(&["public"]), true);
-        assert_eq!(plan, static_columns_plan(&["a", "b"]));
+        assert_eq!(plan, static_columns_plan("sub", &["a", "b"]));
     }
 
     #[test]
@@ -2068,7 +2115,7 @@ pub(crate) mod tests {
         // `SELECT x AS y` projects `y`, not `x`.
         let sql = "WITH cte AS (SELECT x AS y, z FROM users) SELECT * FROM cte WHERE ";
         let plan = plan_completion(&ctx_end(sql), "public", &schemas(&["public"]), true);
-        assert_eq!(plan, static_columns_plan(&["y", "z"]));
+        assert_eq!(plan, static_columns_plan("cte", &["y", "z"]));
     }
 
     #[test]
@@ -2081,11 +2128,8 @@ pub(crate) mod tests {
             plan,
             CompletionPlan::Columns {
                 sources: vec![
-                    ColumnSource::Static(vec!["a".to_string()]),
-                    ColumnSource::Table(TableRef {
-                        schema: "public".to_string(),
-                        table: "orders".to_string(),
-                    }),
+                    listed_source("c", &["a"]),
+                    table_source("o", "public", "orders"),
                 ]
             }
         );
@@ -2103,35 +2147,27 @@ pub(crate) mod tests {
         )
     }
 
-    fn table_source(schema: &str, table: &str) -> ColumnSource {
-        ColumnSource::Table(TableRef {
-            schema: schema.to_string(),
-            table: table.to_string(),
-        })
-    }
-
     #[test]
     fn test_plan_derived_columns_after_name_in_select_list() {
         // An unfinished `x.` in the select list breaks the statement apart;
         // the FROM clause after it must still resolve.
-        let expected = static_columns_plan(&["a", "b"]);
         assert_eq!(
             plan_at_marker("WITH cte AS (SELECT a, b FROM users) SELECT c.| FROM cte c"),
-            expected
+            static_columns_plan("c", &["a", "b"])
         );
         assert_eq!(
             plan_at_marker("WITH cte AS (SELECT a, b FROM users) SELECT cte.| FROM cte"),
-            expected
+            static_columns_plan("cte", &["a", "b"])
         );
         assert_eq!(
             plan_at_marker("SELECT sub.| FROM (SELECT a, b FROM users) sub"),
-            expected
+            static_columns_plan("sub", &["a", "b"])
         );
         assert_eq!(
             plan_at_marker(
                 "SELECT o.id, sub.| FROM orders o JOIN (SELECT a, b FROM users) AS sub ON true"
             ),
-            expected
+            static_columns_plan("sub", &["a", "b"])
         );
     }
 
@@ -2139,7 +2175,7 @@ pub(crate) mod tests {
     fn test_plan_table_alias_in_select_list() {
         assert_eq!(
             plan_at_marker("SELECT u.| FROM sales.users u"),
-            columns_plan("sales", "users")
+            columns_plan("u", "sales", "users")
         );
     }
 
@@ -2147,7 +2183,7 @@ pub(crate) mod tests {
     fn test_plan_columns_of_select_list_before_from() {
         assert_eq!(
             plan_at_marker("WITH cte AS (SELECT a, b FROM users) SELECT | FROM cte"),
-            static_columns_plan(&["a", "b"])
+            static_columns_plan("cte", &["a", "b"])
         );
     }
 
@@ -2157,7 +2193,7 @@ pub(crate) mod tests {
             plan_at_marker(
                 "WITH cte(x, y) AS (SELECT a, b FROM users) SELECT * FROM cte WHERE cte.|"
             ),
-            static_columns_plan(&["x", "y"])
+            static_columns_plan("cte", &["x", "y"])
         );
     }
 
@@ -2165,7 +2201,7 @@ pub(crate) mod tests {
     fn test_plan_cte_star_resolves_to_its_tables() {
         assert_eq!(
             plan_at_marker("WITH recent AS (SELECT * FROM sales.orders) SELECT r.| FROM recent r"),
-            columns_plan("sales", "orders")
+            columns_plan("r", "sales", "orders")
         );
         assert_eq!(
             plan_at_marker(
@@ -2174,8 +2210,8 @@ pub(crate) mod tests {
             ),
             CompletionPlan::Columns {
                 sources: vec![
-                    ColumnSource::Static(vec!["name".to_string()]),
-                    table_source("public", "orders"),
+                    listed_source("paid", &["name"]),
+                    table_source("paid", "public", "orders"),
                 ]
             }
         );
@@ -2184,7 +2220,7 @@ pub(crate) mod tests {
             plan_at_marker(
                 "WITH a AS (SELECT x FROM t), b AS (SELECT * FROM a) SELECT * FROM b WHERE b.|"
             ),
-            static_columns_plan(&["x"])
+            static_columns_plan("b", &["x"])
         );
     }
 
@@ -2197,7 +2233,7 @@ pub(crate) mod tests {
                 "WITH totals AS (SELECT user_id, count(*), sum(total) AS spent, 1 FROM orders GROUP BY user_id) \
                  SELECT * FROM totals t WHERE t.|"
             ),
-            static_columns_plan(&["user_id", "count", "spent"])
+            static_columns_plan("t", &["user_id", "count", "spent"])
         );
     }
 
@@ -2205,12 +2241,12 @@ pub(crate) mod tests {
     fn test_plan_inside_cte_body_uses_its_own_tables() {
         assert_eq!(
             plan_at_marker("WITH a AS (SELECT | FROM users u) SELECT * FROM orders o"),
-            columns_plan("public", "users")
+            columns_plan("u", "public", "users")
         );
         // The outer query does not see the tables inside a CTE body.
         assert_eq!(
             plan_at_marker("WITH a AS (SELECT x FROM t) SELECT * FROM a WHERE |"),
-            static_columns_plan(&["x"])
+            static_columns_plan("a", &["x"])
         );
     }
 
@@ -2222,8 +2258,8 @@ pub(crate) mod tests {
             ),
             CompletionPlan::Columns {
                 sources: vec![
-                    table_source("public", "orders"),
-                    table_source("public", "users"),
+                    table_source("o", "public", "orders"),
+                    table_source("u", "public", "users"),
                 ]
             }
         );
@@ -2233,19 +2269,19 @@ pub(crate) mod tests {
     fn test_plan_columns_of_unaliased_tables() {
         assert_eq!(
             plan_at_marker("SELECT * FROM users WHERE |"),
-            columns_plan("public", "users")
+            columns_plan("users", "public", "users")
         );
         assert_eq!(
             plan_at_marker("UPDATE users SET |"),
-            columns_plan("public", "users")
+            columns_plan("users", "public", "users")
         );
         assert_eq!(
             plan_at_marker("DELETE FROM sales.orders WHERE |"),
-            columns_plan("sales", "orders")
+            columns_plan("orders", "sales", "orders")
         );
         assert_eq!(
             plan_at_marker("SELECT * FROM users WHERE users.|"),
-            columns_plan("public", "users")
+            columns_plan("users", "public", "users")
         );
     }
 
@@ -2352,11 +2388,20 @@ pub(crate) mod tests {
     }
 
     fn typed_candidate(name: &str, data_type: &str) -> ColumnCandidate {
+        sourced_candidate("customers", name, Some(data_type))
+    }
+
+    fn sourced_candidate(source: &str, name: &str, data_type: Option<&str>) -> ColumnCandidate {
         ColumnCandidate {
             name: name.to_string(),
-            data_type: Some(data_type.to_string()),
+            data_type: data_type.map(str::to_string),
             comment: None,
+            source: source.to_string(),
         }
+    }
+
+    fn description(item: &CompletionItem) -> Option<&str> {
+        item.label_details.as_ref()?.description.as_deref()
     }
 
     #[test]
@@ -2366,11 +2411,17 @@ pub(crate) mod tests {
             typed_candidate("company", "text"),
             typed_candidate("region", "text"),
         ];
-        let items = build_column_items(&cols, "co", dummy_range(), "customers");
+        let items = build_column_items(
+            &cols,
+            "co",
+            dummy_range(),
+            DatabaseType::PostgreSQL.dialect(),
+        );
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].label, "company");
-        // The data type is shown as the detail hint.
         assert_eq!(items[0].detail.as_deref(), Some("text"));
+        assert_eq!(description(&items[0]), Some("customers"));
+        assert_eq!(items[0].insert_text.as_deref(), Some("company"));
         assert_eq!(items[0].kind, Some(CompletionItemKind::FIELD));
     }
 
@@ -2383,7 +2434,12 @@ pub(crate) mod tests {
 
         let mut column = typed_candidate("email", "text");
         column.comment = Some("Where receipts go".to_string());
-        let items = build_column_items(&[column], "", dummy_range(), "customers");
+        let items = build_column_items(
+            &[column],
+            "",
+            dummy_range(),
+            DatabaseType::PostgreSQL.dialect(),
+        );
         assert_eq!(
             documentation(&items[0]).as_deref(),
             Some("Where receipts go")
@@ -2402,16 +2458,48 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_build_column_items_type_hint_falls_back_to_table() {
-        // Columns without a known type (CTE / derived) fall back to the table.
-        let cols = vec![ColumnCandidate {
-            name: "total".to_string(),
-            data_type: None,
-            comment: None,
-        }];
-        let items = build_column_items(&cols, "", dummy_range(), "summary");
+    fn test_build_column_items_without_a_type_show_only_their_source() {
+        let cols = vec![sourced_candidate("summary", "total", None)];
+        let items =
+            build_column_items(&cols, "", dummy_range(), DatabaseType::PostgreSQL.dialect());
         assert_eq!(items.len(), 1);
-        assert_eq!(items[0].detail.as_deref(), Some("Column from summary"));
+        assert_eq!(items[0].detail, None);
+        assert_eq!(description(&items[0]), Some("summary"));
+    }
+
+    #[test]
+    fn test_build_column_items_qualify_a_name_several_sources_have() {
+        let cols = vec![
+            sourced_candidate("u", "id", Some("integer")),
+            sourced_candidate("u", "email", Some("text")),
+            sourced_candidate("o", "ID", Some("bigint")),
+            sourced_candidate("Order Lines", "id", Some("integer")),
+        ];
+        let items =
+            build_column_items(&cols, "", dummy_range(), DatabaseType::PostgreSQL.dialect());
+        let offered: Vec<(&str, Option<&str>, Option<&str>)> = items
+            .iter()
+            .map(|item| {
+                (
+                    item.label.as_str(),
+                    description(item),
+                    item.insert_text.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            offered,
+            [
+                ("id", Some("u"), Some("u.id")),
+                ("ID", Some("o"), Some("o.ID")),
+                ("id", Some("Order Lines"), Some("\"Order Lines\".id")),
+                ("email", Some("u"), Some("email")),
+            ]
+        );
+        let Some(CompletionTextEdit::Edit(edit)) = &items[0].text_edit else {
+            panic!("a column item replaces the typed word");
+        };
+        assert_eq!(edit.new_text, "u.id");
     }
 
     #[test]
@@ -2595,15 +2683,16 @@ pub(crate) mod tests {
     #[test]
     fn test_rank_items_elides_long_labels_but_inserts_the_full_name() {
         let name = "customer_subscription_billing_history_archive_2024_q3_rollup";
-        let columns = vec![ColumnCandidate {
-            name: name.to_string(),
-            data_type: Some("text".to_string()),
-            comment: None,
-        }];
+        let columns = vec![sourced_candidate("t", name, Some("text"))];
         let items = rank_items(
             vec![(
                 ItemGroup::Column,
-                build_column_items(&columns, "cust", dummy_range(), "t"),
+                build_column_items(
+                    &columns,
+                    "cust",
+                    dummy_range(),
+                    DatabaseType::PostgreSQL.dialect(),
+                ),
             )],
             "cust",
         );

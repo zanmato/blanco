@@ -443,12 +443,6 @@ editor:
       en: "Save Snippet"
       sv: "Spara kodsnutt"
 completion:
-  column_from:
-    en: "Column from %{table}"
-    sv: "Kolumn från %{table}"
-  query_columns:
-    en: "query columns"
-    sv: "frågans kolumner"
   cte:
     en: "CTE"
     sv: "CTE"

@@ -3433,7 +3433,7 @@ dependencies = [
 [[package]]
 name = "gpui-base"
 version = "0.11.0"
-source = "git+https://github.com/zanmato/gpui-component?branch=blanco#92a0a3d22d6df5a1ae6b0a9354926d878b149182"
+source = "git+https://github.com/zanmato/gpui-component?branch=blanco#3f3ea118b220b3f1b547d2c3dca5e194a614c649"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -3476,7 +3476,7 @@ dependencies = [
 [[package]]
 name = "gpui-component"
 version = "0.11.0"
-source = "git+https://github.com/zanmato/gpui-component?branch=blanco#92a0a3d22d6df5a1ae6b0a9354926d878b149182"
+source = "git+https://github.com/zanmato/gpui-component?branch=blanco#3f3ea118b220b3f1b547d2c3dca5e194a614c649"
 dependencies = [
  "anyhow",
  "core-text",
@@ -3526,7 +3526,7 @@ dependencies = [
 [[package]]
 name = "gpui-component-macros"
 version = "0.11.0"
-source = "git+https://github.com/zanmato/gpui-component?branch=blanco#92a0a3d22d6df5a1ae6b0a9354926d878b149182"
+source = "git+https://github.com/zanmato/gpui-component?branch=blanco#3f3ea118b220b3f1b547d2c3dca5e194a614c649"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -3868,7 +3868,7 @@ dependencies = [
 [[package]]
 name = "gpui-kit-assets"
 version = "0.11.0"
-source = "git+https://github.com/zanmato/gpui-component?branch=blanco#92a0a3d22d6df5a1ae6b0a9354926d878b149182"
+source = "git+https://github.com/zanmato/gpui-component?branch=blanco#3f3ea118b220b3f1b547d2c3dca5e194a614c649"
 dependencies = [
  "anyhow",
  "gpui-fast",

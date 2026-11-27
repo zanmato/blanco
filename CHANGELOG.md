@@ -41,6 +41,10 @@ All notable changes to this project will be documented in this file.
   (`user:{tenant:42}:profile`) whole
 - The parameter form lists numbered placeholders by number, so `$3`
   written before `$1` is still the third value
+- Column suggestions show the table, alias or CTE each column comes from
+  after its data type. A column that several tables of the query have is
+  offered once for each of them, and accepting one inserts it qualified,
+  such as `u.id`
 - Compare shows the two values side by side with the counts of changed
   lines and folds the unchanged ones away
 - Rows in a result grid are picked as in Finder: Shift selects the rows from
