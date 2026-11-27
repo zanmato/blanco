@@ -889,9 +889,13 @@ impl Connection for MssqlConnection {
     }
 
     async fn get_schemas(&self) -> Result<Vec<String>> {
+        // Ids 16384 to 16399 are reserved for the schemas SQL Server creates
+        // for its fixed database roles (db_owner, db_datareader, ...), which
+        // hold no objects. Their owner says nothing: a user's schema may be
+        // owned by db_owner too.
         let result = self
             .execute_query(
-                "SELECT name FROM sys.schemas WHERE principal_id <> 16384 AND name NOT IN ('sys','INFORMATION_SCHEMA','guest') ORDER BY name",
+                "SELECT name FROM sys.schemas WHERE schema_id NOT BETWEEN 16384 AND 16399 AND name NOT IN ('sys','INFORMATION_SCHEMA','guest') ORDER BY name",
                 self.initial_database.as_deref(),
                 None,
             )

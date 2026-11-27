@@ -66,6 +66,9 @@ All notable changes to this project will be documented in this file.
   is listed again with the schemas that were open
 - A statement from an agent whose request was cancelled could still be run
   from its confirmation dialog, with nobody to read the result
+- The SQL Server sidebar listed the schemas of the fixed database roles
+  (`db_datareader`, `db_datawriter` and the rest), and hid a schema owned
+  by `db_owner`
 
 ## [0.1.6] - 2026-10-29
 

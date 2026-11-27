@@ -307,6 +307,23 @@ mod tests {
             schemas.iter().any(|s| s == "blanco_test"),
             "Expected blanco_test in {schemas:?}"
         );
+        assert!(
+            schemas.iter().any(|s| s == "dbo"),
+            "Expected dbo in {schemas:?}"
+        );
+        for hidden in [
+            "db_owner",
+            "db_datareader",
+            "db_datawriter",
+            "sys",
+            "INFORMATION_SCHEMA",
+            "guest",
+        ] {
+            assert!(
+                !schemas.iter().any(|s| s == hidden),
+                "{hidden} should not be listed in {schemas:?}"
+            );
+        }
 
         let tables = conn.get_tables(Some("blanco_test")).await?;
         assert!(
