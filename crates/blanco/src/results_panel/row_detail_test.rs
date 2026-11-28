@@ -265,3 +265,115 @@ async fn row_detail_loads_deferred_values(cx: &mut TestAppContext) {
     );
     assert!(detail.read_with(&cx, |detail, _| !detail.field_deferred(1)));
 }
+
+/// A field offers the grid's SQL toggle, and a date or time field its picker,
+/// both applied to the cell at once.
+#[gpui::test]
+async fn row_detail_sends_sql_and_picks_dates(cx: &mut TestAppContext) {
+    use chrono::{NaiveDate, NaiveTime};
+
+    let harness = FullAppHarness::new(cx);
+    let mut cx = VisualTestContext::from_window(harness.window_handle.into(), cx);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let editor_panel = harness.editor_panel(&cx);
+    let detail = harness
+        .app
+        .read_with(&cx, |app, _| app.row_detail().clone());
+
+    run(
+        &editor_panel,
+        "CREATE TABLE events (id INTEGER PRIMARY KEY, day DATE, note TEXT)",
+        &mut cx,
+    )
+    .await;
+    run(
+        &editor_panel,
+        "INSERT INTO events VALUES (1, '2024-01-31', 'a')",
+        &mut cx,
+    )
+    .await;
+    run(&editor_panel, "SELECT * FROM events", &mut cx).await;
+    let panel = editor_panel.read_with(&cx, |panel, _| {
+        panel
+            .active_query_tab()
+            .expect("query tab")
+            .results_panel
+            .clone()
+    });
+    let table_state = panel.read_with(&cx, |panel, _| panel.table_state().clone());
+    let pending =
+        |cx: &mut VisualTestContext| panel.read_with(cx, |panel, cx| panel.preview_pending_sql(cx));
+
+    detail.update_in(&mut cx, |detail, window, cx| detail.toggle(window, cx));
+    table_state.update(&mut cx, |state, cx| {
+        state.set_selection(blanco_ui::table::TableSelection::Cell(0, 0), cx)
+    });
+    cx.run_until_parked();
+
+    // Typed as SQL, the text reaches the server unquoted.
+    let note = field(&detail, 2, &cx);
+    focus(&note, &mut cx);
+    detail.update_in(&mut cx, |detail, window, cx| {
+        detail.toggle_expression(2, window, cx)
+    });
+    cx.run_until_parked();
+    type_text(&note, "upper('b')", &mut cx);
+    let statements = pending(&mut cx);
+    assert_eq!(statements.len(), 1, "{statements:?}");
+    assert!(
+        statements[0].contains(r#""note" = upper('b')"#),
+        "{}",
+        statements[0]
+    );
+    assert!(table_state.read_with(&cx, |state, _| {
+        state.delegate().edit_state.is_expression(0, 2)
+    }));
+
+    // Switched back, the same text is a value again.
+    detail.update_in(&mut cx, |detail, window, cx| {
+        detail.toggle_expression(2, window, cx)
+    });
+    cx.run_until_parked();
+    let statements = pending(&mut cx);
+    assert!(
+        statements[0].contains(r#""note" = 'upper(''b'')'"#),
+        "{}",
+        statements[0]
+    );
+    assert!(!detail.read_with(&cx, |detail, _| detail.field_is_expression(2)));
+
+    // The picker opens on the field's date and its pick is applied.
+    detail.update_in(&mut cx, |detail, window, cx| {
+        detail.open_date_picker(1, window, cx)
+    });
+    cx.run_until_parked();
+    let picker = detail
+        .read_with(&cx, |detail, _| detail.date_picker())
+        .expect("the picker should be open");
+    picker.update_in(&mut cx, |picker, window, cx| {
+        picker.select(
+            NaiveDate::from_ymd_opt(2024, 2, 1).expect("valid date"),
+            NaiveTime::MIN,
+            window,
+            cx,
+        );
+        picker.apply(cx);
+    });
+    cx.run_until_parked();
+    assert!(detail.read_with(&cx, |detail, _| detail.date_picker().is_none()));
+    assert_eq!(text(&field(&detail, 1, &cx), &mut cx), "2024-02-01");
+    assert_eq!(
+        table_state
+            .read_with(&cx, |state, _| state.delegate().stored_cell_value(0, 1))
+            .as_deref(),
+        Some("2024-02-01")
+    );
+    let statements = pending(&mut cx);
+    assert_eq!(statements.len(), 1, "{statements:?}");
+    assert!(
+        statements[0].contains(r#""day" = '2024-02-01'"#),
+        "{}",
+        statements[0]
+    );
+}

@@ -3604,6 +3604,12 @@ pub(crate) fn init_menus(cx: &mut App) {
             Some("ExpandedCellEditor"),
             cx,
         ),
+        crate::keybindings::host_key_binding(
+            "secondary-r",
+            ToggleCellExpression,
+            Some(crate::results_panel::ROW_DETAIL_CONTEXT),
+            cx,
+        ),
         // The binary viewer holds no input whose own escape binding would
         // reach the overlay, and the pair editor may have none focused.
         gpui::KeyBinding::new(

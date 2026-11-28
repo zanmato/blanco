@@ -32,7 +32,9 @@ All notable changes to this project will be documented in this file.
   type, long text wrapped across lines and JSON in a code editor. What is
   typed there becomes a pending edit at once, as the grid's edits show there,
   and values deferred as previews are loaded in full before they can be
-  edited. Toggle it with Cmd/Ctrl+Shift+D, the button in the title bar or the
+  edited. As in the grid's cell editor, a field can be sent as SQL with the
+  SQL toggle or Cmd/Ctrl+R, and a date or time picked from a calendar.
+  Toggle it with Cmd/Ctrl+Shift+D, the button in the title bar or the
   results tab strip, or View, Row Detail. Alt+Up and Alt+Down move between
   rows without leaving the field
 

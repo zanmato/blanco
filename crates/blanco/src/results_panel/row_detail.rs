@@ -18,10 +18,11 @@ use gpui::{
     prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Editor, EditorState, InputEvent, RopeExt as _, Textarea, TextareaState},
+    popover::Popover,
     v_flex,
 };
 
@@ -30,8 +31,11 @@ use blanco_ui::IconName;
 use blanco_ui::table::TableSelection;
 
 use super::ResultsPanel;
+use super::date_time_picker::{DateTimePicker, DateTimePickerEvent};
 use super::json_text::{format_json, is_json_document, minify_json};
-use crate::app::{RowDetailNextRow, RowDetailPreviousRow};
+use super::results_table_delegate::results_settings;
+use super::temporal::{TemporalShape, TemporalValue};
+use crate::app::{RowDetailNextRow, RowDetailPreviousRow, ToggleCellExpression};
 use crate::editor::EditorPanel;
 
 /// Key context of the panel, which scopes its next and previous row shortcuts.
@@ -54,6 +58,8 @@ pub struct RowDetailPanel {
     /// The row shown, an index into the grid's rows.
     row: Option<usize>,
     fields: Vec<DetailField>,
+    /// The date and time picker open on a field, by column.
+    date_picker: Option<OpenDatePicker>,
     scroll_handle: ScrollHandle,
     _editor_subscription: Option<Subscription>,
     /// Observations of `results` and of its table.
@@ -73,6 +79,21 @@ struct DetailField {
     /// The cell's value when the field was last filled. A field whose text
     /// still matches it has no change of its own to apply.
     synced: Option<String>,
+    /// What a date or time cell holds, for its picker.
+    temporal: Option<TemporalShape>,
+    /// The field's text is SQL for the server to evaluate rather than a
+    /// value, as the grid's SQL toggle makes it.
+    as_expression: bool,
+    /// Whether the cell was an expression when the field was last filled.
+    /// Toggling the field away from it is a change to apply even when the
+    /// text is not.
+    synced_expression: bool,
+    _subscription: Subscription,
+}
+
+struct OpenDatePicker {
+    col: usize,
+    picker: Entity<DateTimePicker>,
     _subscription: Subscription,
 }
 
@@ -135,6 +156,7 @@ impl RowDetailPanel {
             observed_table: None,
             row: None,
             fields: Vec::new(),
+            date_picker: None,
             scroll_handle: ScrollHandle::new(),
             _editor_subscription: None,
             _results_subscriptions: Vec::new(),
@@ -160,6 +182,18 @@ impl RowDetailPanel {
         self.fields.get(col).is_some_and(|field| field.deferred)
     }
 
+    #[cfg(test)]
+    pub(crate) fn date_picker(&self) -> Option<Entity<DateTimePicker>> {
+        self.date_picker.as_ref().map(|open| open.picker.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn field_is_expression(&self, col: usize) -> bool {
+        self.fields
+            .get(col)
+            .is_some_and(|field| field.as_expression)
+    }
+
     pub fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.open {
             self.apply_fields(window, cx);
@@ -167,6 +201,7 @@ impl RowDetailPanel {
             self._editor_subscription = None;
             self.attach(None, window, cx);
             self.fields.clear();
+            self.date_picker = None;
             self.table_id = None;
             self.row = None;
         } else {
@@ -273,6 +308,7 @@ impl RowDetailPanel {
                 field.name.as_str() != delegate.columns[col].name.as_str()
                     || field.synced != delegate.stored_cell_value(row, col)
                     || field.deferred != delegate.deferred_size(row, col).is_some()
+                    || field.synced_expression != delegate.edit_state.is_expression(row, col)
             })
     }
 
@@ -288,6 +324,7 @@ impl RowDetailPanel {
             self.table_id = None;
             self.row = None;
             self.fields.clear();
+            self.date_picker = None;
             cx.notify();
             return;
         };
@@ -322,21 +359,24 @@ impl RowDetailPanel {
                 })
                 .collect()
         };
-        let (values, deferred, loading): (Vec<Option<String>>, Vec<bool>, bool) = {
+        let (cells, loading): (Vec<CellState>, bool) = {
             let delegate = table_state.read(cx).delegate();
             match row {
                 Some(row) => (
                     (0..columns.len())
-                        .map(|col| delegate.stored_cell_value(row, col))
-                        .collect(),
-                    (0..columns.len())
-                        .map(|col| delegate.deferred_size(row, col).is_some())
+                        .map(|col| CellState {
+                            value: delegate.stored_cell_value(row, col),
+                            deferred: delegate.deferred_size(row, col).is_some(),
+                            temporal: delegate.temporal_shape(row, col),
+                            expression: delegate.edit_state.is_expression(row, col),
+                        })
                         .collect(),
                     delegate.is_loading_deferred(row),
                 ),
-                None => (Vec::new(), Vec::new(), false),
+                None => (Vec::new(), false),
             }
         };
+        let any_deferred = cells.iter().any(|cell| cell.deferred);
         let rebuild = rebuild
             || self.fields.len() != columns.len()
             || self
@@ -348,28 +388,30 @@ impl RowDetailPanel {
         if rebuild {
             self.table_id = Some(target.table_id);
             self.row = row;
+            self.date_picker = None;
             self.fields = match row {
                 Some(_) => columns
                     .into_iter()
-                    .zip(values.into_iter().zip(deferred.iter().copied()))
+                    .zip(cells)
                     .enumerate()
-                    .map(
-                        |(col, ((name, data_type, column_type), (value, deferred)))| {
-                            let is_json = is_json(column_type, value.as_deref());
-                            let (input, subscription) =
-                                Self::field_input_for(col, is_json, value.as_deref(), window, cx);
-                            DetailField {
-                                name,
-                                data_type,
-                                column_type,
-                                is_json,
-                                deferred,
-                                input,
-                                synced: value,
-                                _subscription: subscription,
-                            }
-                        },
-                    )
+                    .map(|(col, ((name, data_type, column_type), cell))| {
+                        let is_json = is_json(column_type, cell.value.as_deref());
+                        let (input, subscription) =
+                            Self::field_input_for(col, is_json, cell.value.as_deref(), window, cx);
+                        DetailField {
+                            name,
+                            data_type,
+                            column_type,
+                            is_json,
+                            deferred: cell.deferred,
+                            input,
+                            synced: cell.value,
+                            temporal: cell.temporal,
+                            as_expression: cell.expression,
+                            synced_expression: cell.expression,
+                            _subscription: subscription,
+                        }
+                    })
                     .collect(),
                 None => Vec::new(),
             };
@@ -377,7 +419,7 @@ impl RowDetailPanel {
             // Fetch what the previews stand for, which refills the fields
             // once it arrives.
             if let Some(row) = row
-                && deferred.contains(&true)
+                && any_deferred
                 && !loading
             {
                 target.results.update(cx, |panel, cx| {
@@ -385,10 +427,20 @@ impl RowDetailPanel {
                 });
             }
         } else {
-            for (col, ((field, value), deferred)) in
-                self.fields.iter_mut().zip(values).zip(deferred).enumerate()
-            {
+            for (col, (field, cell)) in self.fields.iter_mut().zip(cells).enumerate() {
+                let CellState {
+                    value,
+                    deferred,
+                    temporal,
+                    expression,
+                } = cell;
                 field.deferred = deferred;
+                field.temporal = temporal;
+                if field.synced == value && field.synced_expression == expression {
+                    continue;
+                }
+                field.as_expression = expression;
+                field.synced_expression = expression;
                 if field.synced == value {
                     continue;
                 }
@@ -481,11 +533,25 @@ impl RowDetailPanel {
             return;
         }
         let text = field.input.value(cx);
-        let Some(value) = field_change(&text, field.synced.as_deref(), field.is_json) else {
-            return;
+        let as_expression = field.as_expression;
+        // SQL is sent as written, so its layout is not JSON's to normalize.
+        let changed = field_change(
+            &text,
+            field.synced.as_deref(),
+            field.is_json && !as_expression,
+        );
+        let value = match changed {
+            Some(value) => value,
+            // Only the kind changed. An empty field is no expression.
+            None if as_expression != field.synced_expression
+                && !(as_expression && text.is_empty()) =>
+            {
+                field.synced.clone().unwrap_or(text)
+            }
+            None => return,
         };
         let applied = results.update(cx, |panel, cx| {
-            panel.apply_row_detail_edit(row, col, value, cx)
+            panel.apply_row_detail_edit(row, col, value, as_expression, cx)
         });
         if !applied {
             // Not editable: put the cell's value back rather than leave text
@@ -494,7 +560,89 @@ impl RowDetailPanel {
             field
                 .input
                 .set_value(text, field.synced.is_none(), window, cx);
+            if let Some(field) = self.fields.get_mut(col) {
+                field.as_expression = field.synced_expression;
+            }
         }
+    }
+
+    /// Switch a field between a value and SQL the server evaluates, applying
+    /// the switch to its cell at once.
+    pub(crate) fn toggle_expression(
+        &mut self,
+        col: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(field) = self.fields.get_mut(col) else {
+            return;
+        };
+        field.as_expression = !field.as_expression;
+        self.apply_field(col, window, cx);
+        cx.notify();
+    }
+
+    /// The SQL toggle's shortcut, for the field that has focus.
+    fn on_toggle_expression(
+        &mut self,
+        _: &ToggleCellExpression,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(col) = self
+            .fields
+            .iter()
+            .position(|field| field.input.focus_handle(cx).is_focused(window))
+        {
+            self.toggle_expression(col, window, cx);
+        }
+    }
+
+    /// Open the date and time picker on a field, starting from its text.
+    pub(crate) fn open_date_picker(
+        &mut self,
+        col: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(field) = self.fields.get(col) else {
+            return;
+        };
+        let Some(shape) = field.temporal else {
+            return;
+        };
+        let text = field.input.value(cx);
+        let time_zone = results_settings(cx).time_zone;
+        let picker = cx.new(|cx| {
+            DateTimePicker::new(shape, TemporalValue::parse(&text), time_zone, window, cx)
+        });
+        let subscription = cx.subscribe_in(&picker, window, move |this, _, event, window, cx| {
+            this.date_picker = None;
+            if let DateTimePickerEvent::Pick(value) = event {
+                this.pick_date(col, value.to_edit_text(), window, cx);
+            }
+            cx.notify();
+        });
+        if let Some(focus_handle) = picker.read(cx).initial_focus(cx) {
+            focus_handle.focus(window, cx);
+        }
+        self.date_picker = Some(OpenDatePicker {
+            col,
+            picker,
+            _subscription: subscription,
+        });
+        cx.notify();
+    }
+
+    /// A picked value replaces the field's text and is applied at once. It is
+    /// data, never SQL to evaluate.
+    fn pick_date(&mut self, col: usize, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(field) = self.fields.get_mut(col) else {
+            return;
+        };
+        field.as_expression = false;
+        field.input.set_value(text, false, window, cx);
+        self.apply_field(col, window, cx);
     }
 
     /// Apply every field, for when the panel is about to show another row or
@@ -554,7 +702,8 @@ impl RowDetailPanel {
 
 impl Render for RowDetailPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+        let border = cx.theme().border;
+        let muted_foreground = cx.theme().muted_foreground;
         let table_state = self
             .results
             .as_ref()
@@ -566,16 +715,18 @@ impl Render for RowDetailPanel {
             (delegate.rows.len(), delegate.is_editable())
         });
         let row = self.row;
-        let edited = |col: usize| {
-            row.zip(table_state.as_ref())
-                .is_some_and(|(row, table_state)| {
-                    table_state
-                        .read(cx)
-                        .delegate()
-                        .edit_state
-                        .is_edited(row, col)
-                })
-        };
+        let edited: Vec<bool> = (0..self.fields.len())
+            .map(|col| {
+                row.zip(table_state.as_ref())
+                    .is_some_and(|(row, table_state)| {
+                        table_state
+                            .read(cx)
+                            .delegate()
+                            .edit_state
+                            .is_edited(row, col)
+                    })
+            })
+            .collect();
         let empty_text = if table_state.is_some() {
             t!("results.row_detail.no_row")
         } else {
@@ -586,6 +737,7 @@ impl Render for RowDetailPanel {
             .key_context(ROW_DETAIL_CONTEXT)
             .on_action(cx.listener(Self::on_next_row))
             .on_action(cx.listener(Self::on_previous_row))
+            .on_action(cx.listener(Self::on_toggle_expression))
             .size_full()
             .min_w_0()
             .child(
@@ -595,7 +747,7 @@ impl Render for RowDetailPanel {
                     .px_2()
                     .gap_1()
                     .border_b_1()
-                    .border_color(theme.border)
+                    .border_color(border)
                     .child(
                         div()
                             .flex_1()
@@ -663,23 +815,32 @@ impl Render for RowDetailPanel {
                                                     .child(field.name.clone()),
                                             )
                                             .child(
-                                                div()
+                                                h_flex()
                                                     .flex_shrink_0()
-                                                    .text_xs()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(if field.deferred {
-                                                        SharedString::from(t!(
-                                                            "results.row_detail.loading_value"
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(muted_foreground)
+                                                            .child(if field.deferred {
+                                                                SharedString::from(t!(
+                                                                "results.row_detail.loading_value"
+                                                            ))
+                                                            } else {
+                                                                field.data_type.clone()
+                                                            }),
+                                                    )
+                                                    .when(editable && !field.deferred, |this| {
+                                                        this.child(self.render_field_actions(
+                                                            col, field, cx,
                                                         ))
-                                                    } else {
-                                                        field.data_type.clone()
                                                     }),
                                             ),
                                     )
                                     .child(render_field_input(
                                         &field.input,
                                         !editable || field.deferred,
-                                        edited(col),
+                                        edited.get(col).copied().unwrap_or(false),
                                         cx,
                                     ))
                             })),
@@ -690,11 +851,87 @@ impl Render for RowDetailPanel {
                     .flex_1()
                     .p_3()
                     .text_sm()
-                    .text_color(theme.muted_foreground)
+                    .text_color(muted_foreground)
                     .child(empty_text)
                     .into_any_element()
             })
     }
+}
+
+impl RowDetailPanel {
+    /// The SQL toggle of a field and, for a date or time, the picker, as the
+    /// grid's cell editor offers them.
+    fn render_field_actions(
+        &self,
+        col: usize,
+        field: &DetailField,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let picker = self
+            .date_picker
+            .as_ref()
+            .filter(|open| open.col == col)
+            .map(|open| open.picker.clone());
+        h_flex()
+            .gap_0p5()
+            .child(
+                Button::new(("row-detail-expression", col))
+                    .label("SQL")
+                    .ghost()
+                    .xsmall()
+                    .selected(field.as_expression)
+                    .tooltip_with_action(
+                        t!("results.cell_edit.expression_tooltip"),
+                        &ToggleCellExpression,
+                        Some(ROW_DETAIL_CONTEXT),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.toggle_expression(col, window, cx);
+                    })),
+            )
+            .when_some(field.temporal, |this, shape| {
+                let panel = cx.entity();
+                this.child(
+                    Popover::new(("row-detail-date-picker", col))
+                        .anchor(gpui::Anchor::TopRight)
+                        .open(picker.is_some())
+                        .on_open_change(move |open, window, cx| {
+                            panel.update(cx, |this, cx| {
+                                if *open {
+                                    this.open_date_picker(col, window, cx);
+                                } else if this.date_picker.take().is_some() {
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .trigger(
+                            Button::new(("row-detail-date-picker-trigger", col))
+                                .icon(IconName::Calendar)
+                                .ghost()
+                                .xsmall()
+                                .tooltip(match shape {
+                                    TemporalShape::Date => t!("results.cell_edit.pick_date"),
+                                    TemporalShape::Time => t!("results.cell_edit.pick_time"),
+                                    TemporalShape::Timestamp
+                                    | TemporalShape::TimestampWithTimeZone => {
+                                        t!("results.cell_edit.pick_date_and_time")
+                                    }
+                                }),
+                        )
+                        .content(move |_, _, _| {
+                            div().when_some(picker.clone(), |this, picker| this.child(picker))
+                        }),
+                )
+            })
+    }
+}
+
+/// What the grid holds for one cell of the row shown.
+struct CellState {
+    value: Option<String>,
+    deferred: bool,
+    temporal: Option<TemporalShape>,
+    expression: bool,
 }
 
 /// Read only rather than disabled: a value that cannot be edited can still
@@ -749,6 +986,7 @@ impl ResultsPanel {
         row: usize,
         col: usize,
         value: String,
+        as_expression: bool,
         cx: &mut Context<Self>,
     ) -> bool {
         if self.commit_in_progress || !self.is_editable(cx) {
@@ -766,7 +1004,10 @@ impl ResultsPanel {
             });
         }
         self.table_state.update(cx, |state, _| {
-            state.delegate_mut().start_editing_cell(row, col);
+            let delegate = state.delegate_mut();
+            delegate.start_editing_cell(row, col);
+            // The commit reads the kind of the cell being edited.
+            delegate.edit_state.editing_as_expression = as_expression;
         });
         self.commit_cell_edit(row, col, value, cx);
         true
