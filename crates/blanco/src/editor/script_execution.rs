@@ -6,13 +6,15 @@ use std::time::Duration;
 
 use blanco_core::QueryResult;
 use blanco_ui::SqlViewMessage;
-use gpui::{AppContext as _, Context, SharedString, Window};
+use gpui::{App, AppContext as _, Context, Entity, SharedString, Window};
 use gpui_component::{RopeExt, WindowExt as _, notification::NotificationType};
 
 use crate::result_ext::ResultExt;
 use crate::status_bar::{ActivityReporter, ActivityResult};
 use crate::time_format;
 use database::{DatabaseService, DatabaseServiceTrait};
+use gpui_component::input::EditorState;
+use scripting::lint::Problem;
 use scripting::{ConsoleLevel, ScriptEvent};
 
 use super::{EditorPanel, LINT_DEBOUNCE_MS, TabType};
@@ -205,9 +207,10 @@ impl EditorPanel {
                         }
                         _ => None,
                     };
-                    editor_entity.update(cx, |state, cx| {
-                        set_engine_diagnostic(state, engine_diagnostic, cx);
-                    });
+                    let lint = editor_panel_entity
+                        .read_with(cx, |editor_panel, _| editor_panel.linting_enabled)
+                        .unwrap_or(false);
+                    show_script_diagnostics(editor_entity.clone(), lint, engine_diagnostic, cx);
 
                     editor_panel_entity
                         .update(cx, |editor_panel, cx| {
@@ -246,136 +249,93 @@ impl EditorPanel {
         });
     }
 
-    /// Parse the whole script buffer with tree-sitter and mark `ERROR`/missing
-    /// nodes as diagnostics. Script buffers are small, so a full reparse per
-    /// debounce is cheaper than maintaining an incremental tree.
+    /// Lint the active script tab and show what it finds.
     pub(super) fn lint_current_script(&mut self, cx: &mut Context<Self>) {
-        let tab_index = self.active_tab_ix;
-        let Some(TabType::Script(script_tab)) = self.tabs.get(tab_index) else {
+        let Some(TabType::Script(script_tab)) = self.tabs.get(self.active_tab_ix) else {
             return;
         };
-
-        let editor = script_tab.editor.clone();
-        let source = editor.read(cx).text().to_string();
-
-        let parse_task = cx.background_spawn(async move { syntax_errors(&source) });
-
-        cx.spawn(async move |entity_handle, async_cx| {
-            let errors = parse_task.await;
-
-            entity_handle
-                .update(async_cx, |editor_panel, cx| {
-                    if let Some(TabType::Script(script_tab)) = editor_panel.tabs.get_mut(tab_index)
-                    {
-                        script_tab.editor.update(cx, |state, cx| {
-                            use gpui_component::highlighter::Diagnostic;
-
-                            let text = state.text().clone();
-                            let diagnostics: Vec<Diagnostic> = errors
-                                .iter()
-                                .map(|error| {
-                                    let start = text.offset_to_position(error.start);
-                                    let end = text.offset_to_position(error.end);
-                                    Diagnostic::new(start..end, error.message.clone())
-                                        .with_severity(lsp_types::DiagnosticSeverity::ERROR)
-                                })
-                                .collect();
-
-                            if let Some(set) = state.diagnostics_mut() {
-                                set.clear();
-                                set.extend(diagnostics);
-                            }
-                            cx.notify();
-                        });
-                    }
-                })
-                .log_err();
-        })
-        .detach();
+        show_script_diagnostics(script_tab.editor.clone(), true, None, cx);
     }
 }
 
-/// A syntax error located in the script buffer, in byte offsets.
-struct SyntaxError {
-    start: usize,
-    end: usize,
-    message: String,
-}
-
-/// Walk the JavaScript parse tree collecting `ERROR` and missing nodes. Only
-/// the outermost error of a nested cascade is reported, so one typo doesn't
-/// paint the rest of the file red.
-fn syntax_errors(source: &str) -> Vec<SyntaxError> {
-    let mut parser = tree_sitter::Parser::new();
-    if parser
-        .set_language(&tree_sitter_javascript::LANGUAGE.into())
-        .is_err()
-    {
-        tracing::error!("failed to load the JavaScript grammar for script linting");
-        return Vec::new();
-    }
-
-    let Some(tree) = parser.parse(source, None) else {
-        return Vec::new();
-    };
-    if !tree.root_node().has_error() {
-        return Vec::new();
-    }
-
-    let mut errors = Vec::new();
-    let mut cursor = tree.walk();
-    let mut stack = vec![tree.root_node()];
-    while let Some(node) = stack.pop() {
-        if node.is_error() || node.is_missing() {
-            let message = if node.is_missing() {
-                t!("editor.script.missing_token", token = node.kind()).into_owned()
-            } else {
-                t!("editor.script.syntax_error").into_owned()
-            };
-            // An empty ERROR node (a missing token at EOF) would render as a
-            // zero-width squiggle; widen it to at least one character.
-            let start = node.start_byte();
-            let end = node.end_byte().max(start + 1).min(source.len());
-            errors.push(SyntaxError {
-                start,
-                end,
-                message,
-            });
-            continue;
-        }
-        if node.has_error() {
-            stack.extend(node.children(&mut cursor));
-        }
-    }
-
-    errors.sort_by_key(|error| error.start);
-    errors
-}
-
-/// Replace the editor's diagnostics with the engine-reported error, if any.
-/// Called on every run so a fixed script clears its previous squiggle.
-fn set_engine_diagnostic(
-    state: &mut gpui_component::input::EditorState,
-    diagnostic: Option<(u32, String)>,
-    cx: &mut Context<gpui_component::input::EditorState>,
+/// Lint the script in `editor` on a background thread, when `lint` is on,
+/// and show what it finds with `engine_error` (the line and message of a
+/// failed run) beside it. A result for text that changed meanwhile is
+/// dropped, since the edit lints again.
+fn show_script_diagnostics(
+    editor: Entity<EditorState>,
+    lint: bool,
+    engine_error: Option<(u32, String)>,
+    cx: &mut App,
 ) {
-    use gpui_component::highlighter::Diagnostic;
+    let source = editor.read(cx).text().to_string();
+    let found = cx.background_spawn({
+        let source = source.clone();
+        async move {
+            if lint {
+                scripting::lint::lint_script(&source)
+            } else {
+                Vec::new()
+            }
+        }
+    });
+    cx.spawn(async move |cx| {
+        let found = found.await;
+        editor.update(cx, |state, cx| {
+            use gpui_component::highlighter::Diagnostic;
+            use lsp_types::DiagnosticSeverity;
 
-    let Some(set) = state.diagnostics_mut() else {
-        return;
-    };
-    set.clear();
+            let text = state.text().clone();
+            if text != source {
+                return;
+            }
+            let mut diagnostics: Vec<Diagnostic> = found
+                .into_iter()
+                .map(|diagnostic| {
+                    let range = text.offset_to_position(diagnostic.range.start)
+                        ..text.offset_to_position(diagnostic.range.end);
+                    let severity = if diagnostic.problem.is_error() {
+                        DiagnosticSeverity::ERROR
+                    } else {
+                        DiagnosticSeverity::WARNING
+                    };
+                    Diagnostic::new(range, problem_message(&diagnostic.problem))
+                        .with_severity(severity)
+                })
+                .collect();
+            if let Some((line, message)) = engine_error {
+                // QuickJS reports lines 1-based and gives no column, so
+                // mark the whole line.
+                let line = line.saturating_sub(1);
+                let start = lsp_types::Position::new(line, 0);
+                let end = lsp_types::Position::new(line, u32::MAX);
+                diagnostics.push(
+                    Diagnostic::new(start..end, message).with_severity(DiagnosticSeverity::ERROR),
+                );
+            }
+            if let Some(set) = state.diagnostics_mut() {
+                set.clear();
+                set.extend(diagnostics);
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
 
-    if let Some((line, message)) = diagnostic {
-        // QuickJS reports lines 1-based and gives no column, so mark the whole
-        // line.
-        let line = line.saturating_sub(1);
-        let start = lsp_types::Position::new(line, 0);
-        let end = lsp_types::Position::new(line, u32::MAX);
-        set.extend([Diagnostic::new(start..end, message)
-            .with_severity(lsp_types::DiagnosticSeverity::ERROR)]);
+/// What a lint problem says. oxc's own messages pass through untranslated,
+/// like a server's.
+fn problem_message(problem: &Problem) -> String {
+    match problem {
+        Problem::Error(message) | Problem::Warning(message) => message.clone(),
+        Problem::Undefined(name) => t!("editor.script.undefined_name", name = name).into_owned(),
+        Problem::UnknownMember { object, member } => t!(
+            "editor.script.unknown_member",
+            object = object,
+            member = member
+        )
+        .into_owned(),
     }
-    cx.notify();
 }
 
 fn first_line(message: &str) -> String {

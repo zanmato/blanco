@@ -14,6 +14,9 @@
 //! deadlock, so this thread must stay a plain OS thread: it is created here,
 //! never joined by the UI, and talks to the app only over a channel.
 
+pub mod completion;
+pub mod lint;
+
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -149,6 +152,104 @@ pub fn error_source_line(message: &str) -> Option<u32> {
             .collect();
         digits.parse().ok()
     })
+}
+
+/// What a script can name without declaring it, read from a context set up
+/// as for a real run, so the linter cannot drift from the engine.
+#[derive(Debug, Clone, Default)]
+pub struct ScriptGlobals {
+    /// Every global, prototype chain included.
+    pub names: std::collections::HashSet<String>,
+    /// The members of the host objects (`db`, `console`), prototype chain
+    /// included, by object name.
+    pub members: std::collections::HashMap<String, std::collections::HashSet<String>>,
+}
+
+/// The host objects whose members the linter checks.
+pub const HOST_OBJECTS: [&str; 2] = ["db", "console"];
+
+/// Read [`ScriptGlobals`] from a fresh context. Nothing is evaluated but the
+/// listing itself, and the database is never reached.
+pub fn script_globals() -> anyhow::Result<ScriptGlobals> {
+    // The host functions hold a tokio handle and a service but only use them
+    // when called, which the listing never does.
+    let tokio = tokio::runtime::Builder::new_current_thread().build()?;
+    let (events, _receiver) = unbounded();
+    let host = Rc::new(ScriptHost {
+        db: Arc::new(NoDatabase),
+        connection_id: 0,
+        database_name: String::new(),
+        tokio: tokio.handle().clone(),
+        cancel: Arc::new(AtomicBool::new(false)),
+        deadline: None,
+        timeout: None,
+        events,
+        results: RefCell::new(Vec::new()),
+    });
+    let runtime = Runtime::new()?;
+    let context = Context::full(&runtime)?;
+    let listing: Vec<Vec<String>> = context.with(|ctx| {
+        install_globals(&ctx, &host)
+            .catch(&ctx)
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let script = format!(
+            r#"(() => {{
+                const names = (object) => {{
+                    const found = new Set();
+                    for (let o = object; o; o = Object.getPrototypeOf(o)) {{
+                        for (const name of Object.getOwnPropertyNames(o)) found.add(name);
+                    }}
+                    return [...found];
+                }};
+                return [names(globalThis), {}];
+            }})()"#,
+            HOST_OBJECTS
+                .iter()
+                .map(|object| format!("names({object})"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        ctx.eval::<Vec<Vec<String>>, _>(script)
+            .catch(&ctx)
+            .map_err(|error| anyhow::anyhow!("{error}"))
+    })?;
+    let mut listing = listing.into_iter();
+    let names = listing.next().unwrap_or_default().into_iter().collect();
+    let members = HOST_OBJECTS
+        .iter()
+        .zip(listing)
+        .map(|(object, members)| (object.to_string(), members.into_iter().collect()))
+        .collect();
+    Ok(ScriptGlobals { names, members })
+}
+
+/// The service behind [`script_globals`], which is never asked for anything.
+struct NoDatabase;
+
+#[async_trait::async_trait]
+impl DatabaseServiceTrait for NoDatabase {
+    async fn get_or_create_connection_by_id(
+        &self,
+        _connection_id: i64,
+        _database: Option<&str>,
+    ) -> anyhow::Result<Arc<dyn blanco_core::Connection>> {
+        anyhow::bail!("no database while listing script globals")
+    }
+
+    async fn get_connection_status(
+        &self,
+        _connection_id: i64,
+        _database_name: Option<&str>,
+    ) -> anyhow::Result<blanco_core::ConnectionStatus> {
+        anyhow::bail!("no database while listing script globals")
+    }
+
+    async fn get_active_connection_statuses(
+        &self,
+    ) -> anyhow::Result<std::collections::HashMap<(i64, String), blanco_core::ConnectionStatus>>
+    {
+        Ok(std::collections::HashMap::new())
+    }
 }
 
 fn run_script(source: &str, host: Rc<ScriptHost>) -> Result<(), String> {

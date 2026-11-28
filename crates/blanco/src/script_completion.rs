@@ -1,15 +1,13 @@
 //! Completion provider for JavaScript script tabs.
 //!
-//! The injected `db` object is the only API a script tab has that isn't plain
-//! JavaScript, and it is documented nowhere the editor can reach, so it is
-//! exactly the thing worth completing. Two cases are handled:
+//! The injected `db` and `console` objects are the API a script tab has that
+//! isn't plain JavaScript, and they are documented nowhere the editor can
+//! reach, so they are what is worth completing: their members, and the fields
+//! of what `db.query` and `db.transaction` return, also through a variable
+//! holding one. `scripting::completion` tells what a `.` is made on.
 //!
-//! - after `db.`, offer the `db` methods with their signatures and docs;
-//! - after `<expr>.` where `<expr>` came out of `db.query(...)`, offer the
-//!   fields of a query result.
-//!
-//! Everything else (user variables, JS builtins) is left alone: guessing at
-//! them without a real JS analysis would offer wrong completions confidently.
+//! Everything else (user objects, JS builtins) is left alone, since offering
+//! members of a value nothing is known about would be guessing.
 
 use anyhow::Result;
 use gpui::{App, Task, Window};
@@ -18,6 +16,7 @@ use lsp_types::{
     CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, CompletionTextEdit,
     Documentation, MarkupContent, MarkupKind, Range, TextEdit,
 };
+use scripting::completion::{MemberTarget, ValueKind, member_target};
 
 /// A member of one of the completable objects.
 struct Member {
@@ -55,6 +54,42 @@ const DB_MEMBERS: &[Member] = &[
     },
 ];
 
+const CONSOLE_MEMBERS: &[Member] = &[
+    Member {
+        name: "log",
+        kind: CompletionItemKind::METHOD,
+        detail: "log(...values) -> void",
+        documentation_key: "completion.script.console_log",
+    },
+    Member {
+        name: "warn",
+        kind: CompletionItemKind::METHOD,
+        detail: "warn(...values) -> void",
+        documentation_key: "completion.script.console_warn",
+    },
+    Member {
+        name: "error",
+        kind: CompletionItemKind::METHOD,
+        detail: "error(...values) -> void",
+        documentation_key: "completion.script.console_error",
+    },
+];
+
+const TRANSACTION_MEMBERS: &[Member] = &[
+    Member {
+        name: "rowsAffected",
+        kind: CompletionItemKind::FIELD,
+        detail: "number",
+        documentation_key: "completion.script.transaction_rows_affected",
+    },
+    Member {
+        name: "operationsExecuted",
+        kind: CompletionItemKind::FIELD,
+        detail: "number",
+        documentation_key: "completion.script.operations_executed",
+    },
+];
+
 const RESULT_MEMBERS: &[Member] = &[
     Member {
         name: "rows",
@@ -89,8 +124,21 @@ fn member_takes_parameters(member: &Member) -> bool {
 /// The set of members to offer at the cursor.
 enum Candidates {
     Db,
+    Console,
     QueryResult,
+    TransactionResult,
     None,
+}
+
+impl From<ValueKind> for Candidates {
+    fn from(kind: ValueKind) -> Self {
+        match kind {
+            ValueKind::Db => Candidates::Db,
+            ValueKind::Console => Candidates::Console,
+            ValueKind::QueryResult => Candidates::QueryResult,
+            ValueKind::TransactionResult => Candidates::TransactionResult,
+        }
+    }
 }
 
 pub struct ScriptCompletionProvider {
@@ -141,12 +189,13 @@ fn strip_trailing_group(text: &str) -> Option<&str> {
     None
 }
 
-/// Decide what the `.` before the cursor is a member access on.
+/// Decide what the `.` before the cursor is a member access on, for a script
+/// oxc cannot parse even with the brackets before the cursor closed.
 ///
-/// This is deliberately a small textual walk rather than a JS parse: it only
-/// needs to recognise `db.` and expressions that end in a `db.query(...)` call,
-/// including chained indexing like `db.query(sql).rows[0]` (which yields a row
-/// object, not a result, so it completes nothing).
+/// A small textual walk: it recognises `db.` and expressions that end in a
+/// `db.query(...)` call, including chained indexing like
+/// `db.query(sql).rows[0]` (which yields a row object, not a result, so it
+/// completes nothing).
 fn classify(before_dot: &str) -> Candidates {
     let trimmed = before_dot.trim_end();
 
@@ -188,16 +237,16 @@ fn analyze(text: &str, offset: usize) -> (Candidates, &str, usize) {
         .map_or(0, |index| index + 1);
     let current_word = &left[word_start..];
 
-    let before_word = &left[..word_start];
-    let Some(before_dot) = before_word.strip_suffix('.') else {
-        return (Candidates::None, current_word, offset - current_word.len());
+    let start = offset - current_word.len();
+    let candidates = match member_target(text, offset) {
+        MemberTarget::Value(kind) => kind.into(),
+        MemberTarget::Unknown => Candidates::None,
+        MemberTarget::Unparsed => match left[..word_start].strip_suffix('.') {
+            Some(before_dot) => classify(before_dot),
+            None => Candidates::None,
+        },
     };
-
-    (
-        classify(before_dot),
-        current_word,
-        offset - current_word.len(),
-    )
+    (candidates, current_word, start)
 }
 
 fn matches_prefix(candidate: &str, needle: &str) -> bool {
@@ -212,7 +261,9 @@ fn build_items(
 ) -> Vec<CompletionItem> {
     let members = match candidates {
         Candidates::Db => DB_MEMBERS,
+        Candidates::Console => CONSOLE_MEMBERS,
         Candidates::QueryResult => RESULT_MEMBERS,
+        Candidates::TransactionResult => TRANSACTION_MEMBERS,
         Candidates::None => return Vec::new(),
     };
 
@@ -291,10 +342,49 @@ mod tests {
     use super::*;
     use lsp_types::Position;
 
+    /// The completion tables are written by hand, so they must name exactly
+    /// the methods the engine installs on `db` and `console`.
+    #[test]
+    fn host_object_members_match_the_engine() {
+        // Every object inherits these from Object.prototype.
+        const INHERITED: &[&str] = &[
+            "constructor",
+            "__proto__",
+            "toString",
+            "toLocaleString",
+            "valueOf",
+            "hasOwnProperty",
+            "isPrototypeOf",
+            "propertyIsEnumerable",
+            "__defineGetter__",
+            "__defineSetter__",
+            "__lookupGetter__",
+            "__lookupSetter__",
+        ];
+        for (object, members) in [("db", DB_MEMBERS), ("console", CONSOLE_MEMBERS)] {
+            let mut engine: Vec<String> = scripting::lint::host_object_members(object)
+                .into_iter()
+                .filter(|member| !INHERITED.contains(&member.as_str()))
+                .collect();
+            engine.sort();
+            let mut table: Vec<&str> = members.iter().map(|member| member.name).collect();
+            table.sort();
+            assert_eq!(engine, table, "{object}");
+        }
+    }
+
     #[test]
     fn every_member_has_documentation() {
         let backend = crate::_rust_i18n_backend();
-        for member in DB_MEMBERS.iter().chain(RESULT_MEMBERS) {
+        for member in [
+            DB_MEMBERS,
+            CONSOLE_MEMBERS,
+            RESULT_MEMBERS,
+            TRANSACTION_MEMBERS,
+        ]
+        .into_iter()
+        .flatten()
+        {
             let key = member.documentation_key;
             assert!(backend.translate("en", key).is_some(), "missing {key}");
         }
@@ -346,8 +436,27 @@ mod tests {
     fn unrelated_identifiers_are_not_completed() {
         assert!(labels("mydb.").is_empty());
         assert!(labels("other.db2.").is_empty());
-        assert!(labels("console.").is_empty());
         assert!(labels("const total = ").is_empty());
+    }
+
+    #[test]
+    fn console_offers_its_methods() {
+        assert_eq!(labels("console."), vec!["log", "warn", "error"]);
+        assert_eq!(labels("if (ok) {\n  console.w"), vec!["warn"]);
+    }
+
+    #[test]
+    fn variables_holding_results_offer_their_fields() {
+        let script = "const result = db.query('SELECT 1');\nfor (const row of result.ro";
+        assert_eq!(labels(script), vec!["rows", "rowsAffected"]);
+        let script = "const outcome = db.transaction(['DELETE FROM t']);\noutcome.";
+        assert_eq!(labels(script), vec!["rowsAffected", "operationsExecuted"]);
+    }
+
+    #[test]
+    fn dots_in_comments_and_strings_offer_nothing() {
+        assert!(labels("// db.").is_empty());
+        assert!(labels("const text = 'db.").is_empty());
     }
 
     #[test]

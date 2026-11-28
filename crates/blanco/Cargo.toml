@@ -52,7 +52,6 @@ ropey = { workspace = true }
 # SQL parsing
 tree-sitter = "0.26"
 tree-sitter-redis = { path = "../tree-sitter-redis" }
-tree-sitter-javascript = "0.23.1"
 
 # Embedded JavaScript engine for script tabs
 sqruff-lib = "0.34.1"

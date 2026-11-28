@@ -361,6 +361,31 @@ to GPUI's plain text copy. Reading stays with GPUI. Remove the crate once GPUI
 can write other MIME types. `cargo run -p blanco-clipboard --example x11_write`
 exercises the X11 path against a real server.
 
+## Script linting
+
+Script tabs are linted without running them by `scripting::lint`, which
+parses with oxc (`oxc_parser`, `oxc_semantic`, the same release broquest
+pins, so both apps move together) as a classic script, as QuickJS evaluates
+it. Syntax and scoping errors are errors, with oxc's own messages. A name
+that is neither declared nor a global, and a member `db` or `console` lacks,
+are warnings that Blanco words itself (`scripting::lint::Problem`). The
+globals and host object members come from `scripting::script_globals`,
+which sets up a context with `install_globals` as a run does, on a database
+service that is never reached, so a new `db` method needs nothing more.
+A failed run's error is shown beside the lint results
+(`show_script_diagnostics`), and `host_object_members_match_the_engine`
+keeps the completion tables in `script_completion.rs` in step with the engine.
+
+Completion asks `scripting::completion::member_target` what a `.` is made
+on: `db`, `console`, or what `db.query` and `db.transaction` return, also
+through a variable declared with one and never assigned again. It parses
+with the identifier at the cursor replaced by a placeholder. oxc stops at the
+first syntax error, which while typing is usually a bracket the cursor sits
+in, so when the script does not parse it tries the text up to the cursor
+with the open brackets closed (`open_brackets`, which also finds a cursor in
+a comment or string). Only a script that still does not parse falls back to
+the textual `classify`.
+
 ## Process list
 
 `editor/process_list.rs` lists a server's sessions and cancels a query or

@@ -178,12 +178,12 @@ editor:
     failed:
       en: "script failed: %{error}"
       sv: "skriptet misslyckades: %{error}"
-    missing_token:
-      en: "missing %{token}"
-      sv: "%{token} saknas"
-    syntax_error:
-      en: "syntax error"
-      sv: "syntaxfel"
+    undefined_name:
+      en: "`%{name}` is not defined"
+      sv: "`%{name}` är inte definierad"
+    unknown_member:
+      en: "`%{object}` has no member `%{member}`"
+      sv: "`%{object}` har ingen medlem `%{member}`"
   prod_write:
     commit_title:
       en: "Commit edits to %{environment}?"
@@ -511,6 +511,21 @@ completion:
     execution_time_ms:
       en: "Server-side execution time in milliseconds, when the driver reports one."
       sv: "Körtiden på servern i millisekunder, när drivrutinen rapporterar en."
+    console_log:
+      en: "Write the values to the script's output, separated by spaces."
+      sv: "Skriver värdena till skriptets utdata, åtskilda av mellanslag."
+    console_warn:
+      en: "Write the values to the script's output as a warning."
+      sv: "Skriver värdena till skriptets utdata som en varning."
+    console_error:
+      en: "Write the values to the script's output as an error. The script keeps running."
+      sv: "Skriver värdena till skriptets utdata som ett fel. Skriptet fortsätter att köras."
+    transaction_rows_affected:
+      en: "Rows the statements affected together, as reported by the driver."
+      sv: "Rader som satserna påverkade tillsammans, enligt drivrutinen."
+    operations_executed:
+      en: "How many of the statements ran."
+      sv: "Hur många av satserna som kördes."
     no_bind_parameters:
       en: "This connection has no bind parameters: pass the command fully formed and omit `params`."
       sv: "Den här anslutningen saknar bindningsparametrar. Skicka kommandot färdigt och utelämna `params`."

@@ -11,11 +11,21 @@ path = "src/scripting.rs"
 blanco-core = { path = "../blanco-core" }
 database = { path = "../database" }
 anyhow = { workspace = true }
+async-trait = { workspace = true }
 rquickjs = "0.12"
 serde_json = { workspace = true }
 smol = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+
+# Script linting, without running the script. The same release as broquest's.
+oxc_allocator = "0.160"
+oxc_ast = "0.160"
+oxc_diagnostics = "0.160"
+oxc_parser = "0.160"
+oxc_semantic = "0.160"
+oxc_span = "0.160"
+oxc_syntax = "0.160"
 
 [dev-dependencies]
 tempfile = { workspace = true }
