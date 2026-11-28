@@ -124,6 +124,7 @@ actions!(
         NewDashboard,
         UpdateDashboardPanel,
         ToggleRowDetail,
+        ToggleFocusEditorResults,
         RowDetailNextRow,
         RowDetailPreviousRow,
     ]
@@ -2173,6 +2174,17 @@ impl BlancoApp {
             .update(cx, |panel, cx| panel.toggle_results(cx));
     }
 
+    fn on_toggle_focus_editor_results(
+        &mut self,
+        _: &ToggleFocusEditorResults,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editor_panel.update(cx, |panel, cx| {
+            panel.toggle_focus_editor_results(window, cx)
+        });
+    }
+
     fn on_cancel_query(&mut self, _: &CancelQuery, _: &mut Window, cx: &mut Context<Self>) {
         self.editor_panel
             .update(cx, |panel, cx| panel.abort_running_query(cx));
@@ -3449,6 +3461,7 @@ impl Render for BlancoApp {
             .on_action(cx.listener(Self::on_activate_next_tab))
             .on_action(cx.listener(Self::on_activate_previous_tab))
             .on_action(cx.listener(Self::on_toggle_results))
+            .on_action(cx.listener(Self::on_toggle_focus_editor_results))
             .on_action(cx.listener(Self::on_cancel_query))
             .on_action(cx.listener(Self::on_import_table_data))
             .on_action(cx.listener(Self::on_export_table_data))

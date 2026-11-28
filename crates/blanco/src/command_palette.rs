@@ -27,8 +27,9 @@ use crate::{
         NewSqliteDatabase, NewWindow, OpenDashboard, OpenDatabaseFile, OpenNewConnectionModal,
         OpenProcessList, OpenSettings, OpenSqlFile, OpenTerminal, RefreshConnections,
         ReopenClosedTab, RestoreDatabase, RollbackChanges, RunQuery, RunSqlFile, SaveTab,
-        SaveTabAs, SwitchTheme, ToggleFilterBar, ToggleLineComment, ToggleRenderWhitespace,
-        ToggleResults, ToggleRowDetail, ToggleSidebar, ToggleWordWrap, UpperCaseKeywords,
+        SaveTabAs, SwitchTheme, ToggleFilterBar, ToggleFocusEditorResults, ToggleLineComment,
+        ToggleRenderWhitespace, ToggleResults, ToggleRowDetail, ToggleSidebar, ToggleWordWrap,
+        UpperCaseKeywords,
     },
     connections::ConnectionsPanel,
     editor::EditorPanel,
@@ -130,6 +131,7 @@ pub enum CommandType {
     RollbackChanges,
     ClearCompareSelection,
     ToggleRowDetail,
+    ToggleFocusEditorResults,
     CopyAsCSV,
     CopyAsTSV,
     CopyAsJSON,
@@ -821,6 +823,7 @@ fn keybinding_for_command(cmd: &CommandType, window: &Window) -> Option<gpui_com
         CommandType::ExportTableData => Box::new(ExportTableData),
         CommandType::RefreshConnections => Box::new(RefreshConnections),
         CommandType::ToggleRowDetail => Box::new(ToggleRowDetail),
+        CommandType::ToggleFocusEditorResults => Box::new(ToggleFocusEditorResults),
         _ => return None,
     };
     Kbd::binding_for_action(action.as_ref(), None, window)
@@ -861,6 +864,9 @@ fn execute_command(cmd: &CommandType, window: &mut Window, cx: &mut App) {
             window.dispatch_action(Box::new(ClearCompareSelection), cx)
         }
         CommandType::ToggleRowDetail => window.dispatch_action(Box::new(ToggleRowDetail), cx),
+        CommandType::ToggleFocusEditorResults => {
+            window.dispatch_action(Box::new(ToggleFocusEditorResults), cx)
+        }
         CommandType::CopyAsCSV => window.dispatch_action(Box::new(CopyAsCSV), cx),
         CommandType::CopyAsTSV => window.dispatch_action(Box::new(CopyAsTSV), cx),
         CommandType::CopyAsJSON => window.dispatch_action(Box::new(CopyAsJSON), cx),
@@ -1309,6 +1315,11 @@ fn build_commands(
             "ToggleRowDetail",
             results.clone(),
             CommandType::ToggleRowDetail,
+        ),
+        bound_leaf(
+            "ToggleFocusEditorResults",
+            results.clone(),
+            CommandType::ToggleFocusEditorResults,
         ),
         bound_leaf("SaveTab", file.clone(), CommandType::SaveTab),
         bound_leaf("SaveTabAs", file.clone(), CommandType::SaveTabAs),

@@ -595,6 +595,9 @@ settings:
       ToggleResults:
         en: Toggle results pane
         sv: Visa eller dölj resultatpanelen
+      ToggleFocusEditorResults:
+        en: Toggle focus between editor and results
+        sv: Växla fokus mellan redigeraren och resultatet
       ToggleFilterBar:
         en: Toggle result filter bar
         sv: Visa eller dölj filterfältet för resultat

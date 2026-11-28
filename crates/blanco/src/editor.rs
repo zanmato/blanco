@@ -995,6 +995,27 @@ impl EditorPanel {
         }
     }
 
+    /// Move the keyboard from the active tab's editor to its result grid, or
+    /// from anywhere in its results back to the editor, whose caret stays
+    /// where it was. With no grid to go to it stays in the editor.
+    pub fn toggle_focus_editor_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self
+            .tabs
+            .get(self.active_tab_ix)
+            .and_then(TabType::connection_tab)
+        else {
+            return;
+        };
+        let results_panel = tab.results_panel.clone();
+        let in_results = results_panel.focus_handle(cx).contains_focused(window, cx);
+        let focused_grid = !in_results
+            && !tab.results_hidden
+            && results_panel.update(cx, |results, cx| results.focus_grid(window, cx));
+        if !focused_grid {
+            self.focus_active_tab(window, cx);
+        }
+    }
+
     /// The connection the active tab works against.
     pub fn active_context(&self, cx: &App) -> Option<ConnectionContext> {
         self.tabs.get(self.active_tab_ix)?.context(cx)

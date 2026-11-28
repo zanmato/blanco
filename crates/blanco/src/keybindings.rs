@@ -5,8 +5,8 @@ use crate::app::{
     FormatQuery, ImportTableData, IncreaseEditorFontSize, LowerCaseKeywords, NewQueryTab,
     NewWindow, OpenReferencedRow, OpenSettings, OpenTerminal, RefreshConnections, ReopenClosedTab,
     ResetEditorFontSize, RollbackChanges, RunQuery, SaveTab, SaveTabAs, ToggleCommandPalette,
-    ToggleFilterBar, ToggleLineComment, ToggleResults, ToggleRowDetail, ToggleSidebar,
-    UpperCaseKeywords,
+    ToggleFilterBar, ToggleFocusEditorResults, ToggleLineComment, ToggleResults, ToggleRowDetail,
+    ToggleSidebar, UpperCaseKeywords,
 };
 use crate::settings::Settings;
 use crate::snippets_panel::{DuplicateSnippet, RenameSnippet};
@@ -220,6 +220,14 @@ pub const CUSTOMIZABLE_BINDINGS: &[BindingDef] = &[
         group: "View",
         default: "",
         context: None,
+    },
+    BindingDef {
+        // F6 moves between a window's panes in most desktop apps. Kept out of
+        // the terminal, where TUIs read function keys.
+        action: "ToggleFocusEditorResults",
+        group: "View",
+        default: "f6",
+        context: Some(NOT_TERMINAL),
     },
     BindingDef {
         action: "ToggleFilterBar",
@@ -438,6 +446,7 @@ fn key_binding(
         "ToggleSidebar" => Box::new(ToggleSidebar),
         "ToggleResults" => Box::new(ToggleResults),
         "ToggleRowDetail" => Box::new(ToggleRowDetail),
+        "ToggleFocusEditorResults" => Box::new(ToggleFocusEditorResults),
         _ => return None,
     };
     let context = match context {

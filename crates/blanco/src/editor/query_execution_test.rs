@@ -874,3 +874,98 @@ async fn test_passwords_are_masked_in_history_and_log_but_not_sent_masked(cx: &m
         .block_on(service.execute_script(CONFIG_ID, Some("blanco"), "DROP ROLE blanco_mask_test"))
         .expect("drop the role");
 }
+
+#[gpui::test]
+async fn test_toggle_focus_moves_between_editor_and_result_grid(cx: &mut TestAppContext) {
+    let harness = TestHarness::new(cx);
+    let mut cx = VisualTestContext::from_window(harness.window_handle.into(), cx);
+    let query = "SELECT 1 AS a, 2 AS b";
+    set_editor_text(&harness, query, &mut cx);
+
+    let toggle = |cx: &mut VisualTestContext| {
+        harness.editor_panel.update_in(cx, |panel, window, cx| {
+            panel.toggle_focus_editor_results(window, cx)
+        });
+        cx.run_until_parked();
+    };
+    // Where the keyboard is: the editor's caret when it is there, else the
+    // grid's selected cell when the grid has it.
+    let focus = |cx: &mut VisualTestContext| {
+        harness.editor_panel.update_in(cx, |panel, window, cx| {
+            let tab = panel.active_query_tab().expect("query tab");
+            let editor = tab.editor.read(cx);
+            if gpui::Focusable::focus_handle(editor, cx).is_focused(window) {
+                return Ok(editor.cursor());
+            }
+            let table = tab.results_panel.read(cx).table_state().clone();
+            let in_grid = gpui::Focusable::focus_handle(table.read(cx), cx).is_focused(window);
+            let cell = match table.read(cx).selection() {
+                blanco_ui::table::TableSelection::Cell(row, col) => Some((*row, *col)),
+                _ => None,
+            };
+            Err(cell.filter(|_| in_grid))
+        })
+    };
+    let place_caret = |offset: usize, cx: &mut VisualTestContext| {
+        harness.editor_panel.update_in(cx, |panel, window, cx| {
+            let tab = panel.active_query_tab().expect("query tab");
+            tab.editor.update(cx, |editor, cx| {
+                editor.set_selected_range(offset..offset, window, cx);
+                editor.focus(window, cx);
+            });
+        });
+    };
+
+    place_caret(7, &mut cx);
+    toggle(&mut cx);
+    assert_eq!(
+        focus(&mut cx),
+        Ok(7),
+        "with no result the editor keeps focus"
+    );
+
+    run_query(&harness, &mut cx);
+    wait_for_query(&harness, &mut cx).await;
+    place_caret(7, &mut cx);
+
+    toggle(&mut cx);
+    assert_eq!(
+        focus(&mut cx),
+        Err(Some((0, 0))),
+        "nothing was selected, so the first cell is"
+    );
+    toggle(&mut cx);
+    assert_eq!(focus(&mut cx), Ok(7), "the editor's caret is where it was");
+
+    harness
+        .editor_panel
+        .update_in(&mut cx, |panel, _window, cx| {
+            let tab = panel.active_query_tab().expect("query tab");
+            tab.results_panel
+                .read(cx)
+                .table_state()
+                .clone()
+                .update(cx, |state, cx| {
+                    state.set_selection(blanco_ui::table::TableSelection::Cell(0, 1), cx)
+                });
+        });
+    toggle(&mut cx);
+    assert_eq!(
+        focus(&mut cx),
+        Err(Some((0, 1))),
+        "the selected cell takes the focus"
+    );
+
+    harness
+        .editor_panel
+        .update_in(&mut cx, |panel, _window, cx| {
+            panel.toggle_results(cx);
+        });
+    place_caret(3, &mut cx);
+    toggle(&mut cx);
+    assert_eq!(
+        focus(&mut cx),
+        Ok(3),
+        "with the results hidden the editor keeps focus"
+    );
+}

@@ -763,6 +763,35 @@ impl ResultsPanel {
             .unwrap_or_default()
     }
 
+    /// Put the keyboard in the result grid, on its selection or else on the
+    /// first cell. False when no grid with a cell in it is shown (no result, a
+    /// chart, a plan or the key inspector), and focus is left as it was.
+    pub fn focus_grid(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(tab) = self.result_tabs.get(self.active_tab) else {
+            return false;
+        };
+        let shows_grid = self.has_results
+            && tab.key_inspector.is_none()
+            && match tab.view_mode {
+                ResultViewMode::Table => true,
+                ResultViewMode::Plan => tab.plan.is_none(),
+                ResultViewMode::Chart => false,
+            };
+        let delegate = self.table_state.read(cx).delegate();
+        if !shows_grid || delegate.rows.is_empty() || delegate.visible_column_count() == 0 {
+            return false;
+        }
+        self.table_state.update(cx, |state, cx| {
+            if matches!(state.selection(), blanco_ui::table::TableSelection::None) {
+                state.set_selection(blanco_ui::table::TableSelection::Cell(0, 0), cx);
+                state.scroll_to_row(0, cx);
+                state.scroll_to_col(0, cx);
+            }
+        });
+        self.table_state.focus_handle(cx).focus(window, cx);
+        true
+    }
+
     /// The table the shown result was read from, when it came from one.
     pub fn source_table(&self, cx: &App) -> Option<String> {
         self.table_state.read(cx).delegate().table_name.clone()
