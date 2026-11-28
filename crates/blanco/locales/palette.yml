@@ -52,6 +52,9 @@ palette:
     database:
       en: "Database"
       sv: "Databas"
+    template_database:
+      en: "Template database"
+      sv: "Malldatabas"
   commands:
     open_themes_folder:
       en: "Open themes folder"

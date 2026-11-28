@@ -104,6 +104,8 @@ pub struct Database {
     pub size_bytes: Option<u64>,
     /// Size relative to the largest database on the connection.
     pub relative_size: Option<f32>,
+    /// Listed in the connection's Templates folder.
+    pub is_template: bool,
 }
 
 /// Metadata about a database's schemas and tables
@@ -286,9 +288,12 @@ impl ConnectionsPanel {
                 if supports_schemas {
                     // For PostgreSQL: Load databases only (schemas loaded lazily)
                     let databases = match pinned_database {
-                        Some(database) => vec![database],
+                        Some(name) => vec![blanco_core::ListedDatabase {
+                            name,
+                            is_template: false,
+                        }],
                         None => connection
-                            .get_databases()
+                            .list_databases()
                             .await
                             .context(t!("sidebar.errors.list_databases"))?,
                     };
@@ -316,12 +321,13 @@ impl ConnectionsPanel {
                         _connection_id: Some(connection_id),
                         databases: databases
                             .into_iter()
-                            .map(|db_name| Database {
-                                name: db_name,
+                            .map(|database| Database {
+                                name: database.name,
                                 schemas: Vec::new(), // Will be loaded lazily
                                 is_expanded: false,
                                 size_bytes: None,
                                 relative_size: None,
+                                is_template: database.is_template,
                             })
                             .collect(),
                         schemas: Vec::new(), // Not used for PostgreSQL
@@ -940,6 +946,7 @@ mod tests {
             is_expanded: false,
             size_bytes: None,
             relative_size: None,
+            is_template: false,
         }
     }
 

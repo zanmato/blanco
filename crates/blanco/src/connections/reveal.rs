@@ -229,6 +229,10 @@ impl ConnectionsPanel {
             }));
         }
         database.is_expanded = true;
+        if database.is_template {
+            self.expanded_categories
+                .insert(super::tree_builder::templates_folder_id(connection_id));
+        }
 
         let Some(schema_name) = schema_name else {
             return Ok(());
@@ -716,5 +720,121 @@ mod tests {
         );
 
         server.script("DROP SCHEMA blanco_types_sidebar CASCADE");
+    }
+
+    /// A PostgreSQL connection lists its connectable template databases in a
+    /// closed Templates folder after the regular ones, and opening one opens
+    /// the folder, against the compose server's template1. Skipped when it
+    /// is down, unless `BLANCO_RUN_DB_TESTS=1`.
+    #[gpui::test]
+    async fn template_databases_sit_in_their_own_folder(cx: &mut TestAppContext) {
+        use crate::test_harness::LiveServer;
+
+        let harness = TestHarness::new(cx);
+        let mut cx = VisualTestContext::from_window(harness.window_handle.into(), cx);
+        let Some(server) = LiveServer::connect(
+            (database::DatabaseType::PostgreSQL, 5488),
+            9804,
+            "SELECT 1",
+            &mut cx,
+        ) else {
+            return;
+        };
+        let panel = cx.update(|window, cx| cx.new(|cx| ConnectionsPanel::new(window, cx)));
+        for _ in 0..100 {
+            cx.run_until_parked();
+            if panel.read_with(&cx, |panel, _| panel.initial_load_completed) {
+                break;
+            }
+            cx.executor()
+                .timer(std::time::Duration::from_millis(20))
+                .await;
+        }
+        let connection_id = server.config_id;
+        let mut connection = app_database::ConnectionData::new_server(
+            database::DatabaseType::PostgreSQL,
+            "it-templates".into(),
+            "localhost".into(),
+            5488,
+            "blanco".into(),
+            "blanco".into(),
+            String::new(),
+        );
+        connection.id = Some(connection_id);
+        panel.update(&mut cx, |panel, cx| {
+            panel.connections = vec![connection.clone()];
+            panel.rebuild_tree(cx);
+            panel.load_connection_children(connection_id, ConnectionLoad::Expand, cx);
+        });
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if panel.read_with(&cx, |panel, _| {
+                panel.loaded_connections.contains(&connection_id)
+            }) {
+                break;
+            }
+            cx.executor()
+                .timer(std::time::Duration::from_millis(20))
+                .await;
+        }
+
+        let folder_id = super::super::tree_builder::templates_folder_id(connection_id);
+        let template1 = format!("database:{connection_id}:template1");
+        // The connection's children by id, and the Templates folder's
+        // children with whether it is open.
+        let tree = |cx: &mut VisualTestContext| {
+            panel.read_with(cx, |panel, _| {
+                let item = panel.build_connection_tree_item_with_expand(&connection, true);
+                let ids: Vec<String> = item
+                    .children
+                    .iter()
+                    .map(|child| child.id.to_string())
+                    .collect();
+                let folder = item
+                    .children
+                    .iter()
+                    .find(|child| child.id.as_ref() == folder_id)
+                    .map(|folder| {
+                        let ids: Vec<String> = folder
+                            .children
+                            .iter()
+                            .map(|child| child.id.to_string())
+                            .collect();
+                        (ids, folder.is_expanded())
+                    });
+                (ids, folder)
+            })
+        };
+
+        let (top_level, folder) = tree(&mut cx);
+        assert!(
+            top_level.contains(&format!("database:{connection_id}:blanco")),
+            "{top_level:?}"
+        );
+        assert!(!top_level.contains(&template1), "{top_level:?}");
+        assert!(
+            !top_level.contains(&format!("database:{connection_id}:template0")),
+            "template0 takes no connections"
+        );
+        assert_eq!(top_level.last(), Some(&folder_id), "the folder comes last");
+        assert_eq!(folder, Some((vec![template1.clone()], false)));
+
+        panel.update(&mut cx, |panel, cx| {
+            panel.open_namespace(
+                NamespaceTarget {
+                    connection_id,
+                    database_name: "template1".into(),
+                    schema_name: None,
+                },
+                cx,
+            );
+        });
+        settle(&panel, &mut cx).await;
+        let (_, folder) = tree(&mut cx);
+        assert_eq!(
+            folder,
+            Some((vec![template1], true)),
+            "opening it opens the folder"
+        );
     }
 }

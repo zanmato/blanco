@@ -33,10 +33,10 @@ pub use connection_trait::{
     BatchFailure, BatchOutcome, ColumnDefinition, ColumnInfo, ColumnType, Connection,
     ConnectionFactory, DatabaseSchemaResult, EntityType, ForeignKeyConstraint, ForeignKeyInfo,
     FunctionSignatureInfo, InboundForeignKey, IndexInfo, KeyListing, KeyValueResult, LastModified,
-    ObjectComments, ObjectKind, PaginationInfo, QueryResult, QueryTiming, QueryableEntity,
-    RedisType, RedisValue, ResultPayload, SchemaColumn, SchemaForeignKey, SchemaTableColumns,
-    StatementTimer, TableInfo, TableMetadata, TableParent, TableSchemaInfo, WriteOperation,
-    sizes_from_rows,
+    ListedDatabase, ObjectComments, ObjectKind, PaginationInfo, QueryResult, QueryTiming,
+    QueryableEntity, RedisType, RedisValue, ResultPayload, SchemaColumn, SchemaForeignKey,
+    SchemaTableColumns, StatementTimer, TableInfo, TableMetadata, TableParent, TableSchemaInfo,
+    WriteOperation, sizes_from_rows,
 };
 pub use key_value::{
     DecodedValue, KeyEdit, KeyValuePage, RedisBytes, RedisElement, StreamEntry, quote_argument,

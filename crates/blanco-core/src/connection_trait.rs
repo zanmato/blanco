@@ -89,6 +89,15 @@ impl ObjectComments {
 
 /// The table a table descends from: the partitioned table of a partition, or
 /// the parent of a table created with `INHERITS`.
+/// A database a connection lists, as [`Connection::list_databases`] gives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedDatabase {
+    pub name: String,
+    /// A PostgreSQL template database, which the sidebar keeps in a folder
+    /// of its own so it is not taken for a regular one.
+    pub is_template: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableParent {
     pub name: String,
@@ -810,6 +819,29 @@ pub trait Connection: Send + Sync {
     /// Get list of databases available on this connection
     /// For SQLite, this may return just the current database name
     async fn get_databases(&self) -> Result<Vec<String>, anyhow::Error>;
+
+    /// The template databases one can connect to, which `get_databases`
+    /// leaves out. Defaults to none; only PostgreSQL has templates.
+    async fn get_template_databases(&self) -> Result<Vec<String>, anyhow::Error> {
+        Ok(Vec::new())
+    }
+
+    /// The regular databases followed by the template ones, each marked.
+    async fn list_databases(&self) -> Result<Vec<ListedDatabase>, anyhow::Error> {
+        let regular = self.get_databases().await?;
+        let templates = self.get_template_databases().await?;
+        Ok(regular
+            .into_iter()
+            .map(|name| ListedDatabase {
+                name,
+                is_template: false,
+            })
+            .chain(templates.into_iter().map(|name| ListedDatabase {
+                name,
+                is_template: true,
+            }))
+            .collect())
+    }
 
     /// Get list of schemas available on this connection
     /// For SQLite, this may return a single schema like "main"

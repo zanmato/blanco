@@ -233,6 +233,19 @@ impl Connection for PostgresConnection {
             .into_first_column())
     }
 
+    async fn get_template_databases(&self) -> Result<Vec<String>> {
+        // template0 is not connectable by default, and a database nobody can
+        // open has nothing to browse.
+        Ok(self
+            .execute_query(
+                "SELECT datname FROM pg_database WHERE datistemplate AND datallowconn ORDER BY datname",
+                self.initial_database.as_deref(),
+                None,
+            )
+            .await?
+            .into_first_column())
+    }
+
     async fn get_schemas(&self) -> Result<Vec<String>> {
         Ok(self
             .execute_query(
@@ -467,7 +480,7 @@ impl Connection for PostgresConnection {
                         THEN pg_database_size(datname)
                    END
             FROM pg_database
-            WHERE datistemplate = false
+            WHERE NOT datistemplate OR datallowconn
         ";
         let result = self
             .execute_query(query, self.initial_database.as_deref(), None)

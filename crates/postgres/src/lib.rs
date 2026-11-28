@@ -128,6 +128,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_template_databases_are_listed_apart() -> Result<(), Box<dyn std::error::Error>> {
+        let connection_string = default_connection_string();
+        let pool = match PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&connection_string)
+            .await
+        {
+            Ok(pool) => pool,
+            Err(error) => {
+                return handle_unreachable("test_template_databases_are_listed_apart", &error);
+            }
+        };
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let open_template = format!("blanco_template_{suffix}");
+        let closed_template = format!("blanco_closed_template_{suffix}");
+        let created = [
+            format!("CREATE DATABASE {open_template} TEMPLATE template0 IS_TEMPLATE true"),
+            format!(
+                "CREATE DATABASE {closed_template} TEMPLATE template0 IS_TEMPLATE true ALLOW_CONNECTIONS false"
+            ),
+        ];
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            for statement in &created {
+                sqlx::query(statement).execute(&pool).await?;
+            }
+            let mut connection =
+                crate::PostgresConnection::from_connection_string(&connection_string)?;
+            connection.connect(&connection_string).await?;
+
+            let listed = connection.list_databases().await?;
+            let marked = |name: &str| {
+                listed
+                    .iter()
+                    .find(|database| database.name == name)
+                    .map(|database| database.is_template)
+            };
+            assert_eq!(marked("blanco"), Some(false), "{listed:?}");
+            assert_eq!(marked(&open_template), Some(true), "{listed:?}");
+            assert_eq!(marked(&closed_template), None, "{listed:?}");
+            assert_eq!(marked("template0"), None, "{listed:?}");
+            assert!(
+                !connection.get_databases().await?.contains(&open_template),
+                "regular databases leave templates out"
+            );
+            assert!(
+                connection
+                    .get_database_sizes()
+                    .await?
+                    .contains_key(&open_template),
+                "a listed template has a size"
+            );
+            connection.close().await?;
+            Ok(())
+        }
+        .await;
+        let mut cleanup = Ok(());
+        for database in [&open_template, &closed_template] {
+            // A template cannot be dropped until it is a database again.
+            for statement in [
+                format!("ALTER DATABASE {database} IS_TEMPLATE false"),
+                format!("DROP DATABASE IF EXISTS {database}"),
+            ] {
+                if let Err(error) = sqlx::query(&statement).execute(&pool).await {
+                    cleanup = Err(error);
+                }
+            }
+        }
+        result?;
+        cleanup?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_postgres_data_type_serialization() -> Result<(), Box<dyn std::error::Error>> {
         async {
             let connection_string = default_connection_string();

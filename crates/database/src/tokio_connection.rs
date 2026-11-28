@@ -261,6 +261,12 @@ impl Connection for TokioConnection {
         self.run(async move { inner.get_databases().await }).await
     }
 
+    async fn get_template_databases(&self) -> Result<Vec<String>> {
+        let inner = Arc::clone(&self.inner);
+        self.run(async move { inner.get_template_databases().await })
+            .await
+    }
+
     async fn get_schemas(&self) -> Result<Vec<String>> {
         let inner = Arc::clone(&self.inner);
         self.run(async move { inner.get_schemas().await }).await

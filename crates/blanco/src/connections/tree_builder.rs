@@ -71,7 +71,7 @@ impl ConnectionsPanel {
 
         if metadata.supports_schemas {
             // PostgreSQL: connection -> databases -> schemas -> tables
-            let database_items: Vec<TreeItem<TreeItemMetadata>> = metadata
+            let (templates, regular): (Vec<_>, Vec<_>) = metadata
                 .databases
                 .iter()
                 .map(|database| {
@@ -186,11 +186,22 @@ impl ConnectionsPanel {
                         })
                         .collect();
 
-                    TreeItem::new(database_key, database.name.clone(), database_metadata)
-                        .expanded(database.is_expanded && !database.schemas.is_empty())
-                        .children(schema_items)
+                    let item =
+                        TreeItem::new(database_key, database.name.clone(), database_metadata)
+                            .expanded(database.is_expanded && !database.schemas.is_empty())
+                            .children(schema_items);
+                    (database.is_template, item)
                 })
-                .collect();
+                .partition(|(is_template, _)| *is_template);
+            let mut database_items: Vec<TreeItem<TreeItemMetadata>> =
+                regular.into_iter().map(|(_, item)| item).collect();
+            if !templates.is_empty() {
+                database_items.push(self.templates_folder(
+                    connection,
+                    connection_id,
+                    templates.into_iter().map(|(_, item)| item).collect(),
+                ));
+            }
             base_item.children(database_items)
         } else {
             // MySQL/SQLite: connection -> category folders -> objects (no
@@ -248,6 +259,45 @@ impl ConnectionsPanel {
     /// Group leaf object items into per-type category folders (Tables, Views,
     /// ...). Each leaf is paired with its `DatabaseItemType` so it can be sorted
     /// into the matching folder. Empty categories are omitted.
+    /// The folder the template databases of a PostgreSQL connection sit in,
+    /// closed until opened like every folder but Tables.
+    fn templates_folder(
+        &self,
+        connection: &ConnectionData,
+        connection_id: i64,
+        templates: Vec<TreeItem<TreeItemMetadata>>,
+    ) -> TreeItem<TreeItemMetadata> {
+        let folder_id = templates_folder_id(connection_id);
+        let is_expanded = self.expanded_categories.contains(&folder_id);
+        let metadata = TreeItemMetadata {
+            connection_id,
+            connection_name: connection.display_name(),
+            kind: TreeItemKind::Category,
+            db_type: connection.db_type,
+            database_name: None,
+            schema_name: None,
+            table_name: None,
+            icon: TreeItemIcon {
+                icon: IconName::Folder,
+                color: TreeIconColor::Yellow,
+            },
+            environment_type: Some(connection.environment_type),
+            loading: false,
+            size_bytes: None,
+            relative_size: None,
+            comment: None,
+            child_tables: None,
+            category: None,
+        };
+        TreeItem::new(
+            folder_id,
+            t!("sidebar.tree.template_databases").into_owned(),
+            metadata,
+        )
+        .expanded(is_expanded)
+        .children(templates)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn group_into_categories(
         &self,
@@ -929,4 +979,10 @@ mod tests {
         // An unclosed brace is no tag, but text without separators after it.
         assert_eq!(namespace_segments("odd:{open:x", ':'), ["odd", "{open:x"]);
     }
+}
+
+/// The id of a connection's Templates folder, which `expanded_categories`
+/// holds while it is open.
+pub(super) fn templates_folder_id(connection_id: i64) -> String {
+    format!("category:{connection_id}:templates")
 }

@@ -326,6 +326,9 @@ dashboard:
     no_databases:
       en: "No databases"
       sv: "Inga databaser"
+    template:
+      en: "Template"
+      sv: "Mall"
     runs_read_only_on:
       en: "Runs read only on %{target}"
       sv: "Körs skrivskyddat på %{target}"

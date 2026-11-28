@@ -21,6 +21,7 @@ use gpui_component::{
 use super::super::EditorPanel;
 use super::connection_context;
 use crate::result_ext::ResultExt as _;
+use blanco_core::ListedDatabase;
 use blanco_ui::IconName;
 
 const ROW_HEIGHT: gpui::Pixels = px(28.);
@@ -28,14 +29,14 @@ const ROW_HEIGHT: gpui::Pixels = px(28.);
 /// A connection's databases, as far as they are known.
 enum Databases {
     Loading,
-    Loaded(Vec<String>),
+    Loaded(Vec<ListedDatabase>),
     Failed(String),
 }
 
 /// A row of the tree, in the order it is drawn.
 enum Row {
     Connection(usize),
-    Database(usize, String),
+    Database(usize, ListedDatabase),
     Note(usize, SharedString),
 }
 
@@ -159,7 +160,7 @@ impl ConnectionPicker {
             let connection = service
                 .open_short_lived_read_connection(connection_id, None)
                 .await?;
-            let databases = connection.connection.get_databases().await;
+            let databases = connection.connection.list_databases().await;
             service.close_short_lived_connection(connection).await;
             databases
         });
@@ -201,9 +202,9 @@ impl ConnectionPicker {
                 _ => &[],
             };
             let name_matches = connection.name.to_lowercase().contains(&needle);
-            let matching: Vec<&String> = databases
+            let matching: Vec<&ListedDatabase> = databases
                 .iter()
-                .filter(|database| name_matches || database.to_lowercase().contains(&needle))
+                .filter(|database| name_matches || database.name.to_lowercase().contains(&needle))
                 .collect();
             if !needle.is_empty() && !name_matches && matching.is_empty() {
                 continue;
@@ -261,17 +262,20 @@ impl ConnectionPicker {
         let selected = self.selected.as_ref().is_some_and(|selected| {
             selected.connection_id == connection_id
                 && match &database {
-                    Some(database) => &selected.database_name == database,
+                    Some(database) => selected.database_name == database.name,
                     // A connection without databases to pick is itself the pick.
                     None => !has_databases,
                 }
         });
         let expanded = self.expanded.contains(&connection_id);
         let label: SharedString = match &database {
-            Some(database) => database.clone().into(),
+            Some(database) => database.name.clone().into(),
             None => connection.name.clone().into(),
         };
-        let click_database = database;
+        let is_template = database
+            .as_ref()
+            .is_some_and(|database| database.is_template);
+        let click_database = database.map(|database| database.name);
         h_flex()
             .id(("connection-picker-row", row_ix))
             .h(ROW_HEIGHT)
@@ -310,6 +314,14 @@ impl ConnectionPicker {
                 )
             })
             .child(div().flex_1().min_w_0().truncate().child(label))
+            .when(is_template, |row| {
+                row.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(t!("dashboard.picker.template")),
+                )
+            })
             .when(is_connection_row, |row| {
                 row.child(EditorPanel::environment_badge(
                     connection.environment_type,
@@ -443,7 +455,9 @@ mod tests {
                 .await;
         }
         assert!(
-            databases.iter().any(|name| name == "postgres"),
+            databases
+                .iter()
+                .any(|database| database.name == "postgres" && !database.is_template),
             "{databases:?}"
         );
 

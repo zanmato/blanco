@@ -470,15 +470,18 @@ impl CommandPalette {
         cx.spawn_in(window, async move |this, cx| {
             // `Some(databases)` for schema-aware backends, `None` for schemaless
             // ones (which skip the database level).
-            let result: anyhow::Result<Option<Vec<String>>> = async {
+            let result: anyhow::Result<Option<Vec<blanco_core::ListedDatabase>>> = async {
                 let conn = db_service
                     .get_or_create_connection(connection.connection_id, None)
                     .await?;
                 conn.ping().await?;
                 if conn.supports_schemas() {
                     match connection.pinned_database.clone() {
-                        Some(database) => Ok(Some(vec![database])),
-                        None => Ok(Some(conn.get_databases().await?)),
+                        Some(name) => Ok(Some(vec![blanco_core::ListedDatabase {
+                            name,
+                            is_template: false,
+                        }])),
+                        None => Ok(Some(conn.list_databases().await?)),
                     }
                 } else {
                     Ok(None)
@@ -497,7 +500,7 @@ impl CommandPalette {
                         Some(databases) => {
                             let items = databases
                                 .into_iter()
-                                .map(|name| database_item(&connection, name))
+                                .map(|database| database_item(&connection, database))
                                 .collect();
                             this.push_level(
                                 crumb,
@@ -1269,10 +1272,16 @@ fn new_script_leaf(database: &DatabaseRef) -> CommandItem {
 }
 
 /// A navigable database item under a connection.
-fn database_item(connection: &ConnectionRef, name: String) -> CommandItem {
+fn database_item(connection: &ConnectionRef, database: blanco_core::ListedDatabase) -> CommandItem {
+    let name = database.name;
+    let group = if database.is_template {
+        t!("palette.groups.template_database")
+    } else {
+        t!("palette.groups.database")
+    };
     CommandItem {
         label: name.clone(),
-        group: t!("palette.groups.database").into(),
+        group: group.into(),
         kind: ItemKind::Database(DatabaseRef {
             connection_id: connection.connection_id,
             connection_name: connection.connection_name.clone(),

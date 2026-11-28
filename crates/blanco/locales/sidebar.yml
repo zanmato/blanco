@@ -42,6 +42,9 @@ sidebar:
     unsaved_connection:
       en: "%{name} (unsaved)"
       sv: "%{name} (osparad)"
+    template_databases:
+      en: Templates
+      sv: Mallar
     connection_fallback:
       en: "connection %{id}"
       sv: "anslutning %{id}"
