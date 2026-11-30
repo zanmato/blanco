@@ -48,6 +48,12 @@ const SQL_WRITE_KEYWORDS: &[&str] = &[
     "TRUNCATE", "COPY", "IMPORT",
 ];
 
+/// Write keywords that are also functions (`replace(text, from, to)`,
+/// `truncate(number, digits)`, MySQL's `insert(text, ...)`). None of their
+/// statements has a parenthesis right after the keyword, except a `MERGE`
+/// action's `INSERT (...)`, where `MERGE` itself already counts.
+const SQL_WRITE_KEYWORDS_AND_FUNCTIONS: &[&str] = &["INSERT", "REPLACE", "TRUNCATE"];
+
 /// Redis commands that only read. Everything else (SET, DEL, HSET, FLUSHALL,
 /// CONFIG SET, EVAL, ...) counts as a write.
 const REDIS_READ_COMMANDS: &[&str] = &[
@@ -233,13 +239,13 @@ fn executed_statements(sql: &str) -> Vec<String> {
         .filter(|statement| {
             let words = keywords(statement);
             let switches_showplan = words.len() == 3
-                && words[0] == "SET"
+                && words[0].text == "SET"
                 && matches!(
-                    words[1].as_str(),
+                    words[1].text.as_str(),
                     "SHOWPLAN_ALL" | "SHOWPLAN_TEXT" | "SHOWPLAN_XML"
                 );
             if switches_showplan {
-                showplan = words[2] == "ON";
+                showplan = words[2].text == "ON";
                 return true;
             }
             !showplan
@@ -249,7 +255,7 @@ fn executed_statements(sql: &str) -> Vec<String> {
 
 fn sql_write_kind(statement: &str) -> Option<String> {
     let words = keywords(statement);
-    match words.first()?.as_str() {
+    match words.first()?.text.as_str() {
         // `PRAGMA name` and `PRAGMA name(arg)` (table_info, index_list)
         // read, `PRAGMA name = value` writes. SQLite also accepts the
         // parenthesised form for setting, but it is rare in practice.
@@ -258,13 +264,13 @@ fn sql_write_kind(statement: &str) -> Option<String> {
     }
 }
 
-fn words_write_kind(words: &[String]) -> Option<String> {
-    let first = words.first()?;
+fn words_write_kind(words: &[Word]) -> Option<String> {
+    let first = &words.first()?.text;
     match first.as_str() {
         "WITH" => words
             .iter()
-            .find(|word| SQL_WRITE_KEYWORDS.contains(&word.as_str()))
-            .cloned(),
+            .find(|word| word.is_write_keyword())
+            .map(|word| word.text.clone()),
         // `EXPLAIN ANALYZE`, `EXPLAIN (ANALYZE, ...)` and MariaDB's
         // `ANALYZE <statement>` execute the statement they explain, so they
         // write when it does. `ANALYZE table` only gathers statistics.
@@ -272,10 +278,10 @@ fn words_write_kind(words: &[String]) -> Option<String> {
             let verb = words
                 .iter()
                 .skip(1)
-                .position(|word| is_statement_verb(word))?
+                .position(|word| is_statement_verb(&word.text))?
                 + 1;
             let executes =
-                first == "ANALYZE" || words[1..verb].iter().any(|word| word == "ANALYZE");
+                first == "ANALYZE" || words[1..verb].iter().any(|word| word.text == "ANALYZE");
             if executes {
                 words_write_kind(&words[verb..])
             } else {
@@ -308,15 +314,59 @@ fn redis_write_kind(line: &str) -> Option<String> {
         .then(|| format!("{command} {subcommand}"))
 }
 
-/// Uppercase bare words of a statement with strings, quoted identifiers and
-/// comments removed, so keywords inside literals do not count.
-fn keywords(statement: &str) -> Vec<String> {
-    let stripped = strip_literals_and_comments(statement);
-    stripped
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .filter(|word| !word.is_empty())
-        .map(|word| word.to_ascii_uppercase())
-        .collect()
+/// A bare word of a statement.
+struct Word {
+    /// In upper case.
+    text: String,
+    /// An opening parenthesis follows, with at most whitespace and comments
+    /// in between.
+    before_parenthesis: bool,
+}
+
+impl Word {
+    fn is_write_keyword(&self) -> bool {
+        let text = self.text.as_str();
+        let is_call = self.before_parenthesis && SQL_WRITE_KEYWORDS_AND_FUNCTIONS.contains(&text);
+        SQL_WRITE_KEYWORDS.contains(&text) && !is_call
+    }
+}
+
+/// The bare words of a statement, without strings, quoted identifiers and
+/// comments, so keywords inside literals do not count.
+fn keywords(statement: &str) -> Vec<Word> {
+    let mut words: Vec<Word> = Vec::new();
+    let mut in_word = false;
+    let mut only_space_since_word = false;
+    scan(statement, |c, inside| {
+        if !inside && (c.is_ascii_alphanumeric() || c == '_') {
+            let c = c.to_ascii_uppercase();
+            match words.last_mut() {
+                Some(word) if in_word => word.text.push(c),
+                _ => words.push(Word {
+                    text: c.to_string(),
+                    before_parenthesis: false,
+                }),
+            }
+            in_word = true;
+            only_space_since_word = true;
+            return;
+        }
+        in_word = false;
+        if !inside && c.is_whitespace() {
+            return;
+        }
+        // A quoted identifier counts as something in between, so the table
+        // in SQL Server's `INSERT [users] (name)` does not make it a call.
+        if !inside
+            && c == '('
+            && only_space_since_word
+            && let Some(word) = words.last_mut()
+        {
+            word.before_parenthesis = true;
+        }
+        only_space_since_word = false;
+    });
+    words
 }
 
 /// Walk `sql` reporting each character together with whether it sits inside
@@ -441,16 +491,6 @@ fn is_go_line(line: &str) -> bool {
         && words.next().is_none()
 }
 
-/// Remove string literals, quoted identifiers, comments and dollar quoted
-/// bodies, leaving the structural keywords.
-fn strip_literals_and_comments(statement: &str) -> String {
-    let mut output = String::with_capacity(statement.len());
-    scan(statement, |c, inside| {
-        output.push(if inside { ' ' } else { c });
-    });
-    output
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -490,6 +530,65 @@ mod tests {
             "DO $$ BEGIN DELETE FROM users; END $$",
         ] {
             assert_eq!(classify_sql(sql), StatementAccess::Write, "{sql}");
+        }
+    }
+
+    #[test]
+    fn functions_named_like_writes_are_reads_in_a_with_query() {
+        for sql in [
+            "WITH codes(country, code) AS (VALUES ('SE', '46'), ('NO', '47')),
+             cleaned AS (
+               -- drop \"(0)\" from the number
+               SELECT c.id, regexp_replace(replace(c.phone, '(0)', ''), '[^0-9+]', '', 'g') AS phone
+               FROM contacts c
+               ORDER BY c.updated_at DESC
+             )
+             SELECT * FROM cleaned",
+            "WITH a AS (SELECT 1) SELECT REPLACE ('a', 'b', 'c')",
+            "WITH a AS (SELECT 1) SELECT replace /* note */ -- more\n ('a', 'b', 'c')",
+            "WITH a AS (SELECT 1) SELECT truncate(1.5, 1)",
+            "WITH a AS (SELECT 1) SELECT insert('abc', 1, 1, 'x')",
+            "EXPLAIN ANALYZE WITH a AS (SELECT replace('a', 'b', 'c')) SELECT * FROM a",
+        ] {
+            assert_eq!(classify_sql(sql), StatementAccess::Read, "{sql}");
+        }
+        for (sql, kind) in [
+            (
+                "WITH a AS (SELECT 1) REPLACE INTO t (x) SELECT * FROM a",
+                "REPLACE",
+            ),
+            (
+                "WITH a AS (SELECT 1) INSERT INTO t(x) SELECT * FROM a",
+                "INSERT",
+            ),
+            (
+                "WITH a AS (SELECT 1 AS x) INSERT [t] (x) SELECT x FROM a",
+                "INSERT",
+            ),
+            (
+                "WITH a AS (SELECT 1 AS x) INSERT[t](x) SELECT x FROM a",
+                "INSERT",
+            ),
+            (
+                "WITH a AS (SELECT 1 AS x) INSERT \"t\" (x) SELECT x FROM a",
+                "INSERT",
+            ),
+            (
+                "WITH a AS (SELECT 1 AS x) REPLACE `t` (x) SELECT x FROM a",
+                "REPLACE",
+            ),
+            (
+                "WITH a AS (SELECT 1 AS x) MERGE INTO t USING a ON t.x = a.x
+                 WHEN NOT MATCHED THEN INSERT (x) VALUES (a.x)",
+                "MERGE",
+            ),
+            (
+                "WITH a AS (SELECT replace('a', 'b', 'c')), b AS (DELETE FROM t RETURNING *)
+                 SELECT * FROM b",
+                "DELETE",
+            ),
+        ] {
+            assert_eq!(write_kinds(DatabaseType::PostgreSQL, sql), [kind], "{sql}");
         }
     }
 

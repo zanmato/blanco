@@ -87,6 +87,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixes
 
+- A `WITH` query calling `replace(...)`, `truncate(...)` or MySQL's
+  `insert(...)` was taken for a write, and so confirmed or refused
 - A write, Explain Analyze, commit or parameter form confirmed after an agent
   switched tabs ran on the tab then in front. It stays with the tab that asked
 - Running a query no longer drops one still running in another tab. On
