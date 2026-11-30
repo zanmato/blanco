@@ -371,6 +371,7 @@ impl EditorPanel {
             }))
             .child(icon.small().flex_none())
             .child(div().flex_1().min_w_0().truncate().child(label))
+            .children(self.run_mark(ix, cx))
             .when_some(detail, |this, detail| {
                 this.child(
                     div()

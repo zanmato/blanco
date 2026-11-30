@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 
-use super::server::AGENT_TAB_HEADER;
+use super::server::AGENT_TERMINAL_HEADER;
 
 pub(crate) const WORKSPACE_DIR_NAME: &str = "agent-workspace";
 
@@ -69,7 +69,7 @@ pub(crate) fn write_workspace_config(dir: &Path, port: u16, token: &str) -> anyh
                 "url": url,
                 "headers": {
                     "Authorization": bearer,
-                    AGENT_TAB_HEADER: "${BLANCO_TAB_ID:-}",
+                    AGENT_TERMINAL_HEADER: "${BLANCO_TERMINAL_ID:-}",
                 },
             }
         }
@@ -84,7 +84,7 @@ pub(crate) fn write_workspace_config(dir: &Path, port: u16, token: &str) -> anyh
                 "url": url,
                 "headers": {
                     "Authorization": bearer,
-                    AGENT_TAB_HEADER: "{env:BLANCO_TAB_ID}",
+                    AGENT_TERMINAL_HEADER: "{env:BLANCO_TERMINAL_ID}",
                 },
             }
         }
@@ -101,33 +101,39 @@ pub(crate) fn write_workspace_config(dir: &Path, port: u16, token: &str) -> anyh
 
 /// What an agent started in the workspace needs to know about where it is.
 /// Read by Codex and OpenCode as `AGENTS.md` and by Claude Code through
-/// `CLAUDE.md`. One folder serves every tab, so the tab comes from the
-/// `BLANCO_TAB_ID` the pane's shell exports, which the MCP configs send along
-/// as a header.
+/// `CLAUDE.md`. One folder serves every terminal, so which one it is comes from
+/// the `BLANCO_TERMINAL_ID` the shell exports, which the MCP configs send
+/// along as a header.
 const AGENT_INSTRUCTIONS: &str = "# Working inside Blanco\n\n\
-You are running in a terminal pane of Blanco, a desktop SQL editor. This folder is Blanco's\n\
+You are running in a terminal of Blanco, a desktop SQL editor. This folder is Blanco's\n\
 agent workspace, not a code project: there is nothing to build or edit here. Your job is to help\n\
 the user with their databases through the `blanco` MCP server, which is already configured for\n\
 this directory.\n\n\
-## The tab you belong to\n\n\
-The pane you were started from belongs to one editor tab, and the MCP configuration in this\n\
-folder tells Blanco which one. Tab tools (`read_tab`, `write_tab`, `run_tab`) and connection tools\n\
-default to that tab and its connection and database, even after the user brings another tab\n\
-forward, so leave `tab` and `connection_id` out unless you mean a different one. The environment\n\
-holds the same identity for reference: `BLANCO_TAB_ID`, `BLANCO_CONNECTION_ID`,\n\
-`BLANCO_CONNECTION_NAME` and `BLANCO_DATABASE`.\n\n\
+## The tab the user is in\n\n\
+`read_tab` without arguments shows what the user is looking at: the tab, its connection, database\n\
+and environment, its text, the line the cursor is on and what is selected. Call it at the start\n\
+of every message that may be about it (\"this query\", \"here\", \"why is it slow\"), since the user\n\
+moves between tabs. Do not ask which tab is meant before looking.\n\n\
+## Acting on tabs and connections\n\n\
+Everything else names what it works on, so that the user switching tabs meanwhile changes\n\
+nothing. Pass `tab` with the id `read_tab` or `list_tabs` gave, which brings its connection and\n\
+database along, or a `connection_id` from `list_connections`. Keep using the tab you read for the\n\
+whole task, whichever tab the user goes to. You can work in any tab and on any connection, but\n\
+do not move on to another environment than the one the user asked about.\n\n\
 ## How to work\n\n\
-- Start by reading your tab (`read_tab`) and, when the task needs schema knowledge, `list_tables`\n\
+- Start by reading the user's tab (`read_tab`) and, when the task needs schema knowledge, `list_tables`\n\
   or `describe_table` on that connection.\n\
-- Write SQL the user should see into the tab with `write_tab` and run it with `run_tab`, so the\n\
+- Write SQL the user should see into a tab with `write_tab` and run it with `run_tab`, so the\n\
   result lands in the app's results grid. Use `run_sql` for lookups the user does not need to see.\n\
+- `create_query_tab` and `run_tab` work behind the tab the user is in, and mark theirs. Call\n\
+  `set_active_tab` only when the user should look at a tab now, since they may be typing in\n\
+  another. Open a new tab rather than overwriting text the user wrote in a tab they did not ask\n\
+  you to change.\n\
+- A tab runs one query at a time, and `run_tab` is refused while one is running there.\n\
 - Whether a statement that modifies data asks the user first depends on the connection and the\n\
   user's settings, and is the same for `run_sql` and `run_tab`. `list_connections` reports it as\n\
   `writes`: `refused`, `confirm` or `run` (nothing asks, except DROP/TRUNCATE). Only tell the user Blanco will ask them to confirm when that field says so, and\n\
   never retry a declined statement.\n\
-- Stay in your tab. Your terminal pane only shows while that tab is active, so Blanco refuses\n\
-  `create_query_tab` and switching to another tab with `set_active_tab`. Put SQL the user should\n\
-  see into your own tab instead.\n\
 - Results are capped at 100 rows by default (`max_rows` up to 1000); narrow queries rather than\n\
   paging through large tables.\n";
 
@@ -166,8 +172,8 @@ Files regenerated every time the MCP server starts (the token rotates):\n\n\
 - `opencode.json`: project config for OpenCode (`opencode`).\n\
 - `mcp.json`: plain `{{url, token, pid}}` for scripts.\n\
 - `AGENTS.md` and `CLAUDE.md`: instructions telling the agent it is inside Blanco.\n\n\
-The shell Blanco opens here also exports `BLANCO_MCP_URL`, `BLANCO_MCP_TOKEN` and, per tab,\n\
-`BLANCO_TAB_ID`, `BLANCO_CONNECTION_ID`, `BLANCO_CONNECTION_NAME` and `BLANCO_DATABASE`.\n\n\
+The shell Blanco opens here also exports `BLANCO_MCP_URL`, `BLANCO_MCP_TOKEN` and, per terminal,\n\
+`BLANCO_TERMINAL_ID`.\n\n\
 ## Tools without project-scoped MCP config\n\n\
 Claude Code, registered globally instead of via `.mcp.json`:\n\n\
 ```\n{claude_command}\n```\n\n\
@@ -176,7 +182,7 @@ Codex reads `~/.codex/config.toml`:\n\n\
 [mcp_servers.blanco]\n\
 url = \"{url}\"\n\
 http_headers = {{ Authorization = \"Bearer {token}\" }}\n\
-env_http_headers = {{ \"{AGENT_TAB_HEADER}\" = \"BLANCO_TAB_ID\" }}\n\
+env_http_headers = {{ \"{AGENT_TERMINAL_HEADER}\" = \"BLANCO_TERMINAL_ID\" }}\n\
 ```\n"
     )
 }
@@ -242,8 +248,8 @@ mod tests {
             "Bearer secret-token"
         );
         assert_eq!(
-            claude["mcpServers"]["blanco"]["headers"][AGENT_TAB_HEADER],
-            "${BLANCO_TAB_ID:-}"
+            claude["mcpServers"]["blanco"]["headers"][AGENT_TERMINAL_HEADER],
+            "${BLANCO_TERMINAL_ID:-}"
         );
 
         let opencode: serde_json::Value = serde_json::from_str(
@@ -252,8 +258,8 @@ mod tests {
         .expect("parse opencode.json");
         assert_eq!(opencode["mcp"]["blanco"]["type"], "remote");
         assert_eq!(
-            opencode["mcp"]["blanco"]["headers"][AGENT_TAB_HEADER],
-            "{env:BLANCO_TAB_ID}"
+            opencode["mcp"]["blanco"]["headers"][AGENT_TERMINAL_HEADER],
+            "{env:BLANCO_TERMINAL_ID}"
         );
 
         let discovery: serde_json::Value = serde_json::from_str(
@@ -266,7 +272,7 @@ mod tests {
             "@AGENTS.md\n"
         );
         let agents = std::fs::read_to_string(dir.join("AGENTS.md")).expect("read AGENTS.md");
-        assert!(agents.contains("BLANCO_TAB_ID"));
+        assert!(agents.contains("The tab the user is in"));
         assert!(!agents.contains("secret-token"));
 
         #[cfg(unix)]

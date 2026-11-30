@@ -18,7 +18,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use super::bridge::{McpBridgeClient, McpRequest, TabSummary, WriteAnswer, send_reply};
-use super::server::{AGENT_TAB_HEADER, BlancoMcpServer, bind, serve};
+use super::server::{AGENT_TERMINAL_HEADER, BlancoMcpServer, bind, serve};
 
 struct TestServer {
     port: u16,
@@ -79,7 +79,7 @@ async fn start_test_server() -> TestServer {
                     .expect("requested tabs lock")
                     .push(request.tab_id());
                 match request {
-                    McpRequest::ListTabs { reply } => {
+                    McpRequest::ListTabs { reply, .. } => {
                         send_reply(&reply, Ok(vec![fake_tab_summary()]))
                     }
                     McpRequest::CreateQueryTab { reply, .. }
@@ -267,17 +267,17 @@ async fn lists_tools_and_calls_them_over_http() {
     assert_eq!(parsed["columns"], serde_json::json!(["one", "two"]));
     assert_eq!(parsed["rows"], serde_json::json!([["1", "two"]]));
 
-    let from_active_tab = client
+    let from_tab = client
         .call_tool(CallToolRequestParams::new("run_sql").with_arguments(
-            serde_json::Map::from_iter([(
-                "sql".to_string(),
-                serde_json::json!("SELECT 7 AS seven"),
-            )]),
+            serde_json::Map::from_iter([
+                ("sql".to_string(), serde_json::json!("SELECT 7 AS seven")),
+                ("tab".to_string(), serde_json::json!({ "id": 42 })),
+            ]),
         ))
         .await
         .expect("call run_sql without connection_id");
-    assert_ne!(from_active_tab.is_error, Some(true), "{from_active_tab:?}");
-    let text = from_active_tab
+    assert_ne!(from_tab.is_error, Some(true), "{from_tab:?}");
+    let text = from_tab
         .content
         .first()
         .and_then(|block| block.as_text())
@@ -299,11 +299,13 @@ async fn lists_tools_and_calls_them_over_http() {
 
 fn fake_tab_summary() -> TabSummary {
     TabSummary {
+        window: 1,
         index: 0,
         id: Some(42),
         title: "Fake tab".to_string(),
         kind: "query",
         active: true,
+        current: false,
         connection: None,
     }
 }
@@ -440,8 +442,10 @@ async fn a_declined_write_tells_the_agent_the_reason() {
     client.cancel().await.expect("close client");
 }
 
+/// Reading may mean the tab the user is in. Whatever acts names its tab or
+/// connection, or the user switching tabs would redirect it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_agent_in_a_terminal_pane_stays_in_its_tab() {
+async fn acting_names_its_tab_or_connection() {
     let server = start_test_server().await;
     let call = |name: &'static str, arguments: serde_json::Value| {
         let arguments = match arguments {
@@ -450,95 +454,72 @@ async fn an_agent_in_a_terminal_pane_stays_in_its_tab() {
         };
         CallToolRequestParams::new(name).with_arguments(arguments)
     };
+    let terminal = uuid::Uuid::new_v4();
+    for header in [None, Some(String::new()), Some(terminal.to_string())] {
+        let headers = header
+            .iter()
+            .map(|value| {
+                (
+                    HeaderName::from_static(AGENT_TERMINAL_HEADER),
+                    HeaderValue::from_str(value).expect("header value"),
+                )
+            })
+            .collect();
+        let client = connect_with_headers(&server, headers).await;
+        server.requested_tabs.lock().expect("lock").clear();
+        for (name, arguments) in [
+            ("write_tab", serde_json::json!({ "content": "x" })),
+            ("run_tab", serde_json::json!({})),
+            ("set_active_tab", serde_json::json!({})),
+            ("create_query_tab", serde_json::json!({})),
+            ("run_sql", serde_json::json!({ "sql": "SELECT 1" })),
+            (
+                "run_sql",
+                serde_json::json!({ "sql": "SELECT 1", "tab": {} }),
+            ),
+            ("explain_query", serde_json::json!({ "sql": "SELECT 1" })),
+            ("list_tables", serde_json::json!({})),
+        ] {
+            let result = client.call_tool(call(name, arguments)).await.expect(name);
+            assert_eq!(result.is_error, Some(true), "{name} with {header:?}");
+        }
+        assert!(
+            server.requested_tabs.lock().expect("lock").is_empty(),
+            "nothing reached the window"
+        );
 
-    let outside = connect(&server).await;
-    let created = outside
-        .call_tool(call(
-            "create_query_tab",
-            serde_json::json!({ "connection_id": 1 }),
-        ))
-        .await
-        .expect("call create_query_tab");
-    assert_ne!(created.is_error, Some(true), "{created:?}");
+        for (name, arguments) in [
+            (
+                "create_query_tab",
+                serde_json::json!({ "connection_id": 1 }),
+            ),
+            (
+                "create_query_tab",
+                serde_json::json!({ "tab": { "id": 7 } }),
+            ),
+            ("set_active_tab", serde_json::json!({ "tab": { "id": 7 } })),
+            ("run_tab", serde_json::json!({ "tab": { "id": 7 } })),
+            (
+                "run_sql",
+                serde_json::json!({ "sql": "SELECT 1", "connection_id": 1 }),
+            ),
+            (
+                "run_sql",
+                serde_json::json!({ "sql": "SELECT 1", "tab": { "id": 7 } }),
+            ),
+        ] {
+            let result = client.call_tool(call(name, arguments)).await.expect(name);
+            assert_ne!(result.is_error, Some(true), "{name}: {result:?}");
+        }
 
-    let in_pane = connect_with_headers(
-        &server,
-        HashMap::from([(
-            HeaderName::from_static(AGENT_TAB_HEADER),
-            HeaderValue::from_static("42"),
-        )]),
-    )
-    .await;
-    let refused = in_pane
-        .call_tool(call(
-            "create_query_tab",
-            serde_json::json!({ "connection_id": 1 }),
-        ))
-        .await
-        .expect("call create_query_tab");
-    assert_eq!(refused.is_error, Some(true));
-    let switched_away = in_pane
-        .call_tool(call(
-            "set_active_tab",
-            serde_json::json!({ "tab": { "id": 7 } }),
-        ))
-        .await
-        .expect("call set_active_tab");
-    assert_eq!(switched_away.is_error, Some(true));
-    let own_tab = in_pane
-        .call_tool(call(
-            "set_active_tab",
-            serde_json::json!({ "tab": { "id": 42 } }),
-        ))
-        .await
-        .expect("call set_active_tab");
-    assert_ne!(own_tab.is_error, Some(true), "{own_tab:?}");
-
-    // Omitted tabs mean the agent's own, wherever the user has moved to.
-    server.requested_tabs.lock().expect("lock").clear();
-    in_pane
-        .call_tool(call("read_tab", serde_json::json!({})))
-        .await
-        .expect("call read_tab");
-    in_pane
-        .call_tool(call("run_sql", serde_json::json!({ "sql": "SELECT 1" })))
-        .await
-        .expect("call run_sql");
-    let unnamed = in_pane
-        .call_tool(call("set_active_tab", serde_json::json!({})))
-        .await
-        .expect("call set_active_tab");
-    assert_ne!(unnamed.is_error, Some(true), "{unnamed:?}");
-    outside
-        .call_tool(call("read_tab", serde_json::json!({})))
-        .await
-        .expect("call read_tab");
-    assert_eq!(
-        *server.requested_tabs.lock().expect("lock"),
-        [Some(42), Some(42), Some(42), None]
-    );
-
-    // Outside a pane `${BLANCO_TAB_ID:-}` expands to nothing.
-    let empty_header = connect_with_headers(
-        &server,
-        HashMap::from([(
-            HeaderName::from_static(AGENT_TAB_HEADER),
-            HeaderValue::from_static(""),
-        )]),
-    )
-    .await;
-    let created = empty_header
-        .call_tool(call(
-            "create_query_tab",
-            serde_json::json!({ "connection_id": 1 }),
-        ))
-        .await
-        .expect("call create_query_tab");
-    assert_ne!(created.is_error, Some(true), "{created:?}");
-
-    outside.cancel().await.expect("close client");
-    in_pane.cancel().await.expect("close client");
-    empty_header.cancel().await.expect("close client");
+        server.requested_tabs.lock().expect("lock").clear();
+        client
+            .call_tool(call("read_tab", serde_json::json!({})))
+            .await
+            .expect("call read_tab");
+        assert_eq!(*server.requested_tabs.lock().expect("lock"), [None]);
+        client.cancel().await.expect("close client");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -546,7 +527,9 @@ async fn run_tab_writes_go_through_the_write_policy() {
     let server = start_test_server().await;
     let client = connect(&server).await;
     let result = client
-        .call_tool(CallToolRequestParams::new("run_tab"))
+        .call_tool(CallToolRequestParams::new("run_tab").with_arguments(
+            serde_json::Map::from_iter([("tab".to_string(), serde_json::json!({ "id": 42 }))]),
+        ))
         .await
         .expect("call run_tab");
     assert_ne!(result.is_error, Some(true), "{result:?}");

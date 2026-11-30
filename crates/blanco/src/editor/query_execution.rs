@@ -1,4 +1,4 @@
-use gpui::{App, AppContext, Context, ParentElement, SharedString, Window, px};
+use gpui::{App, AppContext, Context, EntityId, ParentElement, SharedString, Task, Window, px};
 use gpui_component::{
     WindowExt as _,
     button::{Button, ButtonVariants as _},
@@ -7,7 +7,9 @@ use gpui_component::{
 };
 use ropey::Rope;
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::app_settings::AppSettings;
 use crate::result_ext::ResultExt;
@@ -33,6 +35,48 @@ use super::{EditorPanel, ProdWritePrompt, SQL_QUERY_LOG_MAX_LENGTH, TabType};
 pub(crate) struct StatementToRun {
     pub query: String,
     pub parameters: Vec<QueryParameter>,
+}
+
+/// Who started a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunOrigin {
+    User,
+    /// An MCP caller, whose statement the write policy has already put to the
+    /// user where it should, so environments that confirm writes do not ask
+    /// again.
+    Agent,
+}
+
+/// A run going on in a tab.
+pub(super) struct TabRunState {
+    /// Shows what comes back.
+    pub task: Task<()>,
+    pub abort: RunAbort,
+}
+
+/// How a tab's run is stopped.
+pub(super) enum RunAbort {
+    /// Dropping the task driving the database call cancels it, while the
+    /// run's own task goes on to report that.
+    Query(Option<Task<()>>),
+    /// Scripts own an OS thread, which unwinds once the flag is raised.
+    Script(Arc<std::sync::atomic::AtomicBool>),
+}
+
+/// Whose turn it is on connections that serve one statement at a time, by
+/// connection and database. Without it a run would wait for a pool's only
+/// connection, which gives up at the connect timeout.
+#[derive(Default)]
+struct ConnectionTurns(HashMap<(i64, String), Arc<smol::lock::Mutex<()>>>);
+
+impl gpui::Global for ConnectionTurns {}
+
+fn connection_turn(connection_id: i64, database: &str, cx: &mut App) -> Arc<smol::lock::Mutex<()>> {
+    cx.default_global::<ConnectionTurns>()
+        .0
+        .entry((connection_id, database.to_string()))
+        .or_default()
+        .clone()
 }
 
 /// Why Run found nothing to execute.
@@ -88,6 +132,9 @@ impl EditorPanel {
     pub fn on_run_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Extract the values we need before any mutable borrows
         let tab_index = self.active_tab_ix;
+        let Some(tab) = self.run_tab_id(tab_index) else {
+            return;
+        };
 
         if let Some(TabType::Script(script_tab)) = self.tabs.get(tab_index) {
             // A script can issue any statement through `db`, so the whole run
@@ -111,26 +158,26 @@ impl EditorPanel {
                             environment = environment
                         )
                         .into_owned(),
-                        tab_index,
+                        tab,
                     },
-                    |panel, window, cx| panel.execute_script_tab(window, cx),
+                    move |panel, window, cx| panel.execute_script_tab(tab, window, cx),
                     None,
                     window,
                     cx,
                 );
                 return;
             }
-            self.execute_script_tab(window, cx);
+            self.execute_script_tab(tab, window, cx);
             return;
         }
 
         match self.statement_to_run(tab_index, cx) {
-            Ok(Some(statement)) => self.run_statement(statement, false, window, cx),
+            Ok(Some(statement)) => self.run_statement(tab, statement, RunOrigin::User, window, cx),
             Ok(None) => {}
             Err(nothing) => {
                 window.push_notification((NotificationType::Error, nothing.user_message()), cx);
                 cx.emit(super::EditorPanelEvent::QueryRunEnded {
-                    tab_index,
+                    tab,
                     outcome: Err(nothing.agent_message()),
                 });
             }
@@ -226,42 +273,99 @@ impl EditorPanel {
         }))
     }
 
-    /// Run `statement` on the active query tab, through the parameter form
-    /// when it has bind parameters. `authorized` skips the confirmation for
-    /// environments that confirm writes, for a statement the MCP write policy
-    /// has already put to the user.
+    /// Run `statement` on the query tab `tab`, through the parameter form
+    /// when it has bind parameters.
     pub(super) fn run_statement(
         &mut self,
+        tab: EntityId,
         statement: StatementToRun,
-        authorized: bool,
+        origin: RunOrigin,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(TabType::Query(query_tab)) = self.tabs.get(self.active_tab_ix) else {
-            return;
-        };
-        let connection_id = query_tab.context.connection_id;
-        let database_name = query_tab.context.database_name.clone();
         if !statement.parameters.is_empty() {
-            self.show_parameter_modal(
-                statement,
-                connection_id,
-                database_name,
-                authorized,
-                window,
-                cx,
-            );
-        } else if authorized {
-            self.execute_query_unchecked(
-                statement.query,
-                connection_id,
-                &database_name,
-                window,
-                cx,
-            );
-        } else {
-            self.execute_query(statement.query, connection_id, &database_name, window, cx);
+            self.show_parameter_modal(tab, statement, origin, window, cx);
+            return;
         }
+        match origin {
+            RunOrigin::User => self.execute_query(tab, statement.query, window, cx),
+            RunOrigin::Agent => {
+                self.execute_query_unchecked(tab, statement.query, origin, window, cx)
+            }
+        }
+    }
+
+    /// The id runs know the tab at `index` by, its editor's, which holds
+    /// while tabs open, close and move around it.
+    pub(super) fn run_tab_id(&self, index: usize) -> Option<EntityId> {
+        self.tabs
+            .get(index)?
+            .connection_tab()
+            .map(|tab| tab.editor.entity_id())
+    }
+
+    pub(super) fn run_tab_index(&self, tab: EntityId) -> Option<usize> {
+        self.tabs.iter().position(|candidate| {
+            candidate
+                .connection_tab()
+                .is_some_and(|candidate| candidate.editor.entity_id() == tab)
+        })
+    }
+
+    fn query_tab_by_id(&self, tab: EntityId) -> Option<&super::QueryTab> {
+        self.tabs.get(self.run_tab_index(tab)?)?.query()
+    }
+
+    fn query_tab_by_id_mut(&mut self, tab: EntityId) -> Option<&mut super::QueryTab> {
+        let index = self.run_tab_index(tab)?;
+        match self.tabs.get_mut(index)? {
+            TabType::Query(query_tab) => Some(query_tab),
+            _ => None,
+        }
+    }
+
+    pub(super) fn is_running(&self, tab: EntityId) -> bool {
+        self.runs.contains_key(&tab)
+    }
+
+    pub(super) fn active_tab_runs(&self) -> bool {
+        self.run_tab_id(self.active_tab_ix)
+            .is_some_and(|tab| self.is_running(tab))
+    }
+
+    /// Note a run started on `tab`. One still running there gives way to it.
+    pub(super) fn start_run(&mut self, tab: EntityId, run: TabRunState, cx: &mut Context<Self>) {
+        if let Some(tab_index) = self.run_tab_index(tab)
+            && let Some(tab) = self
+                .tabs
+                .get_mut(tab_index)
+                .and_then(TabType::connection_tab_mut)
+        {
+            tab.unseen_run = None;
+        }
+        if self.runs.insert(tab, run).is_some() {
+            cx.emit(super::EditorPanelEvent::QueryRunReplaced { tab });
+        }
+        cx.notify();
+    }
+
+    /// Note the run on `tab` ended. A tab that is not in front is marked
+    /// until it is shown.
+    pub(super) fn finish_run(&mut self, tab: EntityId, succeeded: bool, cx: &mut Context<Self>) {
+        if let Some(run) = self.runs.remove(&tab) {
+            // Called from within the task, which has more to do.
+            run.task.detach();
+        }
+        if let Some(index) = self.run_tab_index(tab)
+            && index != self.active_tab_ix
+            && let Some(tab) = self
+                .tabs
+                .get_mut(index)
+                .and_then(TabType::connection_tab_mut)
+        {
+            tab.unseen_run = Some(succeeded);
+        }
+        cx.notify();
     }
 
     /// Wrap the statement at the cursor in the active connection's EXPLAIN
@@ -278,6 +382,7 @@ impl EditorPanel {
         let Some(TabType::Query(query_tab)) = self.tabs.get(tab_index) else {
             return;
         };
+        let tab = query_tab.editor.entity_id();
         let editor = query_tab.editor.read(cx);
         let full_text = editor.text().to_string();
         let cursor_pos = editor.cursor();
@@ -314,7 +419,7 @@ impl EditorPanel {
         }
 
         if !dialect.has_server_variants() {
-            self.run_explain(raw, mode, ServerVariant::Standard, window, cx);
+            self.run_explain(tab, raw, mode, ServerVariant::Standard, window, cx);
             return;
         }
         // MySQL connections ask whether the server is MariaDB, which spells
@@ -329,24 +434,18 @@ impl EditorPanel {
                 Err(error) => Err(error),
             };
             panel
-                .update_in(cx, |panel, window, cx| {
-                    // The statement belongs to the tab it was taken from.
-                    if panel.active_tab_ix != tab_index {
-                        return;
-                    }
-                    match variant {
-                        Ok(variant) => panel.run_explain(raw, mode, variant, window, cx),
-                        Err(error) => window.push_notification(
-                            (
-                                NotificationType::Error,
-                                SharedString::from(t!(
-                                    "editor.explain_failed",
-                                    error = format!("{error:#}")
-                                )),
-                            ),
-                            cx,
+                .update_in(cx, |panel, window, cx| match variant {
+                    Ok(variant) => panel.run_explain(tab, raw, mode, variant, window, cx),
+                    Err(error) => window.push_notification(
+                        (
+                            NotificationType::Error,
+                            SharedString::from(t!(
+                                "editor.explain_failed",
+                                error = format!("{error:#}")
+                            )),
                         ),
-                    }
+                        cx,
+                    ),
                 })
                 .log_err();
         })
@@ -355,17 +454,16 @@ impl EditorPanel {
 
     fn run_explain(
         &mut self,
+        tab: EntityId,
         statement: String,
         mode: ExplainMode,
         variant: ServerVariant,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(TabType::Query(query_tab)) = self.tabs.get(self.active_tab_ix) else {
+        let Some(query_tab) = self.query_tab_by_id(tab) else {
             return;
         };
-        let connection_id = query_tab.context.connection_id;
-        let database_name = query_tab.context.database_name.clone();
         let db_type = query_tab.context.db_type;
         let Some(wrapped) = db_type.dialect().explain(&statement, mode, variant) else {
             return;
@@ -373,9 +471,9 @@ impl EditorPanel {
         let runs_write = mode == ExplainMode::Analyze
             && blanco_core::write_guard::classify(db_type, &statement) == StatementAccess::Write;
         if runs_write {
-            self.confirm_explain_analyze_write(wrapped, connection_id, database_name, window, cx);
+            self.confirm_explain_analyze_write(tab, wrapped, window, cx);
         } else {
-            self.execute_query(wrapped, connection_id, &database_name, window, cx);
+            self.execute_query(tab, wrapped, window, cx);
         }
     }
 
@@ -384,13 +482,12 @@ impl EditorPanel {
     /// PROD one as well.
     fn confirm_explain_analyze_write(
         &mut self,
+        tab: EntityId,
         wrapped: String,
-        connection_id: i64,
-        database_name: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(TabType::Query(query_tab)) = self.tabs.get(self.active_tab_ix) else {
+        let Some(query_tab) = self.query_tab_by_id(tab) else {
             return;
         };
         let message = match query_tab.context.environment_type {
@@ -406,7 +503,6 @@ impl EditorPanel {
         window.open_dialog(cx, move |dialog, _, _| {
             let weak_panel = weak_panel.clone();
             let wrapped = wrapped.clone();
-            let database_name = database_name.clone();
             dialog
                 .title(t!("editor.explain_analyze_confirm.title"))
                 .child(message.clone())
@@ -428,9 +524,9 @@ impl EditorPanel {
                                         weak_panel
                                             .update(cx, |panel, cx| {
                                                 panel.execute_query_unchecked(
+                                                    tab,
                                                     wrapped.clone(),
-                                                    connection_id,
-                                                    &database_name,
+                                                    RunOrigin::User,
                                                     window,
                                                     cx,
                                                 );
@@ -443,20 +539,18 @@ impl EditorPanel {
         });
     }
 
-    /// Execute a query with the given parameters
-    /// Run `query` on the active tab, first asking for confirmation when the
+    /// Run `query` on the tab `tab`, first asking for confirmation when the
     /// tab's connection is tagged PROD and the statement modifies data. The
     /// classifier is conservative (unknown statements count as writes), so a
     /// production connection never runs a write without a click.
     pub(super) fn execute_query(
         &mut self,
+        tab: EntityId,
         query: String,
-        connection_id: i64,
-        database_name: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(TabType::Query(query_tab)) = self.tabs.get(self.active_tab_ix) else {
+        let Some(query_tab) = self.query_tab_by_id(tab) else {
             return;
         };
         let confirming_environment = query_tab
@@ -466,13 +560,11 @@ impl EditorPanel {
         let is_write = blanco_core::write_guard::classify(query_tab.context.db_type, &query)
             == StatementAccess::Write;
         let Some(environment) = confirming_environment.filter(|_| is_write) else {
-            self.execute_query_unchecked(query, connection_id, database_name, window, cx);
+            self.execute_query_unchecked(tab, query, RunOrigin::User, window, cx);
             return;
         };
 
         let connection_name = query_tab.context.connection_name.clone();
-        let database_name = database_name.to_string();
-        let tab_index = self.active_tab_ix;
         self.confirm_prod_write(
             ProdWritePrompt {
                 title: t!(
@@ -488,20 +580,14 @@ impl EditorPanel {
                 .into_owned(),
                 confirm_label: t!("editor.prod_write.run_confirm", environment = environment)
                     .into_owned(),
-                tab_index,
+                tab,
             },
             move |panel, window, cx| {
-                panel.execute_query_unchecked(
-                    query.clone(),
-                    connection_id,
-                    &database_name,
-                    window,
-                    cx,
-                )
+                panel.execute_query_unchecked(tab, query.clone(), RunOrigin::User, window, cx)
             },
             Some(Box::new(move |_, cx| {
                 cx.emit(super::EditorPanelEvent::QueryRunEnded {
-                    tab_index,
+                    tab,
                     outcome: Err(WRITE_NOT_CONFIRMED.to_string()),
                 });
             })),
@@ -512,35 +598,27 @@ impl EditorPanel {
 
     pub(super) fn execute_query_unchecked(
         &mut self,
+        tab_id: EntityId,
         query: String,
-        _connection_id: i64,
-        database_name: &str,
+        origin: RunOrigin,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // Save the current tab before executing the query
         // Extract the tab data we need before starting async operations
-        let tab_index = self.active_tab_ix;
+        let Some(tab_index) = self.run_tab_index(tab_id) else {
+            return;
+        };
         let run_timestamp = chrono::Utc::now().timestamp();
         if let Some(TabType::Query(query_tab)) = self.tabs.get_mut(tab_index) {
             query_tab.last_run_at = Some(run_timestamp);
         }
         // Save the tab with its run time. The autosave path inserts a new
         // tab's row exactly once even while an earlier save is in flight.
-        if let Some(editor) = self
-            .tabs
-            .get(tab_index)
-            .and_then(TabType::connection_tab)
-            .map(|tab| tab.editor.entity_id())
-        {
-            self.save_tab_for_editor(editor, cx);
-        }
-        let tab = self.tabs.get(self.active_tab_ix);
+        self.save_tab_for_editor(tab_id, cx);
+        let tab = self.tabs.get(tab_index);
 
         if let Some(TabType::Query(query_tab)) = tab {
-            let _results_panel = query_tab.results_panel.clone();
-            let _sql_view = query_tab.sql_view.clone();
-
             let connection_id = query_tab.context.connection_id;
             let db_type = query_tab.context.db_type;
 
@@ -552,10 +630,6 @@ impl EditorPanel {
                 "editor.activity.executing_query",
                 connection = activity_label
             ));
-
-            // Set loading state to true
-            self.loading = true;
-            cx.notify();
 
             // The log and the history keep the query with its passwords
             // masked; the server gets it as typed.
@@ -586,7 +660,7 @@ impl EditorPanel {
                 None => query.clone(),
             };
             let db_service = DatabaseService::global(cx).clone();
-            let database_name = database_name.to_string();
+            let database_name = query_tab.context.database_name.clone();
             let database_name_for_background = database_name.clone();
 
             // Optional per-query timeout (0 disables it). Enforced below by
@@ -602,12 +676,23 @@ impl EditorPanel {
 
             // The background task drives the actual database call and reports
             // its result back via a oneshot channel. We keep its `Task` handle
-            // in `abort_query_task` so the user can cancel: dropping the task
+            // in the tab's run so the user can cancel: dropping the task
             // cancels the in-flight future, which causes `tx` to be dropped
             // and the foreground task sees `rx.await` return `Err(Canceled)`.
             let defer_threshold = crate::results_panel::deferred_values::threshold(cx);
+            let turn = db_type
+                .dialect()
+                .runs_one_statement_at_a_time()
+                .then(|| connection_turn(connection_id, &database_name, cx));
             let (tx, rx) = futures::channel::oneshot::channel();
             let query_task = cx.background_spawn(async move {
+                // Waiting for another tab's run is neither part of this one's
+                // time nor of its timeout. The turn is passed on with the
+                // result, which is looked up on the same connection.
+                let turn = match turn {
+                    Some(turn) => Some(turn.lock_arc().await),
+                    None => None,
+                };
                 let start_time = std::time::Instant::now();
                 let run = async |sql: &str| {
                     let execution_future = db_service.execute_script(
@@ -683,9 +768,8 @@ impl EditorPanel {
                         "query execution failed"
                     ),
                 }
-                let _ = tx.send((execution_result, elapsed, deferred_values));
+                let _ = tx.send((execution_result, elapsed, deferred_values, turn));
             });
-            self.abort_query_task = Some(query_task);
 
             // Spawn foreground task to handle the result and update UI
             let results_panel_clone = query_tab.results_panel.clone();
@@ -707,9 +791,9 @@ impl EditorPanel {
             let virtual_keys_db = history_db.clone();
             let tab_schema_name = query_tab.context.schema_name.clone();
 
-            self._run_query_task = cx.spawn_in(window, async move |editor_panel_entity, window| {
+            let task = cx.spawn_in(window, async move |editor_panel_entity, window| {
                 let activity = activity;
-                let Ok((execution_result, query_duration, deferred_values)) = rx.await else {
+                let Ok((execution_result, query_duration, deferred_values, turn)) = rx.await else {
                     // Background task was dropped (user clicked Abort).
                     window
                         .update(|window, cx| {
@@ -723,10 +807,9 @@ impl EditorPanel {
                             });
                             editor_panel_entity
                                 .update(cx, |editor_panel, cx| {
-                                    editor_panel.loading = false;
-                                    editor_panel.abort_query_task = None;
+                                    editor_panel.finish_run(tab_id, false, cx);
                                     cx.emit(super::EditorPanelEvent::QueryRunEnded {
-                                        tab_index,
+                                        tab: tab_id,
                                         outcome: Err(RUN_CANCELLED.to_string()),
                                     });
                                     cx.notify();
@@ -830,6 +913,8 @@ impl EditorPanel {
                                 }
                             }
                         }
+
+                        drop(turn);
 
                         // Invalidate completion cache after DDL statements
                         if db_type.supports_sql()
@@ -966,10 +1051,9 @@ impl EditorPanel {
 
                                 editor_panel_entity
                                     .update(cx, |editor_panel, cx| {
-                                        editor_panel.loading = false;
-                                        editor_panel.abort_query_task = None;
+                                        editor_panel.finish_run(tab_id, true, cx);
                                         cx.emit(super::EditorPanelEvent::QueryRunEnded {
-                                            tab_index,
+                                            tab: tab_id,
                                             outcome: Ok(run_outcome),
                                         });
                                         cx.notify();
@@ -1002,6 +1086,8 @@ impl EditorPanel {
                             .log_err();
                     }
                     Err(e) => {
+                        drop(turn);
+                        let weak_panel = editor_panel_entity.clone();
                         tracing::error!("Query execution failed: {e:#}");
                         let duration_ms = query_duration.as_millis() as i64;
                         let error_message = format!("{e:#}");
@@ -1027,23 +1113,32 @@ impl EditorPanel {
 
                                 editor_panel_entity
                                     .update(cx, |editor_panel, cx| {
-                                        editor_panel.loading = false;
-                                        editor_panel.abort_query_task = None;
+                                        editor_panel.finish_run(tab_id, false, cx);
                                         cx.emit(super::EditorPanelEvent::QueryRunEnded {
-                                            tab_index,
+                                            tab: tab_id,
                                             outcome: Err(error_message.clone()),
                                         });
                                         cx.notify();
                                     })
                                     .ok();
 
-                                window.push_notification(
-                                    (
-                                        NotificationType::Error,
-                                        SharedString::from(error_message.clone()),
-                                    ),
-                                    cx,
-                                );
+                                // An agent reads its own errors, and the tab
+                                // is marked, so a run the user did not start
+                                // only interrupts them in front of it.
+                                let in_front = weak_panel
+                                    .read_with(cx, |panel, _| {
+                                        panel.run_tab_id(panel.active_tab_ix) == Some(tab_id)
+                                    })
+                                    .unwrap_or(false);
+                                if origin == RunOrigin::User || in_front {
+                                    window.push_notification(
+                                        (
+                                            NotificationType::Error,
+                                            SharedString::from(error_message.clone()),
+                                        ),
+                                        cx,
+                                    );
+                                }
                             })
                             .log_err();
 
@@ -1087,23 +1182,36 @@ impl EditorPanel {
                     })
                     .log_err();
             });
+            self.start_run(
+                tab_id,
+                TabRunState {
+                    task,
+                    abort: RunAbort::Query(Some(query_task)),
+                },
+                cx,
+            );
         }
     }
 
     /// Show parameter input modal and execute query with substituted values
     fn show_parameter_modal(
         &mut self,
+        tab: EntityId,
         statement: StatementToRun,
-        connection_id: i64,
-        database_name: String,
-        authorized: bool,
+        origin: RunOrigin,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let initial_values = match self.tabs.get(self.active_tab_ix) {
-            Some(TabType::Query(query_tab)) => query_tab.last_parameter_values.clone(),
-            _ => Default::default(),
-        };
+        // The form asks about this tab's statement, which the user has to see.
+        if let Some(index) = self.run_tab_index(tab)
+            && index != self.active_tab_ix
+        {
+            self.set_active_tab(index, window, cx);
+        }
+        let initial_values = self
+            .query_tab_by_id(tab)
+            .map(|query_tab| query_tab.last_parameter_values.clone())
+            .unwrap_or_default();
         let param_form = cx.new(|cx| {
             ParameterForm::new(
                 statement.query,
@@ -1115,7 +1223,6 @@ impl EditorPanel {
         });
 
         let weak_editor_panel = cx.entity().downgrade();
-        let tab_index = self.active_tab_ix;
         let submitted = Rc::new(Cell::new(false));
         window.open_dialog(cx, move |modal, _, _| {
             let submitted_on_ok = submitted.clone();
@@ -1134,8 +1241,7 @@ impl EditorPanel {
                                 param_form.update(cx, |form, cx| form.clear(window, cx));
                                 weak_editor_panel
                                     .update(cx, |editor_panel, _| {
-                                        if let Some(TabType::Query(query_tab)) =
-                                            editor_panel.tabs.get_mut(tab_index)
+                                        if let Some(query_tab) = editor_panel.query_tab_by_id_mut(tab)
                                         {
                                             query_tab.last_parameter_values.clear();
                                         }
@@ -1156,7 +1262,6 @@ impl EditorPanel {
                 )
                 .on_ok({
                     let param_form = param_form.clone();
-                    let database_name = database_name.clone();
                     let weak_editor_panel = weak_editor_panel.clone();
                     move |_event, window, cx| {
                         submitted_on_ok.set(true);
@@ -1169,27 +1274,24 @@ impl EditorPanel {
                         window.close_dialog(cx);
                         weak_editor_panel
                             .update(cx, |editor_panel, cx| {
-                                if let Some(TabType::Query(query_tab)) =
-                                    editor_panel.tabs.get_mut(editor_panel.active_tab_ix)
+                                if let Some(query_tab) = editor_panel.query_tab_by_id_mut(tab)
                                 {
                                     query_tab.last_parameter_values = entered_values;
                                 }
-                                if authorized {
-                                    editor_panel.execute_query_unchecked(
+                                match origin {
+                                    RunOrigin::User => editor_panel.execute_query(
+                                        tab,
                                         substituted_query,
-                                        connection_id,
-                                        &database_name,
                                         window,
                                         cx,
-                                    );
-                                } else {
-                                    editor_panel.execute_query(
+                                    ),
+                                    RunOrigin::Agent => editor_panel.execute_query_unchecked(
+                                        tab,
                                         substituted_query,
-                                        connection_id,
-                                        &database_name,
+                                        origin,
                                         window,
                                         cx,
-                                    );
+                                    ),
                                 }
                             })
                             .ok();
@@ -1203,7 +1305,7 @@ impl EditorPanel {
                     weak_on_close
                         .update(cx, |_, cx| {
                             cx.emit(super::EditorPanelEvent::QueryRunEnded {
-                                tab_index,
+                                tab,
                                 outcome: Err(
                                     "The statement has bind parameters and the user cancelled the parameter form."
                                         .to_string(),

@@ -240,6 +240,9 @@ impl EditorPanel {
                 let Some(ix) = this.tabs.len().checked_sub(1) else {
                     return;
                 };
+                let Some(tab) = this.run_tab_id(ix) else {
+                    return;
+                };
                 if let Some(environment) = confirmed_environment {
                     let name = file_name(&path);
                     this.confirm_prod_write(
@@ -258,11 +261,19 @@ impl EditorPanel {
                                 environment = environment
                             )
                             .into_owned(),
-                            tab_index: ix,
+                            tab,
                         },
-                        move |this, window, cx| this.start_file_run(ix, path.clone(), window, cx),
+                        move |this, window, cx| {
+                            if let Some(ix) = this.run_tab_index(tab) {
+                                this.start_file_run(ix, path.clone(), window, cx)
+                            }
+                        },
                         // The tab was opened for this run alone.
-                        Some(Box::new(move |this, cx| this.close_tab(ix, cx))),
+                        Some(Box::new(move |this, cx| {
+                            if let Some(ix) = this.run_tab_index(tab) {
+                                this.close_tab(ix, cx)
+                            }
+                        })),
                         window,
                         cx,
                     );

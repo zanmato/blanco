@@ -406,6 +406,37 @@ connection wrapper would not catch for PostgreSQL's `SELECT
 pg_terminate_backend`. `test_process_list_finds_cancels_and_kills_sessions`
 exercises every backend against the compose servers.
 
+## Terminals
+
+Each window has a panel of terminals under its editor (`terminal_panel.rs`),
+in tabs of their own and independent of the editor's. Hiding it keeps the
+shells. A shell carries `BLANCO_TERMINAL_ID`, which the workspace's MCP
+configs send as the `x-blanco-terminal` header. It only tells whose window the
+agent looks at, where another window may be in front.
+
+Agents see the tab the user is in and name the tab they act on. `read_tab`
+without arguments follows the user: the active tab of that window, with its
+id, connection, cursor line and selection, whatever kind of tab it is. Every
+tool that writes, runs or queries needs a `tab` or `connection_id`
+(`BlancoMcpServer::named_tab`, `resolve_connection`). A tool that acts must
+never default to the active tab, or a write would land wherever the user
+clicked meanwhile. `list_tabs` covers every window and marks the user's tab as
+`current`, while an index counts in the terminal's own window. A tab's id is
+its editor's entity id, so moving it to another window changes it.
+
+`create_query_tab` and `run_tab` leave the user's tab in front, and only
+`set_active_tab` switches. Runs are kept per tab (`EditorPanel::runs`, keyed
+by the tab's editor), so tabs run beside each other and Stop and the toolbar
+concern the active tab's run. Everything on the run path, dialogs included,
+names its tab by that id: an agent can add or show tabs while a confirmation
+is open, so reading the active tab when it is answered would run the statement
+on another connection. A run that ends behind another tab leaves
+`unseen_run`, shown as a dot in the tab strip and the open tabs list until the
+tab is shown. Where `Dialect::runs_one_statement_at_a_time`, runs on one
+connection and database take turns (`ConnectionTurns`), from the statement
+through the column lookup after it. Otherwise the second would wait for the
+pool's only connection and fail at the connect timeout as a lost connection.
+
 ## Invisible characters
 
 One rule decides which characters look like nothing or a plain space:

@@ -47,6 +47,7 @@ mod snippet_completion;
 mod snippets_panel;
 mod sql;
 mod status_bar;
+mod terminal_panel;
 #[cfg(test)]
 mod test_harness;
 mod time_format;

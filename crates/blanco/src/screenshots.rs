@@ -163,7 +163,7 @@ pub(crate) enum Scene {
     InlineEdit,
     /// A JSON cell open in the expanded editor, formatted.
     JsonEdit,
-    /// The terminal pane docked under a query tab, running Claude Code.
+    /// A terminal docked under the editor, running Claude Code.
     Terminal,
     /// A script that has run, with its log and the grid it displayed.
     Script,
@@ -647,21 +647,22 @@ async fn stage_scene(
         Scene::Terminal => {
             hide_sql_log(&editor_panel, cx)?;
             run_active_tab(&editor_panel, cx).await?;
-            editor_panel.update_in(cx, |panel, window, cx| {
-                panel.toggle_terminal_for_active_tab(window, cx);
+            app.update_in(cx, |app, window, cx| {
+                app.terminal_panel()
+                    .clone()
+                    .update(cx, |panel, cx| panel.toggle(window, cx));
             })?;
             settle(cx, 500).await;
             // Room for Claude Code's welcome screen.
             editor_panel.update_in(cx, |panel, window, cx| {
                 panel.set_pane_heights(gpui::px(260.), gpui::px(120.), window, cx);
-                panel.set_terminal_height(gpui::px(420.), window, cx);
+            })?;
+            app.update_in(cx, |app, window, cx| {
+                app.set_terminal_height(gpui::px(420.), window, cx);
             })?;
             settle(cx, 1000).await;
-            editor_panel.update_in(cx, |panel, _, cx| {
-                let Some(view) = panel
-                    .active_query_tab()
-                    .and_then(|tab| tab.terminal_pane_view())
-                else {
+            app.update_in(cx, |app, _, cx| {
+                let Some(view) = app.terminal_panel().read(cx).active_view() else {
                     return;
                 };
                 view.read(cx)

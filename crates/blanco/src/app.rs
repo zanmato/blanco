@@ -15,7 +15,8 @@ use gpui::{
     prelude::FluentBuilder, px, svg,
 };
 use gpui_component::{
-    ActiveTheme, Disableable as _, Icon, IconName, Sizable as _, TitleBar, WindowExt as _,
+    ActiveTheme, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, TitleBar,
+    WindowExt as _,
     button::{Button, ButtonVariants as _},
     dialog::{DialogAction, DialogClose, DialogFooter},
     global_state::GlobalState,
@@ -24,7 +25,7 @@ use gpui_component::{
     kbd::Kbd,
     menu::AppMenuBar,
     notification::{Notification, NotificationType},
-    resizable::{ResizablePanel, ResizableState, h_resizable, resizable_panel},
+    resizable::{ResizablePanel, ResizableState, h_resizable, resizable_panel, v_resizable},
     spinner::Spinner,
     status_bar::StatusBar,
     v_flex,
@@ -33,6 +34,8 @@ use serde::Deserialize;
 use smol::channel;
 use tracing::{debug, error, info};
 
+use crate::editor::RUN_CANCELLED;
+use crate::terminal_panel::TerminalPanel;
 use crate::{
     app_settings::AppSettings,
     command_palette::CommandPalette,
@@ -513,6 +516,9 @@ pub struct BlancoApp {
     open_tabs_panel: Entity<OpenTabsPanel>,
     dashboards_panel: Entity<crate::dashboards_panel::DashboardsPanel>,
     editor_panel: Entity<EditorPanel>,
+    terminal_panel: Entity<TerminalPanel>,
+    /// Split between the editor and the terminals under it.
+    terminal_resize_state: Entity<ResizableState>,
     /// The right sidebar showing the active query tab's selected row.
     row_detail: Entity<crate::results_panel::RowDetailPanel>,
     /// The object last selected in the sidebar for the active tab, so the
@@ -534,8 +540,8 @@ pub struct BlancoApp {
     _save_window_bounds_task: Task<()>,
     _save_editor_font_size_task: Task<()>,
     /// `run_tab` callers waiting for their query tab's run to end, matched to
-    /// `EditorPanelEvent::QueryRunEnded` by tab index in arrival order.
-    mcp_run_replies: VecDeque<(usize, McpReply<serde_json::Value>)>,
+    /// `EditorPanelEvent::QueryRunEnded` by tab in arrival order.
+    mcp_run_replies: VecDeque<(gpui::EntityId, McpReply<serde_json::Value>)>,
     /// Write confirmations waiting for their turn; see
     /// `spawn_mcp_confirmation_queue`.
     mcp_confirmations: channel::Sender<QueuedConfirmation>,
@@ -569,6 +575,7 @@ impl BlancoApp {
             });
         }
         let open_tabs_panel = cx.new(|cx| OpenTabsPanel::new(editor_panel.clone(), cx));
+        let terminal_panel = cx.new(|_| TerminalPanel::new(editor_panel.clone()));
         let row_detail = cx.new(|_| crate::results_panel::RowDetailPanel::new(&editor_panel));
         let dashboards_panel = cx.new(|cx| {
             crate::dashboards_panel::DashboardsPanel::new(editor_panel.clone(), window, cx)
@@ -588,6 +595,7 @@ impl BlancoApp {
             cx,
         );
         subscriptions.push(Self::wire_window_activation(saved.id, window, cx));
+        subscriptions.push(cx.observe(&terminal_panel, |_, _, cx| cx.notify()));
         // The row detail sidebar opens and closes from its own buttons too.
         subscriptions.push(cx.observe(&row_detail, |_, _, cx| cx.notify()));
         // The app menu bar copies the menus when it is made, so it takes
@@ -616,6 +624,8 @@ impl BlancoApp {
             open_tabs_panel,
             dashboards_panel,
             editor_panel,
+            terminal_panel,
+            terminal_resize_state: cx.new(|_| ResizableState::default()),
             row_detail,
             revealed_target: None,
             command_palette,
@@ -748,9 +758,8 @@ impl BlancoApp {
     ) {
         let editor_panel = self.editor_panel.clone();
         match request {
-            McpRequest::ListTabs { reply } => {
-                let tabs = editor_panel.read(cx).tab_summaries(cx);
-                send_reply(&reply, Ok(tabs));
+            McpRequest::ListTabs { .. } => {
+                error!("list_tabs is answered across windows, not by one of them");
             }
             McpRequest::ReadTab {
                 tab,
@@ -777,6 +786,7 @@ impl BlancoApp {
                 content,
                 title,
                 reply,
+                ..
             } => {
                 let result = editor_panel.update(cx, |panel, cx| {
                     panel.create_query_tab_for_mcp(context, content, title, window, cx)
@@ -812,10 +822,7 @@ impl BlancoApp {
                 send_reply(&reply, result);
             }
             McpRequest::RunTab { run, reply } => {
-                let tab = TabSelector {
-                    index: None,
-                    id: Some(run.tab_id),
-                };
+                let tab = TabSelector::by_id(run.tab_id);
                 let index = match editor_panel.read(cx).resolve_tab(tab) {
                     Ok(index) => index,
                     Err(error) => {
@@ -825,12 +832,22 @@ impl BlancoApp {
                 };
                 // Register before running: a run that fails synchronously
                 // emits `QueryRunEnded` from inside `run_query_tab_for_mcp`.
-                self.mcp_run_replies.push_back((index, reply));
+                // Refused first, so the reply of a run going on is not taken.
+                let Some(run_tab) = editor_panel.read(cx).mcp_run_tab(index) else {
+                    send_reply(
+                        &reply,
+                        Err(format!(
+                            "Tab {index} is not a query tab that is free to run. If a query is running in it, wait for it to end and run_tab again."
+                        )),
+                    );
+                    return;
+                };
+                self.mcp_run_replies.push_back((run_tab, reply));
                 let outcome = editor_panel.update(cx, |panel, cx| {
                     panel.run_query_tab_for_mcp(index, &run, window, cx)
                 });
                 if let Err(error) = outcome {
-                    self.resolve_mcp_run(index, Err(error));
+                    self.resolve_mcp_run(run_tab, Err(error));
                 }
             }
             McpRequest::ConfirmWrite {
@@ -863,11 +880,11 @@ impl BlancoApp {
     }
 
     /// Hand a finished run to the oldest `run_tab` caller waiting on that tab.
-    fn resolve_mcp_run(&mut self, tab_index: usize, outcome: Result<serde_json::Value, String>) {
+    fn resolve_mcp_run(&mut self, tab: gpui::EntityId, outcome: Result<serde_json::Value, String>) {
         let Some(position) = self
             .mcp_run_replies
             .iter()
-            .position(|(index, _)| *index == tab_index)
+            .position(|(waiting, _)| *waiting == tab)
         else {
             return;
         };
@@ -1376,8 +1393,11 @@ impl BlancoApp {
                         panel.reload(cx);
                     });
                 }
-                EditorPanelEvent::QueryRunEnded { tab_index, outcome } => {
-                    app.resolve_mcp_run(*tab_index, outcome.clone());
+                EditorPanelEvent::QueryRunReplaced { tab } => {
+                    app.resolve_mcp_run(*tab, Err(RUN_CANCELLED.to_string()));
+                }
+                EditorPanelEvent::QueryRunEnded { tab, outcome } => {
+                    app.resolve_mcp_run(*tab, outcome.clone());
                     app.follow_active_tab(cx);
                 }
             },
@@ -1418,6 +1438,23 @@ impl BlancoApp {
             self.sidebar
                 .update(cx, |sidebar, cx| sidebar.reveal(target, cx));
         }
+    }
+
+    pub(crate) fn terminal_panel(&self) -> &Entity<TerminalPanel> {
+        &self.terminal_panel
+    }
+
+    /// Size the terminals under the editor.
+    #[cfg(feature = "screenshots")]
+    pub(crate) fn set_terminal_height(
+        &mut self,
+        height: gpui::Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.terminal_resize_state.update(cx, |state, cx| {
+            state.resize_panel(1, height, window, cx);
+        });
     }
 
     pub(crate) fn editor_panel(&self) -> &Entity<EditorPanel> {
@@ -1563,13 +1600,15 @@ impl BlancoApp {
                 .into_any_element(),
         };
 
-        StatusBar::new().left(
-            h_flex()
-                .items_center()
-                .gap_1()
-                .child(leading)
-                .child(line.text),
-        )
+        StatusBar::new()
+            .left(
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .child(leading)
+                    .child(line.text),
+            )
+            .right(self.render_terminal_toggle(cx))
     }
 
     /// The window title bar: app logo and menu bar on the left, the sidebar
@@ -1755,6 +1794,56 @@ impl BlancoApp {
             .on_click(|_, window, cx| {
                 window.dispatch_action(Box::new(ToggleSidebar), cx);
             })
+    }
+
+    fn render_terminal_toggle(&self, cx: &Context<Self>) -> impl IntoElement {
+        Button::new("toggle-terminal")
+            .ghost()
+            .xsmall()
+            .selected(self.terminal_panel.read(cx).is_open())
+            .icon(IconName::SquareTerminal)
+            .tooltip(SharedString::from(t!("editor.toggle_terminal")))
+            .on_click(|_, window, cx| {
+                window.dispatch_action(Box::new(OpenTerminal), cx);
+            })
+    }
+
+    /// The editor card, with the terminals' card under it while they are open.
+    fn render_editor_area(&self, cx: &Context<Self>) -> impl IntoElement {
+        let card = || {
+            div()
+                .flex()
+                .flex_1()
+                // Let this shrink below its content width, or the panel grows
+                // to fit the widest tab and the tab bar never scrolls.
+                .min_w_0()
+                .size_full()
+                .overflow_hidden()
+                // The shell is the darkest surface. These cards hold the
+                // editor and the terminals, so they take the content surface
+                // the active tab is painted with.
+                .bg(cx.theme().tab_active)
+                .rounded(PANEL_RADIUS)
+                .border_1()
+                .border_color(cx.theme().border)
+        };
+        let editor = card().child(self.editor_panel.clone());
+        if !self.terminal_panel.read(cx).is_open() {
+            return editor.into_any_element();
+        }
+        v_resizable("editor-terminal-split")
+            .with_state(&self.terminal_resize_state)
+            .invisible_handles()
+            .child(resizable_panel().child(div().size_full().pb(PANEL_GAP / 2.).child(editor)))
+            .child(
+                resizable_panel().size(px(260.)).child(
+                    div()
+                        .size_full()
+                        .pt(PANEL_GAP / 2.)
+                        .child(card().child(self.terminal_panel.clone())),
+                ),
+            )
+            .into_any_element()
     }
 
     fn render_row_detail_toggle(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -1963,9 +2052,8 @@ impl BlancoApp {
     }
 
     fn on_open_terminal(&mut self, _: &OpenTerminal, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor_panel.update(cx, |panel, cx| {
-            panel.toggle_terminal_for_active_tab(window, cx);
-        });
+        self.terminal_panel
+            .update(cx, |panel, cx| panel.toggle(window, cx));
     }
 
     fn on_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
@@ -3530,28 +3618,7 @@ impl Render for BlancoApp {
                                                 this.pl(PANEL_GAP / 2.)
                                             })
                                             .when(row_detail_open, |this| this.pr(PANEL_GAP / 2.))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_1()
-                                                    // Let this shrink below its
-                                                    // content width, or the panel
-                                                    // grows to fit the widest tab
-                                                    // and the tab bar never scrolls.
-                                                    .min_w_0()
-                                                    .h_full()
-                                                    .overflow_hidden()
-                                                    // The shell is the darkest
-                                                    // surface; this card holds the
-                                                    // editor, so it takes the
-                                                    // content surface the active
-                                                    // tab is painted with.
-                                                    .bg(cx.theme().tab_active)
-                                                    .rounded(PANEL_RADIUS)
-                                                    .border_1()
-                                                    .border_color(cx.theme().border)
-                                                    .child(self.editor_panel.clone()),
-                                            ),
+                                            .child(self.render_editor_area(cx)),
                                     ),
                                 )
                                 .child(self.render_row_detail_panel(cx)),

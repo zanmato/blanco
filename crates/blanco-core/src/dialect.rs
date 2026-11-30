@@ -182,6 +182,19 @@ impl Dialect {
 
     // ----- capabilities -----
 
+    /// Whether a connection to one database serves one statement at a time,
+    /// so a second one waits for the first rather than running beside it.
+    pub fn runs_one_statement_at_a_time(&self) -> bool {
+        match self.0 {
+            DatabaseType::PostgreSQL
+            | DatabaseType::CockroachDb
+            | DatabaseType::MsSql
+            | DatabaseType::DuckDb
+            | DatabaseType::Redis => true,
+            DatabaseType::SQLite | DatabaseType::MySQL | DatabaseType::ClickHouse => false,
+        }
+    }
+
     /// Whether this backend speaks SQL. When false, the editor disables
     /// SQL-only machinery (tree-sitter parsing, EXPLAIN, format/lint, bind
     /// parameter detection, DDL cache invalidation) and treats the editor

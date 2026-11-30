@@ -90,6 +90,16 @@ editor:
   toggle_sql_log:
     en: "Toggle SQL Log"
     sv: "Visa eller dölj SQL-logg"
+  terminal:
+    title:
+      en: "Terminal %{number}"
+      sv: "Terminal %{number}"
+    new:
+      en: "New Terminal"
+      sv: "Ny terminal"
+    close:
+      en: "Close Terminal"
+      sv: "Stäng terminal"
   toggle_terminal:
     en: "Toggle Terminal"
     sv: "Visa eller dölj terminal"

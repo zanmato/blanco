@@ -3,10 +3,10 @@
 //! panel's private tab list without widening its visibility.
 
 use blanco_core::ConnectionContext;
-use gpui::{App, Context, Window};
+use gpui::{App, Context, EntityId, Window};
 use gpui_component::input::RopeExt as _;
 
-use super::query_execution::{StatementToRun, statement_parameters};
+use super::query_execution::{RunOrigin, StatementToRun, statement_parameters};
 use super::{
     EditorPanel, TabCreationParams, TabType,
     tabs::{ConnectionBackedTab, QueryTab},
@@ -17,6 +17,9 @@ use crate::mcp::bridge::{
 
 /// Maximum lines to return when no range is specified
 pub(crate) const READ_TAB_DEFAULT_LIMIT: usize = 200;
+
+/// Maximum characters of the selection to return.
+const READ_TAB_SELECTION_LIMIT: usize = 20_000;
 
 /// A line-numbered window of a tab's text. Line numbers are 1-based and
 /// inclusive; an empty tab reports zeros.
@@ -201,11 +204,13 @@ impl EditorPanel {
 
     fn summarize(&self, index: usize, tab: &TabType, cx: &App) -> TabSummary {
         TabSummary {
+            window: self.window_id,
             index,
             id: tab_id(tab),
             title: tab.title(cx),
             kind: tab_kind(tab),
             active: index == self.active_tab_ix,
+            current: false,
             connection: tab.context(cx).as_ref().map(TabConnection::from),
         }
     }
@@ -224,20 +229,35 @@ impl EditorPanel {
         )
     }
 
-    /// Turn a selector into an index: by id first, then by index, else the
-    /// active tab.
+    #[cfg(test)]
+    pub(crate) fn unseen_run(&self, index: usize) -> Option<bool> {
+        self.tabs.get(index)?.connection_tab()?.unseen_run
+    }
+
+    /// The id of the active tab when it is a query or script tab.
+    #[cfg(test)]
+    pub(crate) fn active_tab_id(&self) -> Option<u64> {
+        self.tabs.get(self.active_tab_ix).and_then(tab_id)
+    }
+
     /// Whether this panel shows the tab with the stable id `id`.
     pub(crate) fn has_tab_id(&self, id: u64) -> bool {
         self.tabs.iter().any(|tab| tab_id(tab) == Some(id))
     }
 
+    /// Turn a selector into an index: by id first, then by index, else the
+    /// active tab.
     pub(crate) fn resolve_tab(&self, selector: TabSelector) -> Result<usize, String> {
         if let Some(id) = selector.id {
             return self
                 .tabs
                 .iter()
                 .position(|tab| tab_id(tab) == Some(id))
-                .ok_or_else(|| format!("No tab with id {id}. Use list_tabs to find one."));
+                .ok_or_else(|| {
+                    format!(
+                        "No tab with id {id}, it may have been closed. Use list_tabs to find one."
+                    )
+                });
         }
         if let Some(index) = selector.index {
             return if index < self.tabs.len() {
@@ -272,9 +292,32 @@ impl EditorPanel {
         end_line: Option<usize>,
         cx: &App,
     ) -> Result<TabContent, String> {
-        let tab = self.editable_tab(index)?;
-        let slice = slice_tab_text(tab.editor.read(cx).text(), start_line, end_line);
+        let summary = self.tab_summary_at(index, cx)?;
+        // A tab without text still tells what the user is looking at.
+        let Ok(tab) = self.editable_tab(index) else {
+            return Ok(TabContent {
+                tab: summary,
+                cursor_line: None,
+                selection: None,
+                content: String::new(),
+                total_lines: 0,
+                start_line: 0,
+                end_line: 0,
+                truncated: false,
+            });
+        };
+        let editor = tab.editor.read(cx);
+        let slice = slice_tab_text(editor.text(), start_line, end_line);
+        let selection: String = editor
+            .selected_text()
+            .to_string()
+            .chars()
+            .take(READ_TAB_SELECTION_LIMIT)
+            .collect();
         Ok(TabContent {
+            tab: summary,
+            cursor_line: Some(editor.cursor_position().line as usize + 1),
+            selection: (!selection.is_empty()).then_some(selection),
             truncated: slice.truncated(),
             content: slice.content,
             total_lines: slice.total_lines,
@@ -310,7 +353,7 @@ impl EditorPanel {
         })
     }
 
-    /// Open a query tab on `context` and make it active. The default title is
+    /// Open a query tab on `context` behind the active one. The default title is
     /// the database name, as the sidebar's "New Query" uses.
     pub(crate) fn create_query_tab_for_mcp(
         &mut self,
@@ -323,6 +366,7 @@ impl EditorPanel {
         let title = title
             .filter(|title| !title.trim().is_empty())
             .unwrap_or_else(|| context.database_name.clone());
+        let previously_active = (!self.tabs.is_empty()).then_some(self.active_tab_ix);
         self.create_and_add_tab_with_connection(
             window,
             TabCreationParams {
@@ -334,7 +378,12 @@ impl EditorPanel {
             },
             cx,
         );
-        self.tab_summary_at(self.active_tab_ix, cx)
+        let created = self.active_tab_ix;
+        if let Some(previously_active) = previously_active {
+            self.active_tab_ix = previously_active;
+            cx.notify();
+        }
+        self.tab_summary_at(created, cx)
     }
 
     pub(crate) fn activate_tab_for_mcp(
@@ -369,7 +418,13 @@ impl EditorPanel {
         })
     }
 
-    /// Activate query tab `index` and run the statement the write policy
+    /// The tab to run at `index`, when it is a query tab with nothing running.
+    pub(crate) fn mcp_run_tab(&self, index: usize) -> Option<EntityId> {
+        let tab = self.tabs.get(index)?.query()?.editor.entity_id();
+        (!self.is_running(tab)).then_some(tab)
+    }
+
+    /// Run in query tab `index`, wherever the user is, the statement the write policy
     /// allowed, which is the one `prepare_query_tab_run_for_mcp` reported, not
     /// whatever sits at the cursor by now. The outcome arrives later as
     /// `EditorPanelEvent::QueryRunEnded`, since the run is asynchronous and may
@@ -394,8 +449,8 @@ impl EditorPanel {
             parameters: statement_parameters(query_tab.context.db_type, &run.sql),
             query: run.sql.clone(),
         };
-        self.set_active_tab(index, window, cx);
-        self.run_statement(statement, true, window, cx);
+        let tab = query_tab.editor.entity_id();
+        self.run_statement(tab, statement, RunOrigin::Agent, window, cx);
         Ok(())
     }
 

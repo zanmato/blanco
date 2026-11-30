@@ -2295,15 +2295,19 @@ impl EditorPanel {
         self.on_run_query(window, cx);
     }
 
-    /// Finish a save waiting on the run of the tab at `tab_index`.
+    /// Finish a save waiting on the run of `tab`.
     pub(super) fn finish_pending_panel_save(
         &mut self,
-        tab_index: usize,
+        tab: gpui::EntityId,
         outcome: &Result<serde_json::Value, String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some((results, save)) = self.pending_panel_save.take() else {
+            return;
+        };
+        let Some(tab_index) = self.run_tab_index(tab) else {
+            self.pending_panel_save = Some((results, save));
             return;
         };
         let Some(TabType::Query(tab)) = self.tabs.get(tab_index) else {

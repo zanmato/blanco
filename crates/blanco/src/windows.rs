@@ -24,6 +24,7 @@ use crate::app_settings::AppSettings;
 use crate::database_file;
 use crate::editor::MovedTab;
 use crate::mcp::McpService;
+use crate::mcp::bridge::{McpRequest, send_reply};
 use crate::result_ext::ResultExt as _;
 use crate::status_bar::{ActivityResult, StatusBarState};
 use crate::update_manager::UpdateManager;
@@ -549,8 +550,20 @@ fn spawn_open_file_listener(cx: &mut App) {
     .detach();
 }
 
+fn terminal_window(terminal: uuid::Uuid, cx: &App) -> Option<OpenWindow> {
+    window_list(cx).into_iter().find(|window| {
+        window.app.upgrade().is_some_and(|app| {
+            app.read(cx)
+                .terminal_panel()
+                .read(cx)
+                .has_terminal(terminal)
+        })
+    })
+}
+
 /// Answer MCP requests on the foreground, in the window holding the tab a
-/// request names by id, otherwise in the frontmost window.
+/// request names by id, else the one with the terminal it came from, otherwise
+/// in the frontmost window.
 fn spawn_mcp_listener(cx: &mut App) {
     let Some(receiver) = McpService::take_bridge_receiver(cx) else {
         return;
@@ -558,6 +571,22 @@ fn spawn_mcp_listener(cx: &mut App) {
     cx.spawn(async move |cx: &mut AsyncApp| {
         while let Ok(request) = receiver.recv().await {
             cx.update(|cx| {
+                // Tabs of every window can be named by id.
+                if let McpRequest::ListTabs { terminal, reply } = &request {
+                    let current = terminal
+                        .and_then(|terminal| terminal_window(terminal, cx))
+                        .or_else(|| frontmost_window(cx))
+                        .map(|window| window.id);
+                    let mut tabs: Vec<_> = apps(cx)
+                        .iter()
+                        .flat_map(|app| app.read(cx).editor_panel().read(cx).tab_summaries(cx))
+                        .collect();
+                    for tab in &mut tabs {
+                        tab.current = tab.active && Some(tab.window) == current;
+                    }
+                    send_reply(reply, Ok(tabs));
+                    return;
+                }
                 let window = request
                     .tab_id()
                     .and_then(|tab_id| {
@@ -567,6 +596,7 @@ fn spawn_mcp_listener(cx: &mut App) {
                             })
                         })
                     })
+                    .or_else(|| terminal_window(request.terminal()?, cx))
                     .or_else(|| frontmost_window(cx));
                 match window {
                     Some(window) => {

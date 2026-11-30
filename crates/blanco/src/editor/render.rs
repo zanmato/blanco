@@ -15,6 +15,7 @@ use gpui_component::{
     menu::PopupMenuItem,
     popover::{Popover, PopoverState},
     resizable::{resizable_panel, v_resizable},
+    spinner::Spinner,
     tooltip::Tooltip,
     v_flex,
 };
@@ -123,6 +124,47 @@ impl EditorPanel {
         if let Some(TabType::Query(query_tab)) = self.tabs.get_mut(self.active_tab_ix) {
             query_tab.results_panel.update(cx, f);
         }
+    }
+
+    /// The header over a connection's tabs in a menu listing tabs.
+    pub(super) fn connection_group_label(
+        context: &blanco_core::ConnectionContext,
+        cx: &App,
+    ) -> gpui::Div {
+        h_flex()
+            .gap_2()
+            .items_center()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(context.connection_name.clone()),
+            )
+            .when_some(context.environment_type, |this, environment| {
+                this.child(Self::environment_badge(environment, cx))
+            })
+    }
+
+    /// Whether the tab runs something, or ended a run nobody has seen yet.
+    pub(super) fn run_mark(&self, ix: usize, cx: &App) -> Option<AnyElement> {
+        let tab = self.tabs.get(ix)?.connection_tab()?;
+        if self.is_running(tab.editor.entity_id()) {
+            return Some(Spinner::new().xsmall().into_any_element());
+        }
+        let succeeded = tab.unseen_run.filter(|_| ix != self.active_tab_ix)?;
+        let color = if succeeded {
+            cx.theme().primary
+        } else {
+            cx.theme().danger
+        };
+        Some(
+            div()
+                .flex_none()
+                .size(px(6.))
+                .rounded_full()
+                .bg(color)
+                .into_any_element(),
+        )
     }
 
     /// The small outlined dev/staging/prod chip shown on connection-backed tabs.
@@ -343,23 +385,9 @@ impl EditorPanel {
         let mut item = Tab::new().label(label);
         item = match &context {
             Some(context) => {
-                let group_label = context.connection_name.clone();
-                let group_env_type = context.environment_type;
+                let group_label = context.clone();
                 item.group(context.connection_name.clone())
-                    .group_label(move |_, cx| {
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(group_label.clone()),
-                            )
-                            .when_some(group_env_type, |this, env_type| {
-                                this.child(Self::environment_badge(env_type, cx))
-                            })
-                    })
+                    .group_label(move |_, cx| Self::connection_group_label(&group_label, cx))
             }
             None => item.group(t!("editor.tab_group_other")),
         };
@@ -374,6 +402,7 @@ impl EditorPanel {
                 .gap_1()
                 .items_center()
                 .pr_1()
+                .children(self.run_mark(ix, cx))
                 .when_some(icon, |this, icon| this.child(icon))
                 .when_some(connection_suffix, |this, (name, env_type)| {
                     this.child(
@@ -411,7 +440,7 @@ impl EditorPanel {
     ) -> impl IntoElement {
         // Row editing (Add/Duplicate/Delete/Apply/Discard) mutates table rows,
         // which non-SQL backends (e.g. Redis key/value) don't support, so those
-        // buttons are hidden for them. The SQL Log and Terminal toggles stay:
+        // buttons are hidden for them. The SQL Log toggle stays:
         // Redis tabs still have a command log view. Gate on the backend capability so
         // new drivers slot in automatically.
         let supports_sql = query_tab.context.db_type.supports_sql();
@@ -427,11 +456,7 @@ impl EditorPanel {
             // Sits flush against the bottom of the editor card, and GPUI's
             // content mask is rectangular, so it has to round its own corners
             // or it squares off the card's.
-            // The terminal pane docks under this bar, so the rounded corners
-            // belong to the terminal when it is open.
-            .when(!query_tab.terminal_enabled, |this| {
-                this.rounded_b(crate::app::PANEL_RADIUS)
-            })
+            .rounded_b(crate::app::PANEL_RADIUS)
             .flex_wrap()
             .when(supports_sql, |bar| {
                 bar.child(
@@ -502,17 +527,6 @@ impl EditorPanel {
                     .when(query_tab.sql_view_visible, |btn| btn.primary())
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_sql_view_for_active_tab(window, cx);
-                    })),
-            )
-            .child(
-                Button::new("toggle-terminal")
-                    .outline()
-                    .small()
-                    .icon(IconName::SquareTerminal)
-                    .tooltip(t!("editor.toggle_terminal"))
-                    .when(query_tab.terminal_enabled, |btn| btn.primary())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_terminal_for_active_tab(window, cx);
                     })),
             )
     }
@@ -660,44 +674,6 @@ impl EditorPanel {
             )
     }
 
-    /// The tab's main column (editor, results and the bottom bar) with the
-    /// terminal pane docked under it when the pane is open, like the panel
-    /// area in VS Code and Zed. The split has its own state so the terminal
-    /// height is remembered across toggles without disturbing the
-    /// editor/results split.
-    fn render_with_terminal(
-        &self,
-        content: impl IntoElement,
-        terminal: Option<gpui::Entity<blanco_terminal::view::TerminalView>>,
-        split_id: &'static str,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let content = div().size_full().min_h_0().min_w_0().child(content);
-        div()
-            .h_full()
-            .w_full()
-            .overflow_hidden()
-            .min_w_0()
-            .map(|this| match terminal {
-                Some(terminal) => this.child(
-                    v_resizable(split_id)
-                        .with_state(&self.editor_terminal_resize_state)
-                        .child(resizable_panel().child(content))
-                        .child(
-                            resizable_panel().size(220.).child(
-                                div()
-                                    .size_full()
-                                    .min_h_0()
-                                    .border_t_1()
-                                    .border_color(cx.theme().border)
-                                    .child(terminal),
-                            ),
-                        ),
-                ),
-                None => this.child(content),
-            })
-    }
-
     /// The bar between a query tab's editor and its results: cursor
     /// position, Format/Lint, Explain, the SQL log toggle and Run/Stop. It
     /// stays under the editor when the results are hidden.
@@ -750,7 +726,7 @@ impl EditorPanel {
                         )
                     })
                     .map(|this| {
-                        if self.loading {
+                        if self.active_tab_runs() {
                             this.child(
                                 Button::new("abort-query")
                                     .danger()
@@ -823,78 +799,67 @@ impl EditorPanel {
         if query_tab.results_hidden {
             // The editor takes the space and the toolbar stays under it, so
             // Run and the other actions remain at hand.
-            return self
-                .render_with_terminal(
+            return v_flex()
+                .size_full()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(self.render_editor(&query_tab.editor, cx)),
+                )
+                .child(self.render_query_toolbar(query_tab, cx))
+                .into_any_element();
+        }
+        v_resizable("editor-results-split")
+            .with_state(&self.editor_results_resize_state)
+            .child(
+                resizable_panel()
+                    .size(200.)
+                    .child(self.render_editor(&query_tab.editor, cx)),
+            )
+            .child(
+                resizable_panel().size(200.).child(
                     v_flex()
-                        .size_full()
+                        .h_full()
+                        .w_full()
+                        .min_w_0()
+                        .child(self.render_query_toolbar(query_tab, cx))
                         .child(
                             div()
                                 .flex_1()
+                                // Without an explicit width this wrapper collapses to
+                                // its content's max-content width during intrinsic
+                                // sizing: a single narrow result column (or a long,
+                                // unwrappable SQL line in the log below) leaves the
+                                // results table pinned to that width instead of filling
+                                // the resizable panel. `w_full` forces it to the panel.
+                                .w_full()
                                 .min_h_0()
-                                .child(self.render_editor(&query_tab.editor, cx)),
+                                .overflow_hidden()
+                                .map(|d| {
+                                    if query_tab.sql_view_visible {
+                                        d.child(
+                                            v_resizable("results-log-split")
+                                                .with_state(&self.results_log_resize_state)
+                                                .child(
+                                                    resizable_panel()
+                                                        .child(query_tab.results_panel.clone()),
+                                                )
+                                                .child(
+                                                    resizable_panel()
+                                                        .size(120.)
+                                                        .child(query_tab.sql_view.clone()),
+                                                ),
+                                        )
+                                    } else {
+                                        d.child(query_tab.results_panel.clone())
+                                    }
+                                }),
                         )
-                        .child(self.render_query_toolbar(query_tab, cx)),
-                    query_tab.base.terminal_pane_view(),
-                    "editor-terminal-split",
-                    cx,
-                )
-                .into_any_element();
-        }
-        self.render_with_terminal(
-            v_resizable("editor-results-split")
-                .with_state(&self.editor_results_resize_state)
-                .child(
-                    resizable_panel()
-                        .size(200.)
-                        .child(self.render_editor(&query_tab.editor, cx)),
-                )
-                .child(
-                    resizable_panel().size(200.).child(
-                        v_flex()
-                            .h_full()
-                            .w_full()
-                            .min_w_0()
-                            .child(self.render_query_toolbar(query_tab, cx))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    // Without an explicit width this wrapper collapses to
-                                    // its content's max-content width during intrinsic
-                                    // sizing: a single narrow result column (or a long,
-                                    // unwrappable SQL line in the log below) leaves the
-                                    // results table pinned to that width instead of filling
-                                    // the resizable panel. `w_full` forces it to the panel.
-                                    .w_full()
-                                    .min_h_0()
-                                    .overflow_hidden()
-                                    .map(|d| {
-                                        if query_tab.sql_view_visible {
-                                            d.child(
-                                                v_resizable("results-log-split")
-                                                    .with_state(&self.results_log_resize_state)
-                                                    .child(
-                                                        resizable_panel()
-                                                            .child(query_tab.results_panel.clone()),
-                                                    )
-                                                    .child(
-                                                        resizable_panel()
-                                                            .size(120.)
-                                                            .child(query_tab.sql_view.clone()),
-                                                    ),
-                                            )
-                                        } else {
-                                            d.child(query_tab.results_panel.clone())
-                                        }
-                                    }),
-                            )
-                            .child(self.render_row_operations_bar(query_tab, cx)),
-                    ),
+                        .child(self.render_row_operations_bar(query_tab, cx)),
                 ),
-            query_tab.base.terminal_pane_view(),
-            "editor-terminal-split",
-            cx,
-        )
-        .into_any_element()
+            )
+            .into_any_element()
     }
 
     /// Script tabs are the query layout minus everything SQL-specific: editor
@@ -905,149 +870,125 @@ impl EditorPanel {
         script_tab: &ScriptTab,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        self.render_with_terminal(
-            v_resizable("script-editor-results-split")
-                .with_state(&self.editor_results_resize_state)
-                .child(
-                    resizable_panel()
-                        .size(200.)
-                        .child(self.render_editor(&script_tab.editor, cx)),
-                )
-                .child(
-                    resizable_panel().size(200.).child(
-                        v_flex()
-                            .h_full()
-                            .w_full()
-                            .min_w_0()
-                            .child(
-                                h_flex()
-                                    .p_2()
-                                    .gap_2()
-                                    .border_t_1()
-                                    .border_color(cx.theme().border)
-                                    .bg(cx.theme().title_bar)
-                                    .justify_between()
-                                    .child({
-                                        let position = script_tab.editor.read(cx).cursor_position();
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(t!(
-                                                "editor.cursor_position",
-                                                line = position.line + 1,
-                                                column = position.character + 1
-                                            ))
-                                    })
-                                    .child(h_flex().gap_2().map(|this| {
-                                        if self.loading {
-                                            this.child(
-                                                Button::new("stop-script")
-                                                    .danger()
-                                                    .small()
-                                                    .icon(IconName::SquareStop)
-                                                    .label(t!("editor.stop"))
-                                                    .tooltip(t!("editor.stop_script_tooltip"))
-                                                    .on_click(cx.listener(
-                                                        |panel, _, _window, cx| {
-                                                            panel.cancel_running_script(cx);
-                                                        },
-                                                    )),
-                                            )
-                                        } else {
-                                            this.child(
-                                                Button::new("run-script")
-                                                    .outline()
-                                                    .small()
-                                                    .icon(IconName::Play)
-                                                    .label(t!("editor.run_script"))
-                                                    .tooltip(t!(
-                                                        "editor.run_script_tooltip",
-                                                        keystroke = self
-                                                            .run_query_keystroke
-                                                            .display(crate::keybindings::HOST_OS)
-                                                    ))
-                                                    .on_click(cx.listener(
-                                                        |panel, _, window, cx| {
-                                                            panel.on_run_query(window, cx)
-                                                        },
-                                                    )),
-                                            )
-                                        }
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .w_full()
-                                    .min_h_0()
-                                    .overflow_hidden()
-                                    .map(|d| {
-                                        if script_tab.log_visible {
-                                            d.child(
-                                                v_resizable("script-results-log-split")
-                                                    .with_state(&self.results_log_resize_state)
-                                                    .child(
-                                                        resizable_panel().child(
-                                                            script_tab.results_panel.clone(),
-                                                        ),
-                                                    )
-                                                    .child(
-                                                        resizable_panel()
-                                                            .size(160.)
-                                                            .child(script_tab.log_view.clone()),
-                                                    ),
-                                            )
-                                        } else {
-                                            d.child(script_tab.results_panel.clone())
-                                        }
-                                    }),
-                            )
-                            .child(
-                                h_flex()
-                                    .p_2()
-                                    .gap_2()
-                                    .border_t_1()
-                                    .bg(cx.theme().title_bar)
-                                    .border_color(cx.theme().border)
-                                    .when(!script_tab.terminal_enabled, |this| {
-                                        this.rounded_b(crate::app::PANEL_RADIUS)
-                                    })
-                                    .child(div().flex_1())
-                                    .child(
-                                        Button::new("toggle-script-log")
-                                            .outline()
-                                            .small()
-                                            .icon(IconName::Logs)
-                                            .tooltip(t!("editor.toggle_console_log"))
-                                            .when(script_tab.log_visible, |btn| btn.primary())
-                                            .on_click(cx.listener(|this, _, _window, cx| {
-                                                if let Some(TabType::Script(script_tab)) =
-                                                    this.tabs.get_mut(this.active_tab_ix)
-                                                {
-                                                    script_tab.log_visible =
-                                                        !script_tab.log_visible;
-                                                    cx.notify();
-                                                }
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("toggle-script-terminal")
-                                            .outline()
-                                            .small()
-                                            .icon(IconName::SquareTerminal)
-                                            .tooltip(t!("editor.toggle_terminal"))
-                                            .when(script_tab.terminal_enabled, |btn| btn.primary())
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.toggle_terminal_for_active_tab(window, cx);
-                                            })),
-                                    ),
-                            ),
-                    ),
+        v_resizable("script-editor-results-split")
+            .with_state(&self.editor_results_resize_state)
+            .child(
+                resizable_panel()
+                    .size(200.)
+                    .child(self.render_editor(&script_tab.editor, cx)),
+            )
+            .child(
+                resizable_panel().size(200.).child(
+                    v_flex()
+                        .h_full()
+                        .w_full()
+                        .min_w_0()
+                        .child(
+                            h_flex()
+                                .p_2()
+                                .gap_2()
+                                .border_t_1()
+                                .border_color(cx.theme().border)
+                                .bg(cx.theme().title_bar)
+                                .justify_between()
+                                .child({
+                                    let position = script_tab.editor.read(cx).cursor_position();
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(t!(
+                                            "editor.cursor_position",
+                                            line = position.line + 1,
+                                            column = position.character + 1
+                                        ))
+                                })
+                                .child(h_flex().gap_2().map(|this| {
+                                    if self.active_tab_runs() {
+                                        this.child(
+                                            Button::new("stop-script")
+                                                .danger()
+                                                .small()
+                                                .icon(IconName::SquareStop)
+                                                .label(t!("editor.stop"))
+                                                .tooltip(t!("editor.stop_script_tooltip"))
+                                                .on_click(cx.listener(|panel, _, _window, cx| {
+                                                    panel.cancel_running_script(cx);
+                                                })),
+                                        )
+                                    } else {
+                                        this.child(
+                                            Button::new("run-script")
+                                                .outline()
+                                                .small()
+                                                .icon(IconName::Play)
+                                                .label(t!("editor.run_script"))
+                                                .tooltip(t!(
+                                                    "editor.run_script_tooltip",
+                                                    keystroke = self
+                                                        .run_query_keystroke
+                                                        .display(crate::keybindings::HOST_OS)
+                                                ))
+                                                .on_click(cx.listener(|panel, _, window, cx| {
+                                                    panel.on_run_query(window, cx)
+                                                })),
+                                        )
+                                    }
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .w_full()
+                                .min_h_0()
+                                .overflow_hidden()
+                                .map(|d| {
+                                    if script_tab.log_visible {
+                                        d.child(
+                                            v_resizable("script-results-log-split")
+                                                .with_state(&self.results_log_resize_state)
+                                                .child(
+                                                    resizable_panel()
+                                                        .child(script_tab.results_panel.clone()),
+                                                )
+                                                .child(
+                                                    resizable_panel()
+                                                        .size(160.)
+                                                        .child(script_tab.log_view.clone()),
+                                                ),
+                                        )
+                                    } else {
+                                        d.child(script_tab.results_panel.clone())
+                                    }
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .p_2()
+                                .gap_2()
+                                .border_t_1()
+                                .bg(cx.theme().title_bar)
+                                .border_color(cx.theme().border)
+                                .rounded_b(crate::app::PANEL_RADIUS)
+                                .child(div().flex_1())
+                                .child(
+                                    Button::new("toggle-script-log")
+                                        .outline()
+                                        .small()
+                                        .icon(IconName::Logs)
+                                        .tooltip(t!("editor.toggle_console_log"))
+                                        .when(script_tab.log_visible, |btn| btn.primary())
+                                        .on_click(cx.listener(|this, _, _window, cx| {
+                                            if let Some(TabType::Script(script_tab)) =
+                                                this.tabs.get_mut(this.active_tab_ix)
+                                            {
+                                                script_tab.log_visible = !script_tab.log_visible;
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
+                        ),
                 ),
-            script_tab.base.terminal_pane_view(),
-            "script-editor-terminal-split",
-            cx,
-        )
+            )
     }
 }
 
@@ -1059,6 +1000,14 @@ impl Focusable for EditorPanel {
 
 impl Render for EditorPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Shown now, so there is nothing left to point out.
+        if let Some(tab) = self
+            .tabs
+            .get_mut(self.active_tab_ix)
+            .and_then(TabType::connection_tab_mut)
+        {
+            tab.unseen_run = None;
+        }
         let current_tab = self.tabs.get(self.active_tab_ix);
 
         div()
@@ -1072,13 +1021,9 @@ impl Render for EditorPanel {
             .overflow_hidden()
             .on_action(
                 cx.listener(|this, action: &ExecuteSubstitutedQuery, window, cx| {
-                    this.execute_query(
-                        action.query.clone(),
-                        action.connection_id,
-                        &action.database_name,
-                        window,
-                        cx,
-                    );
+                    if let Some(tab) = this.run_tab_id(this.active_tab_ix) {
+                        this.execute_query(tab, action.query.clone(), window, cx);
+                    }
                 }),
             )
             .on_action(cx.listener(|this, _: &FormatQuery, window, cx| {

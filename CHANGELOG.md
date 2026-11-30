@@ -6,6 +6,15 @@ All notable changes to this project will be documented in this file.
 
 ### Features
 
+- Terminals are a panel of their own under the editor, in tabs, rather than
+  one per query tab. They stay while you move between tabs and connections,
+  and keep running while hidden. Toggle the panel with Ctrl+` or the button
+  at the bottom right
+- Agents see the tab you are in, with its connection, cursor line and
+  selection, and can work in every tab and on every connection
+- Tabs run queries and scripts beside each other, and Stop ends the active
+  tab's. A running tab shows a spinner, and one whose run ended while another
+  tab was in front a dot, red when it failed, until it is shown
 - Blanco speaks Swedish. The Language setting in General picks English or
   Swedish, or follows the system, and a change applies at once, without a
   restart. Dialogs open at the time switch when they are next opened
@@ -40,6 +49,14 @@ All notable changes to this project will be documented in this file.
 
 ### Changes
 
+- Agents name the tab or connection they write to, run or query, rather
+  than falling back to the active tab, so switching tabs while one works
+  does not redirect it. This goes for agents outside Blanco's terminals too
+- `run_tab` and `create_query_tab` leave the tab you are in in front
+- The terminal's environment holds `BLANCO_TERMINAL_ID` in place of
+  `BLANCO_TAB_ID`, `BLANCO_CONNECTION_ID`, `BLANCO_CONNECTION_NAME` and
+  `BLANCO_DATABASE`. Codex users replace the `env_http_headers` line in
+  `config.toml` with the one in the agent workspace's README
 - Redis query tabs read arguments as `redis-cli` does, escapes included,
   lay out replies by command (`INFO`, `CLIENT LIST`, `SLOWLOG GET`, `SCAN`,
   streams and more) and skip lines starting with `#`. Commands that never
@@ -70,6 +87,11 @@ All notable changes to this project will be documented in this file.
 
 ### Fixes
 
+- A write, Explain Analyze, commit or parameter form confirmed after an agent
+  switched tabs ran on the tab then in front. It stays with the tab that asked
+- Running a query no longer drops one still running in another tab. On
+  PostgreSQL, CockroachDB, SQL Server, DuckDB and Redis, runs on one
+  connection and database take turns
 - A cell edited and then typed back to its loaded value no longer counts as
   a change or lands in the UPDATE, and Rollback after several edits of a
   cell restores its loaded value rather than an edit in between

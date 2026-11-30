@@ -29,8 +29,8 @@ mod tab_actions;
 mod tab_persistence_test;
 mod table_structure;
 mod tabs;
-mod terminal_pane;
 
+pub(crate) use query_execution::RUN_CANCELLED;
 pub(crate) use sql_operations::KeywordCase;
 pub(crate) use tab_actions::{CloseScope, MovedTab};
 pub use tabs::{
@@ -78,7 +78,8 @@ pub(crate) struct ProdWritePrompt {
     pub title: String,
     pub message: String,
     pub confirm_label: String,
-    pub tab_index: usize,
+    /// The tab's editor, which names it while tabs change around it.
+    pub tab: EntityId,
 }
 
 pub struct EditorPanel {
@@ -94,20 +95,10 @@ pub struct EditorPanel {
     format_query_keystroke: KeybindingKeystroke,
     editor_results_resize_state: Entity<ResizableState>,
     results_log_resize_state: Entity<ResizableState>,
-    /// Split between a tab's content column and its terminal pane.
-    editor_terminal_resize_state: Entity<ResizableState>,
-    loading: bool,
     linting_enabled: bool,
-    _run_query_task: Task<()>,
-    /// Background task that actually drives the database call. Held separately
-    /// from `_run_query_task` so an Abort click can drop just the background
-    /// future (cancelling the query) while the foreground task keeps running
-    /// to report the cancellation back to the UI.
-    abort_query_task: Option<Task<()>>,
-    /// Cancel flag for the script currently running in a script tab. Scripts
-    /// can't be stopped by dropping their task (they own an OS thread), so Stop
-    /// raises this flag and the script thread unwinds itself.
-    script_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// What runs, by the tab's editor. A tab runs one thing at a time and
+    /// tabs run beside each other.
+    runs: HashMap<EntityId, query_execution::TabRunState>,
     /// A SQL file running statement by statement on a tab's connection.
     file_run: Option<file_runner::FileRun>,
     _lint_debounce_task: Task<()>,
@@ -155,9 +146,11 @@ pub enum EditorPanelEvent {
     /// or why it never started. Emitted for every run so the MCP `run_tab`
     /// bridge can answer its caller; other listeners may ignore it.
     QueryRunEnded {
-        tab_index: usize,
+        tab: EntityId,
         outcome: Result<serde_json::Value, String>,
     },
+    /// A run on `tab` gave way to a newer one, and will not end.
+    QueryRunReplaced { tab: EntityId },
 }
 
 impl gpui::EventEmitter<EditorPanelEvent> for EditorPanel {}
@@ -235,7 +228,7 @@ impl EditorPanel {
 
     #[cfg(any(test, feature = "screenshots"))]
     pub fn is_loading(&self) -> bool {
-        self.loading
+        self.active_tab_runs()
     }
 
     /// The code editors of every connection-backed tab (query and script), the
@@ -458,7 +451,7 @@ impl EditorPanel {
     /// Put the keyboard in the active tab. Changing tabs takes the focused
     /// editor out of the window, and with nothing focused the shortcuts stop
     /// reaching the app until something is clicked.
-    pub(super) fn focus_active_tab(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn focus_active_tab(&self, window: &mut Window, cx: &mut Context<Self>) {
         match self
             .tabs
             .get(self.active_tab_ix)
@@ -882,84 +875,6 @@ impl EditorPanel {
         weak
     }
 
-    /// Show or hide the terminal pane docked under the active tab. The shell
-    /// is spawned on first use and kept while hidden; when it exits the pane
-    /// closes and the next toggle starts a fresh shell. The MCP server is
-    /// started first so the agents launched from the pane find it.
-    pub fn toggle_terminal_for_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self
-            .tabs
-            .get_mut(self.active_tab_ix)
-            .and_then(TabType::connection_tab_mut)
-        else {
-            return;
-        };
-        tab.terminal_enabled = !tab.terminal_enabled;
-        if !tab.terminal_enabled {
-            cx.notify();
-            return;
-        }
-        if tab.terminal.is_none() {
-            if !crate::mcp::McpService::global(cx).is_running() {
-                crate::mcp::McpService::start(cx);
-            }
-            let tab_id = tab.editor.entity_id().as_u64();
-            let terminal = match terminal_pane::spawn_tab_terminal(tab_id, &tab.context, window, cx)
-            {
-                Ok(terminal) => terminal,
-                Err(error) => {
-                    error!("Failed to start a terminal: {error:#}");
-                    tab.terminal_enabled = false;
-                    window.push_notification(
-                        (
-                            gpui_component::notification::NotificationType::Error,
-                            t!("editor.terminal_start_failed", error = format!("{error:#}"))
-                                .into_owned(),
-                        ),
-                        cx,
-                    );
-                    return;
-                }
-            };
-            let view = cx.new(|cx| {
-                blanco_terminal::view::TerminalView::new(
-                    terminal,
-                    terminal_pane::style_from_theme,
-                    window,
-                    cx,
-                )
-            });
-            let subscription = cx.subscribe(&view, |panel, exited_view, event, cx| {
-                if let blanco_terminal::view::TerminalViewEvent::Exited = event {
-                    for tab in panel
-                        .tabs
-                        .iter_mut()
-                        .filter_map(TabType::connection_tab_mut)
-                    {
-                        if tab
-                            .terminal
-                            .as_ref()
-                            .is_some_and(|pane| pane.view == exited_view)
-                        {
-                            tab.terminal = None;
-                            tab.terminal_enabled = false;
-                        }
-                    }
-                    cx.notify();
-                }
-            });
-            tab.terminal = Some(terminal_pane::TerminalPane {
-                view,
-                _subscription: subscription,
-            });
-        }
-        if let Some(pane) = &tab.terminal {
-            let focus_handle = pane.view.read(cx).focus_handle(cx);
-            window.focus(&focus_handle, cx);
-        }
-        cx.notify();
-    }
-
     /// Titles of the open tabs in display order, for the command palette.
     pub fn tab_titles(&self, cx: &App) -> Vec<String> {
         self.tabs.iter().map(|tab| tab.title(cx)).collect()
@@ -1055,7 +970,6 @@ impl EditorPanel {
 
         let editor_results_resize_state = cx.new(|_| ResizableState::default());
         let results_log_resize_state = cx.new(|_| ResizableState::default());
-        let editor_terminal_resize_state = cx.new(|_| ResizableState::default());
 
         let mut panel = Self {
             focus_handle: cx.focus_handle(),
@@ -1068,12 +982,8 @@ impl EditorPanel {
             format_query_keystroke: keystroke_hint("FormatQuery", cx),
             editor_results_resize_state,
             results_log_resize_state,
-            editor_terminal_resize_state,
-            loading: false,
             linting_enabled: false,
-            _run_query_task: Task::ready(()),
-            abort_query_task: None,
-            script_cancel: None,
+            runs: HashMap::new(),
             file_run: None,
             _lint_debounce_task: Task::ready(()),
             autosave_tasks: HashMap::new(),
@@ -1102,8 +1012,8 @@ impl EditorPanel {
             &cx.entity(),
             window,
             |this, _, event: &EditorPanelEvent, window, cx| {
-                if let EditorPanelEvent::QueryRunEnded { tab_index, outcome } = event {
-                    this.finish_pending_panel_save(*tab_index, outcome, window, cx);
+                if let EditorPanelEvent::QueryRunEnded { tab, outcome } = event {
+                    this.finish_pending_panel_save(*tab, outcome, window, cx);
                 }
             },
         );
@@ -1412,10 +1322,9 @@ impl EditorPanel {
                 db_id: params.db_id,
                 last_run_at: params.last_run_at,
                 results_panel,
-                terminal_enabled: false,
                 skip_prod_write_confirmation: false,
                 results_hidden: false,
-                terminal: None,
+                unseen_run: None,
                 file: None,
             },
             sql_view: cx.new(|cx| {
@@ -1540,10 +1449,9 @@ impl EditorPanel {
                 db_id: params.db_id,
                 last_run_at: params.last_run_at,
                 results_panel,
-                terminal_enabled: false,
                 skip_prod_write_confirmation: false,
                 results_hidden: false,
-                terminal: None,
+                unseen_run: None,
                 file: None,
             },
             log_view: cx.new(|cx| {
@@ -1595,12 +1503,16 @@ impl EditorPanel {
         });
     }
 
-    /// Cancel the query currently running for the active tab. Drops the
-    /// background task driving the database call, which (for sqlx-backed
-    /// drivers) cancels the in-flight statement on the next yield point. The
-    /// foreground task observes the dropped sender and reports the cancel.
+    /// Cancel the query running in the active tab. Drops the background task
+    /// driving the database call, which (for sqlx-backed drivers) cancels the
+    /// in-flight statement on the next yield point. The foreground task
+    /// observes the dropped sender and reports the cancel.
     pub fn abort_running_query(&mut self, cx: &mut Context<Self>) {
-        if self.abort_query_task.take().is_some() {
+        if let Some(tab) = self.run_tab_id(self.active_tab_ix)
+            && let Some(run) = self.runs.get_mut(&tab)
+            && let query_execution::RunAbort::Query(query) = &mut run.abort
+            && query.take().is_some()
+        {
             cx.notify();
         }
     }
@@ -1610,6 +1522,7 @@ impl EditorPanel {
         let Some(TabType::Query(query_tab)) = self.tabs.get(self.active_tab_ix) else {
             return;
         };
+        let tab = query_tab.editor.entity_id();
         if let Some(environment) = query_tab.context.environment_type
             && environment.confirms_writes()
         {
@@ -1629,16 +1542,16 @@ impl EditorPanel {
                         environment = environment
                     )
                     .into_owned(),
-                    tab_index: self.active_tab_ix,
+                    tab,
                 },
-                |panel, window, cx| panel.commit_current_changes_unchecked(window, cx),
+                move |panel, window, cx| panel.commit_changes_unchecked(tab, window, cx),
                 None,
                 window,
                 cx,
             );
             return;
         }
-        self.commit_current_changes_unchecked(window, cx);
+        self.commit_changes_unchecked(tab, window, cx);
     }
 
     /// Confirm a write against a PROD connection and run `on_confirm` on this
@@ -1657,11 +1570,11 @@ impl EditorPanel {
             title,
             message,
             confirm_label,
-            tab_index,
+            tab: tab_id,
         } = prompt;
         let already_confirmed = self
-            .tabs
-            .get(tab_index)
+            .run_tab_index(tab_id)
+            .and_then(|index| self.tabs.get(index))
             .and_then(|tab| tab.connection_tab())
             .is_some_and(|tab| tab.skip_prod_write_confirmation);
         if already_confirmed {
@@ -1686,9 +1599,10 @@ impl EditorPanel {
                     weak_panel
                         .update(cx, |panel, cx| {
                             if remember
+                                && let Some(index) = panel.run_tab_index(tab_id)
                                 && let Some(tab) = panel
                                     .tabs
-                                    .get_mut(tab_index)
+                                    .get_mut(index)
                                     .and_then(|tab| tab.connection_tab_mut())
                             {
                                 tab.skip_prod_write_confirmation = true;
@@ -1746,8 +1660,16 @@ impl EditorPanel {
         });
     }
 
-    fn commit_current_changes_unchecked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(TabType::Query(query_tab)) = self.tabs.get_mut(self.active_tab_ix) {
+    fn commit_changes_unchecked(
+        &mut self,
+        tab: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.run_tab_index(tab) else {
+            return;
+        };
+        if let Some(TabType::Query(query_tab)) = self.tabs.get_mut(index) {
             let changes = query_tab
                 .results_panel
                 .update(cx, |panel, cx| panel.commit_all_edits(cx));
@@ -1803,19 +1725,6 @@ impl EditorPanel {
         });
         self.results_log_resize_state.update(cx, |state, cx| {
             state.resize_panel(1, log, window, cx);
-        });
-    }
-
-    /// Size the terminal pane docked under the active tab.
-    #[cfg(feature = "screenshots")]
-    pub(crate) fn set_terminal_height(
-        &mut self,
-        height: gpui::Pixels,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.editor_terminal_resize_state.update(cx, |state, cx| {
-            state.resize_panel(1, height, window, cx);
         });
     }
 

@@ -32,8 +32,8 @@ pub enum TabType {
 }
 
 /// What every tab bound to a connection has in common: the identity it works
-/// against, its code editor, results grid and terminal, and the app-database row
-/// it persists to. [`QueryTab`] and [`ScriptTab`] embed one and deref to it,
+/// against, its code editor and results grid, and the app-database row it
+/// persists to. [`QueryTab`] and [`ScriptTab`] embed one and deref to it,
 /// so the panel treats the two kinds alike wherever the buffer's language does
 /// not matter.
 pub struct ConnectionBackedTab {
@@ -44,15 +44,12 @@ pub struct ConnectionBackedTab {
     /// Unix seconds of the last run, shown in the tab overflow menu.
     pub last_run_at: Option<i64>,
     pub results_panel: Entity<ResultsPanel>,
-    /// Whether the terminal pane under the editor is shown.
-    pub terminal_enabled: bool,
-    /// The pane's shell, spawned the first time the pane is opened and kept
-    /// while it is hidden.
-    pub terminal: Option<super::terminal_pane::TerminalPane>,
     /// The user asked not to be warned again about writes to PROD from this
     /// tab. Lives with the tab and is never persisted, so a restart or a new
     /// tab warns again.
     pub skip_prod_write_confirmation: bool,
+    /// A run ended, well or not, while another tab was in front.
+    pub unseen_run: Option<bool>,
     /// The results area under the editor is hidden (Toggle Results).
     pub results_hidden: bool,
     /// The `.sql` file the tab was opened from or saved to.
@@ -92,16 +89,6 @@ pub fn file_name(path: &std::path::Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
-}
-
-impl ConnectionBackedTab {
-    /// The terminal view to show under the editor, when the pane is open.
-    pub fn terminal_pane_view(&self) -> Option<Entity<blanco_terminal::view::TerminalView>> {
-        if !self.terminal_enabled {
-            return None;
-        }
-        self.terminal.as_ref().map(|pane| pane.view.clone())
-    }
 }
 
 pub struct QueryTab {

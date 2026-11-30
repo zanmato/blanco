@@ -13,6 +13,7 @@ use std::rc::Rc;
 use blanco_core::{ConnectionContext, EnvironmentType};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::editor::tab_access::WriteOperation;
 
@@ -30,6 +31,23 @@ pub(crate) struct TabSelector {
     pub index: Option<usize>,
     /// Stable tab id as reported by `list_tabs`.
     pub id: Option<u64>,
+    /// The Blanco terminal the request came from, whose window an index and
+    /// the active tab are looked up in. Set by the server.
+    #[serde(skip)]
+    pub terminal: Option<Uuid>,
+}
+
+impl TabSelector {
+    pub(crate) fn by_id(id: u64) -> Self {
+        Self {
+            id: Some(id),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.index.is_none() && self.id.is_none()
+    }
 }
 
 /// The statement `run_tab` would execute in a tab, reported before it runs so
@@ -73,6 +91,9 @@ impl From<&ConnectionContext> for TabConnection {
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(crate) struct TabSummary {
+    /// The window showing the tab.
+    pub window: i64,
+    /// Position in that window's tab strip.
     pub index: usize,
     /// Stable id for query and script tabs (the ones whose text can be read
     /// and written). Other tab kinds have none.
@@ -81,12 +102,22 @@ pub(crate) struct TabSummary {
     /// `query`, `script`, `settings`, `snippet`, `table_structure`,
     /// `object_ddl` or `schema_graph`.
     pub kind: &'static str,
+    /// Whether the tab is in front in its window.
     pub active: bool,
+    /// Whether this is the tab the user is in: the active one of the window
+    /// the caller's terminal is in, or of the frontmost window.
+    pub current: bool,
     pub connection: Option<TabConnection>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(crate) struct TabContent {
+    /// The tab that was read. Its id is how later requests name it.
+    pub tab: TabSummary,
+    /// The line the cursor is on, none for a tab without text.
+    pub cursor_line: Option<usize>,
+    /// The text the user has selected, if any.
+    pub selection: Option<String>,
     /// Line-numbered text, `"<line>: <text>"` per line.
     pub content: String,
     pub total_lines: usize,
@@ -163,6 +194,7 @@ pub(crate) enum WriteAnswer {
 
 pub(crate) enum McpRequest {
     ListTabs {
+        terminal: Option<Uuid>,
         reply: Reply<Vec<TabSummary>>,
     },
     ReadTab {
@@ -176,7 +208,9 @@ pub(crate) enum McpRequest {
         edit: TabEdit,
         reply: Reply<WriteOutcome>,
     },
+    /// Open a tab in the window of `terminal`.
     CreateQueryTab {
+        terminal: Option<Uuid>,
         context: ConnectionContext,
         content: Option<String>,
         title: Option<String>,
@@ -186,8 +220,7 @@ pub(crate) enum McpRequest {
         tab: TabSelector,
         reply: Reply<TabSummary>,
     },
-    /// The connection a tab works against, so connection tools can default to
-    /// "whatever the user is looking at".
+    /// The connection a tab works against.
     TabConnection {
         tab: TabSelector,
         reply: Reply<TabConnection>,
@@ -212,6 +245,20 @@ pub(crate) enum McpRequest {
 }
 
 impl McpRequest {
+    /// The Blanco terminal the request came from, whose window answers when
+    /// the request names no tab by id.
+    pub(crate) fn terminal(&self) -> Option<Uuid> {
+        match self {
+            Self::ReadTab { tab, .. }
+            | Self::WriteTab { tab, .. }
+            | Self::SetActiveTab { tab, .. }
+            | Self::TabConnection { tab, .. }
+            | Self::PrepareRunTab { tab, .. } => tab.terminal,
+            Self::ListTabs { terminal, .. } | Self::CreateQueryTab { terminal, .. } => *terminal,
+            Self::RunTab { .. } | Self::ConfirmWrite { .. } => None,
+        }
+    }
+
     /// The stable id of the tab the request names, if it names one by id.
     /// Ids are unique across windows, so it tells which window answers.
     pub(crate) fn tab_id(&self) -> Option<u64> {

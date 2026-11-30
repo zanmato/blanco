@@ -192,6 +192,17 @@ impl McpService {
         }
     }
 
+    /// Count as running without listening or writing the workspace files.
+    #[cfg(test)]
+    pub(crate) fn mark_running_for_test(cx: &mut App) {
+        cx.update_global::<Self, _>(|service, _| {
+            service.status = McpStatus::Running {
+                port: 0,
+                token: String::new(),
+            };
+        });
+    }
+
     pub(crate) fn restart(cx: &mut App) {
         Self::stop(cx);
         Self::start(cx);

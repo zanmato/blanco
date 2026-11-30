@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use blanco_core::QueryResult;
 use blanco_ui::SqlViewMessage;
-use gpui::{App, AppContext as _, Context, Entity, SharedString, Window};
+use gpui::{App, AppContext as _, Context, Entity, EntityId, SharedString, Window};
 use gpui_component::{RopeExt, WindowExt as _, notification::NotificationType};
 
 use crate::result_ext::ResultExt;
@@ -17,13 +17,21 @@ use gpui_component::input::EditorState;
 use scripting::lint::Problem;
 use scripting::{ConsoleLevel, ScriptEvent};
 
+use super::query_execution::{RunAbort, TabRunState};
 use super::{EditorPanel, LINT_DEBOUNCE_MS, TabType};
 
 impl EditorPanel {
-    /// Run the active script tab: the selection when there is one, otherwise
+    /// Run the script tab `tab`: the selection when there is one, otherwise
     /// the whole buffer.
-    pub(super) fn execute_script_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let tab_index = self.active_tab_ix;
+    pub(super) fn execute_script_tab(
+        &mut self,
+        tab: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab_index) = self.run_tab_index(tab) else {
+            return;
+        };
         let run_timestamp = chrono::Utc::now().timestamp();
         if let Some(TabType::Script(script_tab)) = self.tabs.get_mut(tab_index) {
             script_tab.last_run_at = Some(run_timestamp);
@@ -47,7 +55,7 @@ impl EditorPanel {
 
         // A script owns an OS thread and can't be cancelled by dropping a task,
         // so refuse to start a second one for the same tab.
-        if self.loading {
+        if self.is_running(tab) {
             window.push_notification(
                 (
                     NotificationType::Warning,
@@ -73,9 +81,6 @@ impl EditorPanel {
         // Save the tab with its run time, through the autosave path so a new
         // tab's row is inserted exactly once.
         self.save_tab_for_editor(editor_entity.entity_id(), cx);
-
-        self.loading = true;
-        cx.notify();
 
         log_view.update(cx, |log, cx| {
             log.append_text(
@@ -103,12 +108,12 @@ impl EditorPanel {
             gpui_tokio::Tokio::handle(cx),
             timeout,
         );
-        self.script_cancel = Some(job.cancel.clone());
+        let cancel = job.cancel.clone();
 
         let events = job.events;
         let start_time = std::time::Instant::now();
 
-        self._run_query_task = cx.spawn_in(window, async move |editor_panel_entity, window| {
+        let task = cx.spawn_in(window, async move |editor_panel_entity, window| {
             let activity = activity;
             let mut displayed: Vec<QueryResult> = Vec::new();
             let mut outcome: Result<(), String> = Ok(());
@@ -214,21 +219,32 @@ impl EditorPanel {
 
                     editor_panel_entity
                         .update(cx, |editor_panel, cx| {
-                            editor_panel.loading = false;
-                            editor_panel.script_cancel = None;
-                            cx.notify();
+                            editor_panel.finish_run(tab, outcome.is_ok(), cx);
                         })
                         .ok();
                 })
                 .log_err();
         });
+        self.start_run(
+            tab,
+            TabRunState {
+                task,
+                abort: RunAbort::Script(cancel),
+            },
+            cx,
+        );
     }
 
-    /// Ask the running script to stop. Unlike a query, the foreground drain
+    /// Ask the active tab's script to stop. Unlike a query, the foreground drain
     /// task must keep running: it is what observes the script's terminal event
     /// and clears the loading state.
     pub fn cancel_running_script(&mut self, cx: &mut Context<Self>) {
-        if let Some(cancel) = &self.script_cancel {
+        if let Some(tab) = self.run_tab_id(self.active_tab_ix)
+            && let Some(TabRunState {
+                abort: RunAbort::Script(cancel),
+                ..
+            }) = self.runs.get(&tab)
+        {
             cancel.store(true, Ordering::Relaxed);
             cx.notify();
         }

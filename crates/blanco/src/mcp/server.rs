@@ -26,6 +26,7 @@ use rmcp::{ErrorData, RoleServer, ServerHandler, tool, tool_handler, tool_router
 use schemars::JsonSchema;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use super::bridge::{
     McpBridgeClient, McpRequest, TabEdit, TabSelector, WriteAnswer, WriteConfirmation,
@@ -96,9 +97,7 @@ impl ResolvedConnection {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct ConnectionParams {
-    /// Connection id from `list_connections`. Omit to use the connection of
-    /// `tab` (default: your own tab when you run in a Blanco terminal pane,
-    /// else the active tab).
+    /// Connection id from `list_connections`. One of this and `tab` is needed.
     pub connection_id: Option<i64>,
     /// Database to use; defaults to the tab's database, else the connection's
     /// configured one.
@@ -109,8 +108,7 @@ pub(crate) struct ConnectionParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct SchemaScopedParams {
-    /// Omit to use the connection of `tab` (default: your own tab when you
-    /// run in a Blanco terminal pane, else the active tab).
+    /// Connection id. One of this and `tab` is needed.
     pub connection_id: Option<i64>,
     pub database: Option<String>,
     pub tab: Option<TabSelector>,
@@ -121,8 +119,7 @@ pub(crate) struct SchemaScopedParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct TableParams {
-    /// Omit to use the connection of `tab` (default: your own tab when you
-    /// run in a Blanco terminal pane, else the active tab).
+    /// Connection id. One of this and `tab` is needed.
     pub connection_id: Option<i64>,
     pub database: Option<String>,
     pub tab: Option<TabSelector>,
@@ -132,8 +129,7 @@ pub(crate) struct TableParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct ExploreSchemaParams {
-    /// Omit to use the connection of `tab` (default: your own tab when you
-    /// run in a Blanco terminal pane, else the active tab).
+    /// Connection id. One of this and `tab` is needed.
     pub connection_id: Option<i64>,
     pub database: Option<String>,
     pub tab: Option<TabSelector>,
@@ -149,8 +145,7 @@ pub(crate) struct ExploreSchemaParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct RunSqlParams {
-    /// Omit to use the connection of `tab` (default: your own tab when you
-    /// run in a Blanco terminal pane, else the active tab).
+    /// Connection id. One of this and `tab` is needed.
     pub connection_id: Option<i64>,
     pub database: Option<String>,
     pub tab: Option<TabSelector>,
@@ -164,8 +159,7 @@ pub(crate) struct RunSqlParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct ExplainParams {
-    /// Omit to use the connection of `tab` (default: your own tab when you
-    /// run in a Blanco terminal pane, else the active tab).
+    /// Connection id. One of this and `tab` is needed.
     pub connection_id: Option<i64>,
     pub database: Option<String>,
     pub tab: Option<TabSelector>,
@@ -174,8 +168,7 @@ pub(crate) struct ExplainParams {
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub(crate) struct ReadTabParams {
-    /// Which tab; omit for your own tab when you run in a Blanco terminal
-    /// pane, else the active tab.
+    /// Which tab, omitted for the one the user is in.
     #[serde(default)]
     pub tab: TabSelector,
     /// 1-based first line, default 1.
@@ -187,8 +180,7 @@ pub(crate) struct ReadTabParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct WriteTabParams {
-    /// Which tab; omit for your own tab when you run in a Blanco terminal
-    /// pane, else the active tab.
+    /// Which tab, by id. Needed.
     #[serde(default)]
     pub tab: TabSelector,
     /// `replace_all` (default), `insert_before_line` or `replace_lines`.
@@ -203,8 +195,7 @@ pub(crate) struct WriteTabParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct CreateQueryTabParams {
-    /// Omit to use the connection of `tab` (default: your own tab when you
-    /// run in a Blanco terminal pane, else the active tab).
+    /// Connection id. One of this and `tab` is needed.
     pub connection_id: Option<i64>,
     pub database: Option<String>,
     pub tab: Option<TabSelector>,
@@ -216,6 +207,7 @@ pub(crate) struct CreateQueryTabParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct TabParams {
+    /// Which tab, by id. Needed.
     #[serde(default)]
     pub tab: TabSelector,
 }
@@ -265,8 +257,22 @@ impl BlancoMcpServer {
         }
     }
 
+    /// The tab a tool acts on, which the caller has to name. The active tab
+    /// will not do: the user can switch tabs while the agent works, and what
+    /// it does next would land on another connection.
+    fn named_tab(
+        mut tab: TabSelector,
+        request: &RequestContext<RoleServer>,
+    ) -> Result<TabSelector, String> {
+        if tab.is_empty() {
+            return Err(NAME_A_TAB.to_string());
+        }
+        tab.terminal = agent_terminal(request);
+        Ok(tab)
+    }
+
     /// Pick the connection a tool works against: an explicit id, else the
-    /// connection of the given (or active) tab. When no database was passed,
+    /// connection of the given tab. When no database was passed,
     /// the tab's database fills in as long as the tab is on that connection.
     async fn resolve_connection(
         &self,
@@ -275,43 +281,30 @@ impl BlancoMcpServer {
         tab: Option<TabSelector>,
         request: &RequestContext<RoleServer>,
     ) -> Result<ResolvedConnection, String> {
-        let tab = default_to_agent_tab(tab.unwrap_or_default(), request);
-        let connection_id = match connection_id {
-            // Agents pass the id they were started with, and on a multi
-            // database server the connection's configured database is rarely
-            // the one the tab was opened on.
-            Some(connection_id) if database.is_none() => {
-                match self
-                    .bridge_request(
-                        |reply| McpRequest::TabConnection { tab, reply },
-                        TAB_REQUEST_TIMEOUT,
-                    )
-                    .await
-                {
-                    Ok(tab_connection) if tab_connection.connection_id == connection_id => {
-                        database = Some(tab_connection.database);
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        tracing::debug!("No tab database for connection {connection_id}: {error}");
-                    }
-                }
-                connection_id
-            }
-            Some(connection_id) => connection_id,
-            None => {
-                let tab_connection = self
-                    .bridge_request(
-                        |reply| McpRequest::TabConnection { tab, reply },
-                        TAB_REQUEST_TIMEOUT,
-                    )
-                    .await?;
-                if database.is_none() {
-                    database = Some(tab_connection.database);
-                }
-                tab_connection.connection_id
-            }
+        let tab = tab
+            .filter(|tab| !tab.is_empty())
+            .map(|tab| Self::named_tab(tab, request))
+            .transpose()?;
+        let tab_connection = match tab {
+            Some(tab) => Some(
+                self.bridge_request(
+                    |reply| McpRequest::TabConnection { tab, reply },
+                    TAB_REQUEST_TIMEOUT,
+                )
+                .await?,
+            ),
+            None => None,
         };
+        let connection_id = connection_id
+            .or_else(|| tab_connection.as_ref().map(|tab| tab.connection_id))
+            .ok_or_else(|| NAME_A_TAB_OR_CONNECTION.to_string())?;
+        // On a multi database server the connection's configured database is
+        // rarely the one the tab was opened on.
+        if database.is_none() {
+            database = tab_connection
+                .filter(|tab| tab.connection_id == connection_id)
+                .map(|tab| tab.database);
+        }
         let config = self
             .db_service
             .get_connection_config(connection_id)
@@ -428,46 +421,22 @@ impl BlancoMcpServer {
     }
 }
 
-/// The workspace configs fill this header from `BLANCO_TAB_ID`, so a request
-/// from an agent started in a tab's terminal pane names the tab it lives in.
-pub(crate) const AGENT_TAB_HEADER: &str = "x-blanco-tab";
+/// The workspace configs fill this header from `BLANCO_TERMINAL_ID`, so a
+/// request from an agent started in a Blanco terminal names that terminal.
+pub(crate) const AGENT_TERMINAL_HEADER: &str = "x-blanco-terminal";
 
-/// The tab whose terminal pane the calling agent runs in, if any. Outside a
-/// pane the variable is unset and the header arrives empty or not at all.
-fn agent_tab(request: &RequestContext<RoleServer>) -> Option<u64> {
-    request
-        .extensions
-        .get::<axum::http::request::Parts>()?
-        .headers
-        .get(AGENT_TAB_HEADER)?
-        .to_str()
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
-}
+const NAME_A_TAB: &str = "Name the tab with its id. read_tab without arguments tells which one \
+the user is in, list_tabs lists all of them.";
 
-/// An omitted tab means the calling agent's own tab when it runs in a terminal
-/// pane, so it keeps working on that tab after the user brings another one
-/// forward, and the active tab otherwise.
-fn default_to_agent_tab(tab: TabSelector, request: &RequestContext<RoleServer>) -> TabSelector {
-    if tab.index.is_some() || tab.id.is_some() {
-        return tab;
-    }
-    TabSelector {
-        index: None,
-        id: agent_tab(request),
-    }
-}
+const NAME_A_TAB_OR_CONNECTION: &str = "Pass tab or connection_id. read_tab without arguments \
+tells which tab the user is in, list_tabs and list_connections list all of them.";
 
-/// The pane only shows while its tab is active, so an agent that opens or
-/// switches to another tab hides its own terminal from the user.
-fn leaves_agent_tab(agent_tab: u64) -> String {
-    format!(
-        "You run in the terminal pane of tab {agent_tab}, which only shows while that tab is active, \
-so Blanco does not open or switch to other tabs for you. Write into your own tab with write_tab \
-and run it with run_tab (both default to it), or use run_sql for lookups."
-    )
+/// The terminal the calling agent runs in, if any. Outside a terminal the
+/// variable is unset and the header arrives empty or not at all.
+fn agent_terminal(request: &RequestContext<RoleServer>) -> Option<Uuid> {
+    let parts = request.extensions.get::<axum::http::request::Parts>()?;
+    let value = parts.headers.get(AGENT_TERMINAL_HEADER)?;
+    Uuid::try_parse_ascii(value.as_bytes().trim_ascii()).ok()
 }
 
 /// rmcp builds one handler per session, but a client on the stateless protocol
@@ -526,11 +495,18 @@ impl BlancoMcpServer {
 
     #[tool(
         name = "list_tabs",
-        description = "List the open editor tabs with their index, stable id, title, kind, connection and which one is active."
+        description = "List the open editor tabs of every window with their window, index, stable id, title, kind, connection, which one is active in its window, and `current`, the tab the user is in."
     )]
-    async fn list_tabs(&self) -> Result<CallToolResult, ErrorData> {
+    async fn list_tabs(
+        &self,
+        request: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let terminal = agent_terminal(&request);
         match self
-            .bridge_request(|reply| McpRequest::ListTabs { reply }, TAB_REQUEST_TIMEOUT)
+            .bridge_request(
+                |reply| McpRequest::ListTabs { terminal, reply },
+                TAB_REQUEST_TIMEOUT,
+            )
             .await
         {
             Ok(tabs) => json_result(&tabs),
@@ -540,17 +516,22 @@ impl BlancoMcpServer {
 
     #[tool(
         name = "read_tab",
-        description = "Read the text of a query or script tab as line-numbered content, optionally limited to a line range. Defaults to your own tab when you run in a Blanco terminal pane, else the active tab."
+        description = "See the tab the user is in: its id, title, kind, connection, the line the cursor is on, the selected text and, for a query or script tab, the text as line-numbered content, optionally limited to a line range. Pass `tab` to read another one."
     )]
     async fn read_tab(
         &self,
         Parameters(params): Parameters<ReadTabParams>,
         request: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
+        // Only looking may mean the tab the user is in.
+        let tab = TabSelector {
+            terminal: agent_terminal(&request),
+            ..params.tab
+        };
         match self
             .bridge_request(
                 |reply| McpRequest::ReadTab {
-                    tab: default_to_agent_tab(params.tab, &request),
+                    tab,
                     start_line: params.start_line,
                     end_line: params.end_line,
                     reply,
@@ -566,17 +547,21 @@ impl BlancoMcpServer {
 
     #[tool(
         name = "write_tab",
-        description = "Write text into a query or script tab: replace everything, insert before a line, or replace a line range. Defaults to your own tab when you run in a Blanco terminal pane, else the active tab. Does not run anything."
+        description = "Write text into a query or script tab: replace everything, insert before a line, or replace a line range. Needs the `tab`. Does not run anything."
     )]
     async fn write_tab(
         &self,
         Parameters(params): Parameters<WriteTabParams>,
         request: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
+        let tab = match Self::named_tab(params.tab, &request) {
+            Ok(tab) => tab,
+            Err(error) => return tool_error(error),
+        };
         match self
             .bridge_request(
                 |reply| McpRequest::WriteTab {
-                    tab: default_to_agent_tab(params.tab, &request),
+                    tab,
                     edit: TabEdit {
                         operation: params.operation,
                         content: params.content,
@@ -596,16 +581,14 @@ impl BlancoMcpServer {
 
     #[tool(
         name = "create_query_tab",
-        description = "Open a new query tab on a connection, optionally with initial text and a title, and make it active. Refused for an agent running in a tab's terminal pane, which would be hidden by the new tab."
+        description = "Open a new query tab on a connection, optionally with initial text and a title, behind the tab the user is in. Needs a `connection_id`, or a `tab` whose connection to use."
     )]
     async fn create_query_tab(
         &self,
         Parameters(params): Parameters<CreateQueryTabParams>,
         request: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        if let Some(agent_tab) = agent_tab(&request) {
-            return tool_error(leaves_agent_tab(agent_tab));
-        }
+        let terminal = agent_terminal(&request);
         let connection = match self
             .resolve_connection(params.connection_id, params.database, params.tab, &request)
             .await
@@ -617,6 +600,7 @@ impl BlancoMcpServer {
         match self
             .bridge_request(
                 |reply| McpRequest::CreateQueryTab {
+                    terminal,
                     context,
                     content: params.content,
                     title: params.title,
@@ -633,19 +617,17 @@ impl BlancoMcpServer {
 
     #[tool(
         name = "set_active_tab",
-        description = "Bring a tab to the front by index or id. An agent running in a tab's terminal pane may only bring its own tab forward."
+        description = "Bring a tab to the front by index or id."
     )]
     async fn set_active_tab(
         &self,
         Parameters(params): Parameters<TabParams>,
         request: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let tab = default_to_agent_tab(params.tab, &request);
-        if let Some(agent_tab) = agent_tab(&request)
-            && tab.id != Some(agent_tab)
-        {
-            return tool_error(leaves_agent_tab(agent_tab));
-        }
+        let tab = match Self::named_tab(params.tab, &request) {
+            Ok(tab) => tab,
+            Err(error) => return tool_error(error),
+        };
         match self
             .bridge_request(
                 |reply| McpRequest::SetActiveTab { tab, reply },
@@ -660,14 +642,17 @@ impl BlancoMcpServer {
 
     #[tool(
         name = "run_tab",
-        description = "Run a query tab like its Run button (statement at the cursor, or the selection), so the results show up in Blanco. Returns the final result set (up to 100 rows). Statements that modify data follow the same rules as run_sql, see the `writes` field of `list_connections`. Defaults to your own tab when you run in a Blanco terminal pane, else the active tab."
+        description = "Run a query tab like its Run button (statement at the cursor, or the selection), so the results show up in Blanco, without bringing the tab to the front. Returns the final result set (up to 100 rows). Statements that modify data follow the same rules as run_sql, see the `writes` field of `list_connections`. Needs the `tab`."
     )]
     async fn run_tab(
         &self,
         Parameters(params): Parameters<TabParams>,
         request: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let tab = default_to_agent_tab(params.tab, &request);
+        let tab = match Self::named_tab(params.tab, &request) {
+            Ok(tab) => tab,
+            Err(error) => return tool_error(error),
+        };
         let run = match self
             .bridge_request(
                 |reply| McpRequest::PrepareRunTab { tab, reply },
@@ -678,12 +663,6 @@ impl BlancoMcpServer {
             Ok(run) => run,
             Err(error) => return tool_error(error),
         };
-        // Running a tab brings it to the front.
-        if let Some(agent_tab) = agent_tab(&request)
-            && run.tab_id != agent_tab
-        {
-            return tool_error(leaves_agent_tab(agent_tab));
-        }
         let connection = match self
             .resolve_connection(
                 Some(run.connection_id),
@@ -710,7 +689,7 @@ impl BlancoMcpServer {
 
     #[tool(
         name = "run_sql",
-        description = "Run a SQL statement (or Redis command) and return the result set as JSON. Uses the connection of your own tab (in a Blanco terminal pane) or the active tab unless connection_id is given. Reads run at once and get a row limit appended when they have none. Whether a statement that modifies data asks the user first is reported by the connection's `writes` field in `list_connections`; DROP and TRUNCATE always ask."
+        description = "Run a SQL statement (or Redis command) and return the result set as JSON. Needs a `tab`, whose connection and database it uses, or a `connection_id`. Reads run at once and get a row limit appended when they have none. Whether a statement that modifies data asks the user first is reported by the connection's `writes` field in `list_connections`; DROP and TRUNCATE always ask."
     )]
     async fn run_sql(
         &self,

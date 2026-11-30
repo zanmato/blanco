@@ -304,8 +304,8 @@ settings:
       en: "Error: %{message}"
       sv: "Fel: %{message}"
     workspace:
-      en: "Agent workspace: %{path} (a tab's terminal pane opens there; start claude, opencode or codex and .mcp.json / opencode.json point them at this server)"
-      sv: "Agentens arbetsyta: %{path} (en fliks terminalpanel öppnas där. Starta claude, opencode eller codex så pekar .mcp.json och opencode.json dem mot den här servern)"
+      en: "Agent workspace: %{path} (terminals open there; start claude, opencode or codex and .mcp.json / opencode.json point them at this server)"
+      sv: "Agentens arbetsyta: %{path} (terminaler öppnas där. Starta claude, opencode eller codex så pekar .mcp.json och opencode.json dem mot den här servern)"
     copy_url:
       en: "Copy URL"
       sv: "Kopiera URL"
