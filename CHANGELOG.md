@@ -87,6 +87,10 @@ All notable changes to this project will be documented in this file.
 
 ### Fixes
 
+- On MySQL and MariaDB, a statement inside an executable comment (`/*! ... */`
+  or `/*M! ... */`) passed for a read, and so ran unconfirmed and on read only
+  connections. Such comments now count as writes unless they hold only
+  modifiers of a SELECT, such as `SQL_NO_CACHE`
 - A `WITH` query calling `replace(...)`, `truncate(...)` or MySQL's
   `insert(...)` was taken for a write, and so confirmed or refused
 - A write, Explain Analyze, commit or parameter form confirmed after an agent

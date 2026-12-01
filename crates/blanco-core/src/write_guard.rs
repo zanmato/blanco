@@ -54,6 +54,22 @@ const SQL_WRITE_KEYWORDS: &[&str] = &[
 /// action's `INSERT (...)`, where `MERGE` itself already counts.
 const SQL_WRITE_KEYWORDS_AND_FUNCTIONS: &[&str] = &["INSERT", "REPLACE", "TRUNCATE"];
 
+/// Words an executable comment may hold and still read: modifiers of a SELECT,
+/// which neither start a statement nor write.
+const EXECUTABLE_COMMENT_READ_WORDS: &[&str] = &[
+    "SQL_NO_CACHE",
+    "SQL_CACHE",
+    "SQL_CALC_FOUND_ROWS",
+    "SQL_SMALL_RESULT",
+    "SQL_BIG_RESULT",
+    "SQL_BUFFER_RESULT",
+    "HIGH_PRIORITY",
+    "STRAIGHT_JOIN",
+];
+
+/// The kind of write a statement with an unrecognised executable comment is.
+const EXECUTABLE_COMMENT_KIND: &str = "/*! ... */";
+
 /// Redis commands that only read. Everything else (SET, DEL, HSET, FLUSHALL,
 /// CONFIG SET, EVAL, ...) counts as a write.
 const REDIS_READ_COMMANDS: &[&str] = &[
@@ -180,10 +196,45 @@ const REDIS_WRITE_SUBCOMMANDS: &[(&str, &str)] = &[
 
 pub fn classify(driver: DatabaseType, text: &str) -> StatementAccess {
     if driver.dialect().supports_sql() {
-        classify_sql(text)
+        if runs_unrecognised_comment(driver, text) {
+            StatementAccess::Write
+        } else {
+            classify_sql(text)
+        }
     } else {
         classify_redis(text)
     }
+}
+
+/// Whether `text` holds an executable comment that may do anything. Its code
+/// cannot be read as part of the statement around it, since a version decides
+/// whether the server runs it: in `/*!999999 SELECT */ DELETE FROM t` the
+/// SELECT is skipped and the DELETE runs.
+pub fn runs_unrecognised_comment(driver: DatabaseType, text: &str) -> bool {
+    if !driver.dialect().runs_executable_comments() {
+        return false;
+    }
+    let mut found = false;
+    scan_with_comments(
+        text,
+        |_, _| {},
+        |comment| found |= !executable_comment_reads(comment),
+    );
+    found
+}
+
+/// Whether the block comment with this text between its delimiters is an
+/// ordinary one or holds only known modifiers of a read.
+fn executable_comment_reads(comment: &str) -> bool {
+    let Some(code) = comment
+        .strip_prefix('!')
+        .or_else(|| comment.strip_prefix("M!"))
+    else {
+        return true;
+    };
+    code.trim_start_matches(|c: char| c.is_ascii_digit())
+        .split_whitespace()
+        .all(|word| EXECUTABLE_COMMENT_READ_WORDS.contains(&word.to_ascii_uppercase().as_str()))
 }
 
 /// Classify a SQL script: the result is `Write` if any statement in it writes.
@@ -210,9 +261,10 @@ pub fn classify_redis(text: &str) -> StatementAccess {
 /// The distinct kinds of write in `text`, in order of appearance: the leading
 /// keyword of each writing SQL statement (`INSERT`, `CREATE`, `DO`, ...), the
 /// write keyword inside a data-modifying CTE, or the Redis command (`SET`,
-/// `CONFIG SET`). Empty when `text` only reads.
+/// `CONFIG SET`). An executable comment that is not known to read comes last,
+/// as `/*! ... */`. Empty when `text` only reads.
 pub fn write_kinds(driver: DatabaseType, text: &str) -> Vec<String> {
-    let kinds: Vec<String> = if driver.dialect().supports_sql() {
+    let mut kinds: Vec<String> = if driver.dialect().supports_sql() {
         executed_statements(text)
             .iter()
             .filter_map(|statement| sql_write_kind(statement))
@@ -220,6 +272,9 @@ pub fn write_kinds(driver: DatabaseType, text: &str) -> Vec<String> {
     } else {
         text.lines().filter_map(redis_write_kind).collect()
     };
+    if runs_unrecognised_comment(driver, text) {
+        kinds.push(EXECUTABLE_COMMENT_KIND.to_string());
+    }
     let mut distinct = Vec::with_capacity(kinds.len());
     for kind in kinds {
         if !distinct.contains(&kind) {
@@ -373,7 +428,17 @@ fn keywords(statement: &str) -> Vec<Word> {
 /// a string literal, quoted identifier, comment or dollar quoted body. Quoted
 /// regions are reported with `inside == true` (delimiters included); comments
 /// are replaced by a single space.
-fn scan(sql: &str, mut visit: impl FnMut(char, bool)) {
+fn scan(sql: &str, visit: impl FnMut(char, bool)) {
+    scan_with_comments(sql, visit, |_| {});
+}
+
+/// `scan`, also reporting the text between the delimiters of each block
+/// comment.
+fn scan_with_comments(
+    sql: &str,
+    mut visit: impl FnMut(char, bool),
+    mut block_comment: impl FnMut(&str),
+) {
     let mut chars = sql.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
@@ -395,13 +460,17 @@ fn scan(sql: &str, mut visit: impl FnMut(char, bool)) {
             }
             '/' if chars.peek() == Some(&'*') => {
                 chars.next();
+                let mut comment = String::new();
                 let mut previous = ' ';
                 for inner in chars.by_ref() {
                     if previous == '*' && inner == '/' {
+                        comment.pop();
                         break;
                     }
+                    comment.push(inner);
                     previous = inner;
                 }
+                block_comment(&comment);
                 visit(' ', false);
             }
             '$' => {
@@ -590,6 +659,58 @@ mod tests {
         ] {
             assert_eq!(write_kinds(DatabaseType::PostgreSQL, sql), [kind], "{sql}");
         }
+    }
+
+    #[test]
+    fn executable_comments_are_writes_unless_known_to_read() {
+        for sql in [
+            "/*! DELETE FROM t */",
+            "/*!50000 DELETE FROM t */",
+            "/*M! DELETE FROM t */",
+            "/*M!100100 DELETE FROM t */",
+            "/*!999999 SELECT */ DELETE FROM t",
+            "/*!999999 EXPLAIN */ DELETE FROM t",
+            "/*!DELETE /* note */ FROM t */",
+            "/*! DELETE FROM t",
+            "SELECT 1 /*! INTO OUTFILE '/tmp/x' */",
+            "SELECT 1 /*!; DELETE FROM t */",
+            "EXPLAIN /*! ANALYZE */ DELETE FROM t",
+            "SELECT /*!50000 SQL_NO_CACHE */ 1 /*! INTO OUTFILE '/tmp/x' */",
+            "WITH a AS (SELECT 1) INSERT /*! INTO t */ (x) SELECT 1",
+            "WITH a AS (SELECT 1) REPLACE /*!50000 t */ (x) SELECT 1",
+        ] {
+            assert_eq!(
+                classify(DatabaseType::MySQL, sql),
+                StatementAccess::Write,
+                "{sql}"
+            );
+            assert!(
+                write_kinds(DatabaseType::MySQL, sql).contains(&EXECUTABLE_COMMENT_KIND.into()),
+                "{sql}"
+            );
+        }
+        for sql in [
+            "SELECT /*!40001 SQL_NO_CACHE */ * FROM t",
+            "SELECT /*! STRAIGHT_JOIN */ /*!40001 sql_no_cache */ * FROM t",
+            "SELECT /*+ MAX_EXECUTION_TIME(1000) */ 1",
+            "SELECT /* ! DELETE */ 1",
+            "SELECT /*m! DELETE */ 1",
+            "SELECT '/*! DELETE FROM t */'",
+            "SELECT 1 -- /*! DELETE FROM t */",
+            "/* see /*! DELETE */ SELECT 1",
+        ] {
+            assert_eq!(
+                classify(DatabaseType::MySQL, sql),
+                StatementAccess::Read,
+                "{sql}"
+            );
+            assert!(write_kinds(DatabaseType::MySQL, sql).is_empty(), "{sql}");
+        }
+        assert_eq!(
+            classify(DatabaseType::PostgreSQL, "SELECT 1 /*! DELETE FROM t */"),
+            StatementAccess::Read,
+            "a plain comment elsewhere"
+        );
     }
 
     #[test]

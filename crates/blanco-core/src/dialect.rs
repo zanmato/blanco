@@ -195,6 +195,21 @@ impl Dialect {
         }
     }
 
+    /// Whether the server runs what a `/*! ... */` comment holds (MariaDB also
+    /// `/*M! ... */`), unless a version in it says otherwise.
+    pub fn runs_executable_comments(&self) -> bool {
+        match self.0 {
+            DatabaseType::MySQL => true,
+            DatabaseType::SQLite
+            | DatabaseType::DuckDb
+            | DatabaseType::PostgreSQL
+            | DatabaseType::CockroachDb
+            | DatabaseType::ClickHouse
+            | DatabaseType::MsSql
+            | DatabaseType::Redis => false,
+        }
+    }
+
     /// Whether this backend speaks SQL. When false, the editor disables
     /// SQL-only machinery (tree-sitter parsing, EXPLAIN, format/lint, bind
     /// parameter detection, DDL cache invalidation) and treats the editor

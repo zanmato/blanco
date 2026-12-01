@@ -359,7 +359,10 @@ impl BlancoMcpServer {
             ));
         }
         let kinds = blanco_core::write_guard::write_kinds(connection.config.db_type, sql);
-        let destructive = contains_destructive_ddl(connection.config.db_type.sql_grammar(), sql);
+        // The grammar skips comments, so what an executable one runs is
+        // unknown and an approval of one must not cover the next.
+        let destructive = contains_destructive_ddl(connection.config.db_type.sql_grammar(), sql)
+            || blanco_core::write_guard::runs_unrecognised_comment(connection.config.db_type, sql);
         let is_prod = connection.is_prod();
         let in_session = is_session_request(request);
         let remembered = in_session && self.session_grants.covers(connection.config.id, &kinds);
