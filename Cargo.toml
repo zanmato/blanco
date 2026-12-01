@@ -25,7 +25,7 @@ members = [
 
 [workspace.package]
 edition = "2024"
-version = "0.1.6"
+version = "0.1.7"
 publish = false
 
 [workspace.dependencies]
@@ -59,7 +59,9 @@ gpui-component = { git = "https://github.com/zanmato/gpui-component", branch = "
     "tree-sitter-javascript",
 ] }
 
-gpui-base = { git = "https://github.com/zanmato/gpui-component", branch = "blanco", features = ["gpui-fast"] }
+gpui-base = { git = "https://github.com/zanmato/gpui-component", branch = "blanco", features = [
+    "gpui-fast",
+] }
 
 # LSP dependencies (needed by gpui-component)
 lsp-types = { version = "0.97.0", features = ["proposed"] }
