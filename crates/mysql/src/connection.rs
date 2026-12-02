@@ -138,7 +138,10 @@ impl MysqlConnection {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!(t!("mysql.no_database")))?;
         let pool = self.get_or_create_pool(database).await?;
-        let rows = sqlx::query(query).bind(database).fetch_all(&pool).await?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(query))
+            .bind(database)
+            .fetch_all(&pool)
+            .await?;
         Ok(rows
             .iter()
             .filter_map(|row| row.try_get::<String, _>(0).ok())

@@ -77,9 +77,11 @@ mod tests {
         // A fresh database tests absence even when the server's usual database
         // has the extension, without dropping anything other tests may use.
         let database = format!("blanco_hypertables_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(&format!("CREATE DATABASE {database} TEMPLATE template0"))
-            .execute(&pool)
-            .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE DATABASE {database} TEMPLATE template0"
+        )))
+        .execute(&pool)
+        .await?;
         let result: Result<(), Box<dyn std::error::Error>> = async {
             let mut url = url::Url::parse(&connection_string)?;
             url.set_path(&format!("/{database}"));
@@ -119,9 +121,11 @@ mod tests {
             Ok(())
         }
         .await;
-        let cleanup = sqlx::query(&format!("DROP DATABASE {database} WITH (FORCE)"))
-            .execute(&pool)
-            .await;
+        let cleanup = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE {database} WITH (FORCE)"
+        )))
+        .execute(&pool)
+        .await;
         result?;
         cleanup?;
         Ok(())
@@ -151,7 +155,9 @@ mod tests {
         ];
         let result: Result<(), Box<dyn std::error::Error>> = async {
             for statement in &created {
-                sqlx::query(statement).execute(&pool).await?;
+                sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
+                    .execute(&pool)
+                    .await?;
             }
             let mut connection =
                 crate::PostgresConnection::from_connection_string(&connection_string)?;
@@ -190,7 +196,10 @@ mod tests {
                 format!("ALTER DATABASE {database} IS_TEMPLATE false"),
                 format!("DROP DATABASE IF EXISTS {database}"),
             ] {
-                if let Err(error) = sqlx::query(&statement).execute(&pool).await {
+                if let Err(error) = sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
+                    .execute(&pool)
+                    .await
+                {
                     cleanup = Err(error);
                 }
             }
@@ -901,7 +910,9 @@ mod tests {
             &domain_ddl,
             "DROP SCHEMA blanco_types_test CASCADE",
         ] {
-            sqlx::query(statement).execute(&pool).await?;
+            sqlx::query(sqlx::AssertSqlSafe(statement))
+                .execute(&pool)
+                .await?;
         }
         Ok(())
     }

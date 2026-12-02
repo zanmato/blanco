@@ -269,9 +269,11 @@ async fn migrate_unversioned_to_v1(pool: &SqlitePool) -> Result<(), sqlx::Error>
         for column in *columns {
             let name = column.split_whitespace().next().unwrap_or_default();
             if !existing.iter().any(|existing| existing == name) {
-                sqlx::query(&format!("ALTER TABLE {table} ADD COLUMN {column}"))
-                    .execute(pool)
-                    .await?;
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "ALTER TABLE {table} ADD COLUMN {column}"
+                )))
+                .execute(pool)
+                .await?;
             }
         }
     }
@@ -438,7 +440,7 @@ async fn migrate_v14_to_v15(pool: &SqlitePool) -> Result<(), sqlx::Error> {
 
 async fn existing_columns(pool: &SqlitePool, table: &str) -> Result<Vec<String>, sqlx::Error> {
     use sqlx::Row as _;
-    let rows = sqlx::query(&format!("PRAGMA table_info({table})"))
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!("PRAGMA table_info({table})")))
         .fetch_all(pool)
         .await?;
     Ok(rows
@@ -454,9 +456,11 @@ async fn user_version(pool: &SqlitePool) -> Result<i64, sqlx::Error> {
 }
 
 async fn set_user_version(pool: &SqlitePool, version: i64) -> Result<(), sqlx::Error> {
-    sqlx::query(&format!("PRAGMA user_version = {version}"))
-        .execute(pool)
-        .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "PRAGMA user_version = {version}"
+    )))
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -486,7 +490,7 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
 
     if version == 0 && !has_tables(pool).await? {
         for statement in BASELINE {
-            sqlx::query(statement).execute(pool).await?;
+            sqlx::query(*statement).execute(pool).await?;
         }
         set_user_version(pool, SCHEMA_VERSION).await?;
         return Ok(());

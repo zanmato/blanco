@@ -281,7 +281,9 @@ impl AppDatabase {
                 select_column("ssh_password"),
                 select_column("ssh_private_key_password")
             );
-            let rows = sqlx::query(&query).fetch_all(&pool).await?;
+            let rows = sqlx::query(sqlx::AssertSqlSafe(query.as_str()))
+                .fetch_all(&pool)
+                .await?;
             Ok(rows
                 .into_iter()
                 .map(|row| LegacyConnectionCredentials {
@@ -310,9 +312,11 @@ impl AppDatabase {
                 .await?;
             for column in ["password", "ssh_password", "ssh_private_key_password"] {
                 if columns.contains(column) {
-                    sqlx::query(&format!("ALTER TABLE connections DROP COLUMN {column}"))
-                        .execute(&mut *transaction)
-                        .await?;
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "ALTER TABLE connections DROP COLUMN {column}"
+                    )))
+                    .execute(&mut *transaction)
+                    .await?;
                 }
             }
             transaction.commit().await

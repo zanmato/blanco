@@ -188,7 +188,7 @@ macro_rules! run_sqlx_transaction {
                 let mut outcome = $crate::BatchOutcome::default();
                 let mut failed: Option<sqlx::Error> = None;
                 for operation in operations {
-                    let mut query = sqlx::query(&operation.sql);
+                    let mut query = sqlx::query(sqlx::AssertSqlSafe(operation.sql.as_str()));
                     for parameter in &operation.parameters {
                         query = match parameter {
                             Some(value) => query.bind(value.clone()),

@@ -85,7 +85,9 @@ impl Connection for SqliteConnection {
             .pool
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!(t!("sqlite.not_connected")))?;
-        let description = pool.describe(query).await?;
+        let description = pool
+            .describe(sqlx::SqlSafeStr::into_sql_str(sqlx::AssertSqlSafe(query)))
+            .await?;
         let (columns, column_types) = description
             .columns()
             .iter()
@@ -110,7 +112,7 @@ impl Connection for SqliteConnection {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!(t!("sqlite.not_connected")))?;
 
-        let mut q = sqlx::query(query);
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(query));
         for param in parameters {
             q = match param {
                 Some(value) => q.bind(value),
@@ -417,7 +419,7 @@ impl Connection for SqliteConnection {
             .ok_or_else(|| anyhow::anyhow!(t!("sqlite.not_established")))?;
 
         // Use sqlx::query().fetch() for true streaming
-        let rows_stream = sqlx::query(query).fetch(pool);
+        let rows_stream = sqlx::query(sqlx::AssertSqlSafe(query)).fetch(pool);
 
         // We need to collect all rows first to get column information since sqlx streams
         // don't allow us to peek at the first row without consuming it

@@ -27,9 +27,9 @@ impl PostgresConnection {
 
         // Use raw_sql for queries without parameters, otherwise use query with bindings
         let mut results = if parameters.is_empty() {
-            sqlx::raw_sql(sql_template).fetch_many(&mut *connection)
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql_template)).fetch_many(&mut *connection)
         } else {
-            let mut query = sqlx::query(sql_template);
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql_template));
             for param in parameters {
                 query = match param {
                     QueryParam::String(s) => query.bind(s.as_str()),
@@ -151,7 +151,7 @@ impl PostgresConnection {
             // count as execution.
             let mut connection = pool.acquire().await?;
             let mut timer = StatementTimer::start();
-            let mut results = sqlx::raw_sql(sql).fetch_many(&mut *connection);
+            let mut results = sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).fetch_many(&mut *connection);
             while let Some(result) = results.next().await {
                 match result? {
                     Either::Left(execution_result) => {

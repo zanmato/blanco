@@ -135,14 +135,14 @@ impl Connection for MysqlConnection {
         // Build query: use raw_sql for no parameters, otherwise bind parameters
         let sql_query = match parameters {
             Some(params) if !params.is_empty() => {
-                let mut q = sqlx::query(query);
+                let mut q = sqlx::query(sqlx::AssertSqlSafe(query));
                 for param in params {
                     q = q.bind(param);
                 }
                 #[allow(deprecated)]
                 q.fetch_many(&mut *connection)
             }
-            _ => sqlx::raw_sql(query).fetch_many(&mut *connection),
+            _ => sqlx::raw_sql(sqlx::AssertSqlSafe(query)).fetch_many(&mut *connection),
         };
 
         // Use fetch_many to handle both row-returning and row-affecting queries
@@ -232,7 +232,7 @@ impl Connection for MysqlConnection {
         // count as execution.
         let mut connection = pool.acquire().await.map_err(blanco_core::tag_sqlx)?;
         let mut timer = StatementTimer::start();
-        let mut results = sqlx::raw_sql(query).fetch_many(&mut *connection);
+        let mut results = sqlx::raw_sql(sqlx::AssertSqlSafe(query)).fetch_many(&mut *connection);
 
         let mut out: Vec<QueryResult> = Vec::new();
         let mut current: Option<MysqlStmtAcc> = None;
@@ -268,7 +268,10 @@ impl Connection for MysqlConnection {
             .or(self.initial_database.as_deref())
             .ok_or_else(|| anyhow::anyhow!(t!("mysql.no_database")))?;
         let pool = self.get_or_create_pool(database).await?;
-        let description = pool.describe(query).await.map_err(blanco_core::tag_sqlx)?;
+        let description = pool
+            .describe(sqlx::SqlSafeStr::into_sql_str(sqlx::AssertSqlSafe(query)))
+            .await
+            .map_err(blanco_core::tag_sqlx)?;
         let (columns, column_types) = description
             .columns()
             .iter()
@@ -293,7 +296,7 @@ impl Connection for MysqlConnection {
             .ok_or_else(|| anyhow::anyhow!(t!("mysql.no_database")))?;
         let pool = self.get_or_create_pool(database).await?;
 
-        let mut q = sqlx::query(query);
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(query));
         for param in parameters {
             q = match param {
                 Some(value) => q.bind(value.clone()),
@@ -341,7 +344,7 @@ impl Connection for MysqlConnection {
         // Use `sqlx::query().fetch()` to consume the result set row-by-row,
         // mirroring the PostgreSQL driver, rather than the trait default which
         // routes through `execute_query` and builds a full `QueryResult` first.
-        let mut stream = sqlx::query(query).fetch(&pool);
+        let mut stream = sqlx::query(sqlx::AssertSqlSafe(query)).fetch(&pool);
         let mut columns: Vec<String> = Vec::new();
         let mut column_types: Vec<ColumnType> = Vec::new();
         let mut raw_column_types: Vec<String> = Vec::new();
@@ -689,7 +692,7 @@ impl Connection for MysqlConnection {
             ObjectKind::Domain => anyhow::bail!(t!("mysql.no_domains")),
             ObjectKind::Sequence => anyhow::bail!(t!("mysql.no_sequences")),
         };
-        let row = sqlx::query(&stmt)
+        let row = sqlx::query(sqlx::AssertSqlSafe(stmt.as_str()))
             .fetch_one(&pool)
             .await
             .map_err(|e| anyhow::anyhow!(t!("mysql.show_create_failed", error = e)))?;
@@ -810,7 +813,7 @@ impl Connection for MysqlConnection {
         // SHOW CREATE TABLE returns ('Table', 'Create Table'); the full DDL
         // including indexes and constraints is in the second column (index 1).
         let stmt = format!("SHOW CREATE TABLE `{}`.`{}`", database, table_name);
-        let row = sqlx::query(&stmt)
+        let row = sqlx::query(sqlx::AssertSqlSafe(stmt.as_str()))
             .fetch_one(&pool)
             .await
             .map_err(|e| anyhow::anyhow!(t!("mysql.show_create_table_failed", error = e)))?;
@@ -1228,7 +1231,9 @@ impl Connection for MysqlConnection {
             ORDER BY wanted.position, wanted.table_name, c.ORDINAL_POSITION"
         );
 
-        let mut statement = sqlx::query(&query).bind(column_schema).bind(database);
+        let mut statement = sqlx::query(sqlx::AssertSqlSafe(query.as_str()))
+            .bind(column_schema)
+            .bind(database);
         for (position, (referenced_schema, table)) in (1i64..).zip(referenced) {
             statement = statement
                 .bind(position)

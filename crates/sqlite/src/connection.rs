@@ -118,14 +118,14 @@ impl SqliteConnection {
         // Build query: use raw_sql for no parameters, otherwise bind parameters
         let sql_query = match parameters {
             Some(params) if !params.is_empty() => {
-                let mut q = sqlx::query(query);
+                let mut q = sqlx::query(sqlx::AssertSqlSafe(query));
                 for param in params {
                     q = q.bind(param);
                 }
                 #[allow(deprecated)]
                 q.fetch_many(&mut *connection)
             }
-            _ => sqlx::raw_sql(query).fetch_many(&mut *connection),
+            _ => sqlx::raw_sql(sqlx::AssertSqlSafe(query)).fetch_many(&mut *connection),
         };
 
         // Use fetch_many to handle both row-returning and row-affecting queries
@@ -208,7 +208,7 @@ impl SqliteConnection {
         let mut connection = pool.acquire().await?;
         let mut timer = StatementTimer::start();
 
-        let mut results = sqlx::raw_sql(query).fetch_many(&mut *connection);
+        let mut results = sqlx::raw_sql(sqlx::AssertSqlSafe(query)).fetch_many(&mut *connection);
 
         let mut out: Vec<QueryResult> = Vec::new();
         let mut current: Option<SqliteStatementAcc> = None;

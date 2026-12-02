@@ -162,12 +162,15 @@ impl Connection for PostgresConnection {
             .get_or_create_pool(database_name)
             .await
             .with_context(|| t!("postgres.pool_failed", database = database_name))?;
-        let description = pool.describe(query).await.map_err(|e| {
-            blanco_core::tag_sqlx(e).context(t!(
-                "postgres.describe_failed",
-                backend = self.backend_name()
-            ))
-        })?;
+        let description = pool
+            .describe(sqlx::SqlSafeStr::into_sql_str(sqlx::AssertSqlSafe(query)))
+            .await
+            .map_err(|e| {
+                blanco_core::tag_sqlx(e).context(t!(
+                    "postgres.describe_failed",
+                    backend = self.backend_name()
+                ))
+            })?;
         let (columns, column_types) = description
             .columns()
             .iter()
@@ -193,7 +196,7 @@ impl Connection for PostgresConnection {
             .await
             .with_context(|| t!("postgres.pool_failed", database = database_name))?;
 
-        let mut q = sqlx::query(query);
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(query));
         for param in parameters {
             q = match param {
                 Some(value) => q.bind(value.clone()),
@@ -1161,7 +1164,7 @@ impl Connection for PostgresConnection {
         })?;
 
         // Use sqlx::query().fetch() for true streaming
-        let rows_stream = sqlx::query(query).fetch(&pool);
+        let rows_stream = sqlx::query(sqlx::AssertSqlSafe(query)).fetch(&pool);
 
         // We need to collect all rows first to get column information since sqlx streams
         // don't allow us to peek at the first row without consuming it
