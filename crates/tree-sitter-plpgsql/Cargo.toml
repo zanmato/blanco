@@ -1,0 +1,21 @@
+[package]
+name = "tree-sitter-plpgsql"
+version = "0.1.0"
+description = "Tree-sitter highlighting for PL/pgSQL and embedded PostgreSQL statements"
+edition.workspace = true
+publish.workspace = true
+license = "Apache-2.0"
+build = "bindings/rust/build.rs"
+
+[lib]
+path = "bindings/rust/lib.rs"
+
+[dependencies]
+tree-sitter-language = "0.1"
+
+[build-dependencies]
+cc = "1.1.22"
+brotli = "7"
+
+[lints]
+workspace = true

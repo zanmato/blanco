@@ -126,3 +126,94 @@ pub fn install_panic_hook() {
         previous(info);
     }));
 }
+
+const POSTGRES_NOTICE_TARGET: &str = "sqlx::postgres::notice";
+
+pub fn postgres_notices() -> impl tracing_subscriber::Layer<tracing_subscriber::Registry> {
+    use tracing_subscriber::{Layer, filter::Targets};
+
+    PostgresNotices
+        .with_filter(Targets::new().with_target(POSTGRES_NOTICE_TARGET, tracing::Level::TRACE))
+}
+
+struct PostgresNotices;
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for PostgresNotices {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        use database::query_notices::QueryNotices;
+        use tracing::{Level, field};
+
+        let Some(notices) = QueryNotices::current() else {
+            return;
+        };
+
+        // SQLx maps both PostgreSQL INFO and LOG to TRACE.
+        let severity = match *event.metadata().level() {
+            Level::ERROR => "ERROR",
+            Level::WARN => "WARNING",
+            Level::INFO => "NOTICE",
+            Level::DEBUG => "DEBUG",
+            Level::TRACE => "PostgreSQL",
+        };
+
+        struct Message<'a>(&'a QueryNotices, &'a str);
+        impl field::Visit for Message<'_> {
+            fn record_str(&mut self, field: &field::Field, value: &str) {
+                if field.name() == "message" {
+                    self.0.record(self.1, value);
+                }
+            }
+
+            fn record_debug(&mut self, field: &field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0.record(self.1, &format!("{value:?}"));
+                }
+            }
+        }
+
+        event.record(&mut Message(&notices, severity));
+    }
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+    use database::query_notices::QueryNotices;
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::{EnvFilter, Layer, layer::SubscriberExt};
+
+    #[tokio::test]
+    async fn notices_are_scoped_to_the_run_even_with_default_log_filter() {
+        let subscriber = tracing_subscriber::registry()
+            .with(postgres_notices())
+            .with(tracing_subscriber::fmt::layer().with_filter(EnvFilter::new("blanco=info,warn")));
+
+        async {
+            let first = QueryNotices::default();
+            let second = QueryNotices::default();
+            let (result, ()) = tokio::join!(
+                first.capture(async {
+                    tracing::info!(target: POSTGRES_NOTICE_TARGET, message = "first notice");
+                    tokio::task::yield_now().await;
+                    tracing::trace!(target: POSTGRES_NOTICE_TARGET, message = "first info");
+                    Err::<(), _>("query failed")
+                }),
+                second.capture(async {
+                    tracing::warn!(target: POSTGRES_NOTICE_TARGET, message = "second warning");
+                    tracing::info!(target: "unrelated", message = "not a notice");
+                }),
+            );
+
+            tracing::info!(target: POSTGRES_NOTICE_TARGET, message = "outside either run");
+
+            assert!(result.is_err());
+            assert_eq!(
+                first.drain(),
+                ["NOTICE: first notice", "PostgreSQL: first info"]
+            );
+            assert_eq!(second.drain(), ["WARNING: second warning"]);
+        }
+        .with_subscriber(subscriber)
+        .await;
+    }
+}

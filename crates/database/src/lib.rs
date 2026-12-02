@@ -11,6 +11,7 @@ rust_i18n::i18n!("locales", fallback = "en");
 mod connection_config;
 mod factories;
 mod pgpass;
+pub mod query_notices;
 mod secret_prompt;
 mod service;
 pub mod ssh_config;

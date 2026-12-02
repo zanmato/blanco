@@ -1,0 +1,17 @@
+{
+  "grammars": [
+    {
+      "name": "plpgsql",
+      "camelcase": "PlPgSql",
+      "scope": "source.plpgsql",
+      "path": ".",
+      "injection-regex": "^plpgsql$"
+    }
+  ],
+  "metadata": {
+    "version": "0.1.0",
+    "license": "Apache-2.0",
+    "description": "Tolerant PL/pgSQL highlighting for Blanco"
+  },
+  "bindings": { "rust": true }
+}

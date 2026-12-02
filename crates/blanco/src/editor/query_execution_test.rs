@@ -969,3 +969,80 @@ async fn test_toggle_focus_moves_between_editor_and_result_grid(cx: &mut TestApp
         "with the results hidden the editor keeps focus"
     );
 }
+
+#[gpui::test]
+async fn postgres_raise_messages_reach_the_tab_sql_log(cx: &mut TestAppContext) {
+    use blanco_core::ConnectionContext;
+    use database::DatabaseType;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    const CONFIG_ID: i64 = 9503;
+    let port = std::env::var("BLANCO_TEST_POSTGRES_PORT").map_or(5488, |port| {
+        port.parse().expect("valid PostgreSQL test port")
+    });
+    let harness = TestHarness::new(cx);
+    let mut cx = VisualTestContext::from_window(harness.window_handle.into(), cx);
+    let Some(_server) = crate::test_harness::LiveServer::connect(
+        (DatabaseType::PostgreSQL, port),
+        CONFIG_ID,
+        "SELECT 1",
+        &mut cx,
+    ) else {
+        return;
+    };
+
+    // GPUI's test dispatcher runs the query's background task on this thread,
+    // and TokioConnection carries this thread's subscriber into the Tokio task
+    // where the driver logs, so the capture stays within this test.
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::registry().with(crate::logging::postgres_notices()),
+    );
+
+    harness
+        .editor_panel
+        .update_in(&mut cx, |panel, window, cx| {
+            panel.create_and_add_tab_with_connection(
+                window,
+                crate::editor::TabCreationParams {
+                    title: "Notices".into(),
+                    content: None,
+                    db_id: None,
+                    last_run_at: None,
+                    context: ConnectionContext {
+                        connection_id: CONFIG_ID,
+                        db_type: DatabaseType::PostgreSQL,
+                        connection_name: "PostgreSQL notices".into(),
+                        database_name: "blanco".into(),
+                        schema_name: None,
+                        environment_type: None,
+                    },
+                },
+                cx,
+            );
+        });
+    set_editor_text(
+        &harness,
+        "DO $body$ BEGIN RAISE NOTICE 'notice %', 42; RAISE INFO 'info %', 43; \
+         RAISE WARNING 'warning %', 44; RAISE EXCEPTION 'failure %', 45; END $body$;",
+        &mut cx,
+    );
+    run_query(&harness, &mut cx);
+    wait_for_query(&harness, &mut cx).await;
+
+    let log = harness.editor_panel.read_with(&cx, |panel, cx| {
+        panel
+            .active_query_tab()
+            .unwrap()
+            .sql_view
+            .read(cx)
+            .all_text()
+    });
+    for message in [
+        "-- NOTICE: notice 42",
+        "-- PostgreSQL: info 43",
+        "-- WARNING: warning 44",
+        "failure 45",
+    ] {
+        assert!(log.contains(message), "missing {message} in SQL Log: {log}");
+    }
+}

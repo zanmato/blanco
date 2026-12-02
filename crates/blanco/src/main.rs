@@ -72,13 +72,19 @@ fn main() {
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("blanco=info,warn"));
     let log_file = logging::open_log_file();
-    let subscriber = tracing_subscriber::fmt().with_env_filter(env_filter);
+    use tracing_subscriber::{Layer, layer::SubscriberExt, util::SubscriberInitExt};
+    let subscriber = tracing_subscriber::registry().with(logging::postgres_notices());
+    let formatting = tracing_subscriber::fmt::layer();
     match log_file {
         Some(file) => subscriber
-            .with_writer(logging::StderrAndFile::new(file))
-            .with_ansi(false)
+            .with(
+                formatting
+                    .with_writer(logging::StderrAndFile::new(file))
+                    .with_ansi(false)
+                    .with_filter(env_filter),
+            )
             .init(),
-        None => subscriber.init(),
+        None => subscriber.with(formatting.with_filter(env_filter)).init(),
     }
     logging::install_panic_hook();
     #[cfg(all(feature = "scene-export", not(target_os = "windows")))]

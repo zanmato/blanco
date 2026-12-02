@@ -75,7 +75,11 @@ impl TokioConnection {
         F: Future<Output = Result<T>> + Send + 'static,
         T: Send + 'static,
     {
-        let task = self.runtime.spawn(fut);
+        // A spawned task otherwise logs to the global subscriber, which would
+        // keep a caller's scoped one (tests) from seeing the driver's events.
+        let task = self
+            .runtime
+            .spawn(tracing::instrument::WithSubscriber::with_current_subscriber(fut));
         let mut abort_on_drop = AbortOnDrop(Some(task.abort_handle()));
         let result = task
             .await
@@ -141,8 +145,16 @@ impl Connection for TokioConnection {
         let inner = Arc::clone(&self.inner);
         let query = query.to_string();
         let database_name = database_name.map(str::to_string);
-        self.run(async move { inner.execute_script(&query, database_name.as_deref()).await })
-            .await
+        // Task locals do not cross the Tokio spawn in run.
+        let notices = crate::query_notices::QueryNotices::current();
+        self.run(async move {
+            let run = inner.execute_script(&query, database_name.as_deref());
+            match notices {
+                Some(notices) => notices.capture(run).await,
+                None => run.await,
+            }
+        })
+        .await
     }
 
     async fn describe_query_columns(

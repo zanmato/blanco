@@ -14,6 +14,7 @@ members = [
     "crates/mssql",
     "crates/redis",
     "crates/tree-sitter-redis",
+    "crates/tree-sitter-plpgsql",
     "crates/scripting",
     "crates/app-database",
     "crates/sql-parser",

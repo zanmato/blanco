@@ -1164,6 +1164,7 @@ dependencies = [
  "tracing-subscriber",
  "transformers",
  "tree-sitter",
+ "tree-sitter-plpgsql",
  "tree-sitter-redis",
  "url",
  "uuid",
@@ -10759,6 +10760,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "009994f150cc0cd50ff54917d5bc8bffe8cad10ca10d81c34da2ec421ae61782"
 
 [[package]]
+name = "tree-sitter-plpgsql"
+version = "0.1.0"
+dependencies = [
+ "brotli",
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
 name = "tree-sitter-redis"
 version = "0.1.0"
 dependencies = [
@@ -10771,7 +10781,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-sql-polyglot"
 version = "0.1.2"
-source = "git+https://github.com/zanmato/Tree-sitter-sql-polyglot?branch=blanco-dialect-coverage#a3e730bab56656f2ce24e2fae952cddf6b6699e8"
+source = "git+https://github.com/zanmato/Tree-sitter-sql-polyglot?branch=blanco-dialect-coverage#71fb56d5b565e462c769e39af97e182d378b1247"
 dependencies = [
  "brotli",
  "cc",

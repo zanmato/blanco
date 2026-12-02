@@ -14,6 +14,21 @@ Grammar fixes go to the fork with a corpus test in each dialect they touch, then
 
 The in-tree `crates/tree-sitter-redis` grammar highlights the editor when the active connection is a Redis (non-SQL) backend. We author it and commit its parser the same way the fork does: `crates/tree-sitter-redis/scripts/generate-parser.sh` runs `tree-sitter generate` and writes `src/parser.c.br` and `src/node-types.json.br`, which its build script inflates. Regenerate it after changing `grammar.js`, with the CLI release the fork uses (0.26.3) so both share a parser ABI. The command/subcommand catalog is codegenned from a live server (`COMMAND LIST` / `COMMAND DOCS`) into two committed artifacts: `grammar/keywords.js` (consumed by the grammar) and `bindings/rust/commands.rs` (exposed as `tree_sitter_redis::commands` + `tree_sitter_redis::subcommands_for`, consumed by the editor's Redis completion provider so highlighting and completion share one command set). Regenerate both after a Redis upgrade with `python3 crates/tree-sitter-redis/scripts/extract-redis-commands.py` (defaults to the docker-compose dev server on `127.0.0.1:6400`). The editor language is chosen per connection by `DatabaseType::editor_language()` (a SQL grammar's name, or `"redis"`). The Redis grammar is registered at startup in `main.rs` (`redis_syntax::register_language`). Redis tabs get `redis_completion::RedisCompletionProvider` (command/subcommand completion) instead of the SQL completion/selection-range/linting machinery, which is gated behind `supports_sql()`.
 
+PostgreSQL and CockroachDB highlighting register `plpgsql` as an injection
+for the `dollar_quoted_body` node in `DO` blocks and routines whose language
+is PL/pgSQL, named as an identifier or as the string literal pgAdmin writes
+(`LANGUAGE 'plpgsql'`). The injection query lives in
+`sql/postgres_injections.scm` and serves both, since CockroachDB's grammar
+extends PostgreSQL's. It leaves delimiters, ordinary dollar-quoted literals
+and bodies in other languages as strings. The in-tree `crates/tree-sitter-plpgsql` grammar highlights the shared
+tokens of SQL and PL/pgSQL, not their statement structure. Regenerate its
+compressed parser with its `scripts/generate-parser.sh` after grammar changes.
+SQLx reports PostgreSQL notices as tracing events. `QueryNotices` scopes capture
+to the editor run across the Tokio task boundary, and the tab writes the
+messages as SQL Log comments before displaying the result or error.
+`TokioConnection` runs each task under its caller's subscriber, so a test
+installs the notice layer with `set_default` rather than globally.
+
 ## Redis
 
 `crates/redis` drives Redis through fred, built with rustls on ring (the

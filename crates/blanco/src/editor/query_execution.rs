@@ -685,6 +685,8 @@ impl EditorPanel {
                 .runs_one_statement_at_a_time()
                 .then(|| connection_turn(connection_id, &database_name, cx));
             let (tx, rx) = futures::channel::oneshot::channel();
+            let notices = database::query_notices::QueryNotices::default();
+            let background_notices = notices.clone();
             let query_task = cx.background_spawn(async move {
                 // Waiting for another tab's run is neither part of this one's
                 // time nor of its timeout. The turn is passed on with the
@@ -695,11 +697,11 @@ impl EditorPanel {
                 };
                 let start_time = std::time::Instant::now();
                 let run = async |sql: &str| {
-                    let execution_future = db_service.execute_script(
+                    let execution_future = background_notices.capture(db_service.execute_script(
                         connection_id,
                         Some(&database_name_for_background),
                         sql,
-                    );
+                    ));
                     match query_timeout {
                         Some(timeout) => {
                             let deadline = async {
@@ -793,7 +795,21 @@ impl EditorPanel {
 
             let task = cx.spawn_in(window, async move |editor_panel_entity, window| {
                 let activity = activity;
-                let Ok((execution_result, query_duration, deferred_values, turn)) = rx.await else {
+                let outcome = rx.await;
+                let messages = notices.drain();
+                if !messages.is_empty() {
+                    window
+                        .update(|_, cx| {
+                            sql_view_clone.update(cx, |sql_view, cx| {
+                                sql_view.append_text(
+                                    &blanco_ui::SqlViewMessage::Comment(messages.join("\n")),
+                                    cx,
+                                );
+                            });
+                        })
+                        .log_err();
+                }
+                let Ok((execution_result, query_duration, deferred_values, turn)) = outcome else {
                     // Background task was dropped (user clicked Abort).
                     window
                         .update(|window, cx| {
