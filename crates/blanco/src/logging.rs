@@ -175,6 +175,25 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for PostgresNotices {
     }
 }
 
+/// Installs the notice layer as the global subscriber of the test process,
+/// as `main` does for the app. A scoped subscriber is not enough: while it is
+/// the only dispatcher, tracing caches each event site's interest from the
+/// thread that reaches it first, so another test's notice on a thread without
+/// the layer would turn this site off for every test. The layer records only
+/// inside a `QueryNotices` scope, so other tests are unaffected.
+#[cfg(test)]
+pub fn capture_postgres_notices_in_tests() {
+    use tracing_subscriber::layer::SubscriberExt;
+
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        tracing::subscriber::set_global_default(
+            tracing_subscriber::registry().with(postgres_notices()),
+        )
+        .expect("no other global subscriber in the test process");
+    });
+}
+
 #[cfg(test)]
 mod notice_tests {
     use super::*;

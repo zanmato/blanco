@@ -26,8 +26,9 @@ compressed parser with its `scripts/generate-parser.sh` after grammar changes.
 SQLx reports PostgreSQL notices as tracing events. `QueryNotices` scopes capture
 to the editor run across the Tokio task boundary, and the tab writes the
 messages as SQL Log comments before displaying the result or error.
-`TokioConnection` runs each task under its caller's subscriber, so a test
-installs the notice layer with `set_default` rather than globally.
+Tests install the layer with `logging::capture_postgres_notices_in_tests`, a
+global subscriber set once: a scoped one loses events to tracing's per site
+interest cache, which the first thread to reach a site fills.
 
 ## Redis
 

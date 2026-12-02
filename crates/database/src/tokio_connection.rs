@@ -75,11 +75,7 @@ impl TokioConnection {
         F: Future<Output = Result<T>> + Send + 'static,
         T: Send + 'static,
     {
-        // A spawned task otherwise logs to the global subscriber, which would
-        // keep a caller's scoped one (tests) from seeing the driver's events.
-        let task = self
-            .runtime
-            .spawn(tracing::instrument::WithSubscriber::with_current_subscriber(fut));
+        let task = self.runtime.spawn(fut);
         let mut abort_on_drop = AbortOnDrop(Some(task.abort_handle()));
         let result = task
             .await

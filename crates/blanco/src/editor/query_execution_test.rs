@@ -974,7 +974,6 @@ async fn test_toggle_focus_moves_between_editor_and_result_grid(cx: &mut TestApp
 async fn postgres_raise_messages_reach_the_tab_sql_log(cx: &mut TestAppContext) {
     use blanco_core::ConnectionContext;
     use database::DatabaseType;
-    use tracing_subscriber::layer::SubscriberExt;
 
     const CONFIG_ID: i64 = 9503;
     let port = std::env::var("BLANCO_TEST_POSTGRES_PORT").map_or(5488, |port| {
@@ -991,12 +990,7 @@ async fn postgres_raise_messages_reach_the_tab_sql_log(cx: &mut TestAppContext) 
         return;
     };
 
-    // GPUI's test dispatcher runs the query's background task on this thread,
-    // and TokioConnection carries this thread's subscriber into the Tokio task
-    // where the driver logs, so the capture stays within this test.
-    let _subscriber = tracing::subscriber::set_default(
-        tracing_subscriber::registry().with(crate::logging::postgres_notices()),
-    );
+    crate::logging::capture_postgres_notices_in_tests();
 
     harness
         .editor_panel
