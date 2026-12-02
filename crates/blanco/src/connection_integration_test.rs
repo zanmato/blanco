@@ -4012,6 +4012,21 @@ fn test_table_ddl_includes_comments_partitions_triggers_and_grants() {
             assert!(ddl.starts_with("CREATE TABLE"), "{label}: {ddl}");
         }
         run(cleanup);
+
+        let backtick_cleanup = "DROP TABLE IF EXISTS `blanco``ddl`; \
+             DROP PROCEDURE IF EXISTS `blanco``proc`";
+        run(backtick_cleanup);
+        run("CREATE TABLE `blanco``ddl` (id integer PRIMARY KEY)");
+        run("CREATE PROCEDURE `blanco``proc`() SELECT 1");
+        let ddl = runtime
+            .block_on(connection.table_ddl(None, "blanco`ddl"))
+            .unwrap_or_else(|error| panic!("{label}: {error:#}"));
+        assert_contains(label, &ddl, "CREATE TABLE `blanco``ddl`");
+        let ddl = runtime
+            .block_on(connection.object_ddl(ObjectKind::Procedure, None, "blanco`proc"))
+            .unwrap_or_else(|error| panic!("{label}: {error:#}"));
+        assert_contains(label, &ddl, "PROCEDURE `blanco``proc`");
+        run(backtick_cleanup);
     }
 
     let clickhouse = clickhouse_case();

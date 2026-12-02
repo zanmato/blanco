@@ -677,16 +677,14 @@ impl Connection for MysqlConnection {
         // SHOW CREATE PROCEDURE/FUNCTION/TRIGGER returns a row whose second
         // column ('Create Procedure'/'Create Function'/'SQL Original Statement')
         // contains the DDL. The exact column name varies, so we pick by index.
+        let object = self
+            .database_type()
+            .dialect()
+            .quote_qualified(Some(database), name);
         let (stmt, ddl_col) = match kind {
-            ObjectKind::Procedure => (
-                format!("SHOW CREATE PROCEDURE `{}`.`{}`", database, name),
-                2usize,
-            ),
-            ObjectKind::Function => (
-                format!("SHOW CREATE FUNCTION `{}`.`{}`", database, name),
-                2usize,
-            ),
-            ObjectKind::Trigger => (format!("SHOW CREATE TRIGGER `{}`.`{}`", database, name), 2),
+            ObjectKind::Procedure => (format!("SHOW CREATE PROCEDURE {object}"), 2usize),
+            ObjectKind::Function => (format!("SHOW CREATE FUNCTION {object}"), 2usize),
+            ObjectKind::Trigger => (format!("SHOW CREATE TRIGGER {object}"), 2),
             ObjectKind::Enum => anyhow::bail!(t!("mysql.no_enums")),
             ObjectKind::CompositeType => anyhow::bail!(t!("mysql.no_composite_types")),
             ObjectKind::Domain => anyhow::bail!(t!("mysql.no_domains")),
@@ -812,7 +810,12 @@ impl Connection for MysqlConnection {
         let pool = self.get_or_create_pool(database).await?;
         // SHOW CREATE TABLE returns ('Table', 'Create Table'); the full DDL
         // including indexes and constraints is in the second column (index 1).
-        let stmt = format!("SHOW CREATE TABLE `{}`.`{}`", database, table_name);
+        let stmt = format!(
+            "SHOW CREATE TABLE {}",
+            self.database_type()
+                .dialect()
+                .quote_qualified(Some(database), table_name)
+        );
         let row = sqlx::query(sqlx::AssertSqlSafe(stmt.as_str()))
             .fetch_one(&pool)
             .await
