@@ -107,6 +107,7 @@ rmcp = { version = "3.2", default-features = false, features = ["client", "trans
 sqlite = { path = "../sqlite" }
 gpui = { workspace = true, features = ["test-support"] }
 tempfile = { workspace = true }
+tar = "0.4"
 
 [lints]
 workspace = true

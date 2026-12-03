@@ -1154,6 +1154,7 @@ dependencies = [
  "sqruff-lib-core",
  "sqruff-lib-dialects",
  "sys-locale",
+ "tar",
  "tempfile",
  "tikv-jemallocator",
  "tokio",
