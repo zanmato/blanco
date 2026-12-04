@@ -17,7 +17,6 @@ async-trait = { workspace = true }
 # updater replaces only the executable, so a shared library would go stale.
 # The tilde keeps patch releases without moving to another DuckDB release.
 duckdb = { version = "~1.10506.0", features = ["bundled"] }
-tracing = { workspace = true }
 tokio = { version = "1", features = ["rt"] }
 
 # Only named by build.rs, which keeps the unused dependency lint quiet. They

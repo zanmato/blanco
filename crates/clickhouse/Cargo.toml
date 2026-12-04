@@ -15,7 +15,6 @@ anyhow = { workspace = true }
 async-trait = { workspace = true }
 tokio = { workspace = true }
 reqwest = { workspace = true, features = ["native-tls"] }
-serde_json = { workspace = true }
 tracing = { workspace = true }
 futures = { workspace = true }
 url = { workspace = true }
