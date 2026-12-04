@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 /// Schema version stored in SQLite's `PRAGMA user_version`. Bump it and append
 /// a step to [`MIGRATIONS`] for every schema change.
-pub const SCHEMA_VERSION: i64 = 15;
+pub const SCHEMA_VERSION: i64 = 16;
 
 /// The complete schema for a fresh database, at [`SCHEMA_VERSION`]. Keep it in
 /// sync with the migrations: a database created from this must be identical
@@ -117,6 +117,8 @@ const BASELINE: &[&str] = &[
     DASHBOARDS_TABLE,
     DASHBOARD_PANELS_TABLE,
     WINDOW_DASHBOARDS_TABLE,
+    INDEXED_OBJECTS_TABLE,
+    INDEXED_CONNECTIONS_TABLE,
 ];
 
 /// The dashboards a window has open as tabs, after its query tabs.
@@ -182,6 +184,30 @@ const VIRTUAL_FOREIGN_KEYS_TABLE: &str = r#"
     )
     "#;
 
+/// The tables and views of a connection's databases, as Blanco last listed
+/// them, for searching by name without asking the server. A table without a
+/// schema stores an empty one so the key holds.
+const INDEXED_OBJECTS_TABLE: &str = r#"
+    CREATE TABLE indexed_objects (
+        connection_id INTEGER NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
+        database_name TEXT NOT NULL,
+        schema_name TEXT NOT NULL DEFAULT '',
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        seen_at INTEGER NOT NULL,
+        PRIMARY KEY (connection_id, database_name, schema_name, name)
+    )
+    "#;
+
+/// When every database of a connection was last listed into
+/// `indexed_objects`.
+const INDEXED_CONNECTIONS_TABLE: &str = r#"
+    CREATE TABLE indexed_connections (
+        connection_id INTEGER PRIMARY KEY REFERENCES connections(id) ON DELETE CASCADE,
+        indexed_at INTEGER NOT NULL
+    )
+    "#;
+
 const WINDOWS_TABLE: &str = r#"
     CREATE TABLE windows (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -220,6 +246,7 @@ const MIGRATIONS: &[Migration] = &[
     |pool| Box::pin(migrate_v12_to_v13(pool)),
     |pool| Box::pin(migrate_v13_to_v14(pool)),
     |pool| Box::pin(migrate_v14_to_v15(pool)),
+    |pool| Box::pin(migrate_v15_to_v16(pool)),
 ];
 
 /// Columns that may be missing from an unversioned database, per table, in the
@@ -438,6 +465,17 @@ async fn migrate_v14_to_v15(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
+async fn migrate_v15_to_v16(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let mut transaction = pool.begin().await?;
+    sqlx::query(INDEXED_OBJECTS_TABLE)
+        .execute(&mut *transaction)
+        .await?;
+    sqlx::query(INDEXED_CONNECTIONS_TABLE)
+        .execute(&mut *transaction)
+        .await?;
+    transaction.commit().await
+}
+
 async fn existing_columns(pool: &SqlitePool, table: &str) -> Result<Vec<String>, sqlx::Error> {
     use sqlx::Row as _;
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!("PRAGMA table_info({table})")))
@@ -584,6 +622,8 @@ mod tests {
             "dashboards",
             "dashboard_panels",
             "window_dashboards",
+            "indexed_objects",
+            "indexed_connections",
         ] {
             assert_eq!(
                 columns(&pool, table).await,

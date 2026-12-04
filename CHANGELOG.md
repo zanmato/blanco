@@ -11,10 +11,23 @@ All notable changes to this project will be documented in this file.
   on and off, copies the server's URL, token and `claude mcp add` command,
   and opens the agent workspace. A dot on the button shows whether the
   server runs (green) or failed to start (red)
+- The command palette finds tables and views across every connection and
+  database by name (issue #58). Ctrl+P (Cmd+P on macOS) or the field in the
+  title bar opens the search, and `shop.public.` in front of a name narrows
+  it to a database or schema. Enter opens a query on the table, and Right
+  offers its structure and copying its name. The search reads an index kept
+  in Blanco's own database, so typing never queries a server: connecting
+  indexes a connection in the background at most once a day, on read only
+  connections of its own, and a connection's menu has Refresh Search Index.
+  Index for Search in the Database settings turns the background indexing
+  off
 
 ### Changes
 
 - The status bar's buttons and icons are larger
+- Commands moved to Ctrl+Shift+P (Cmd+Shift+P on macOS), which opens the
+  palette with `>` typed. Without `>` the palette searches tables. Ctrl+K no
+  longer opens it, unless you set that shortcut yourself
 
 ### Fixes
 

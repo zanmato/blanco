@@ -402,6 +402,30 @@ with the open brackets closed (`open_brackets`, which also finds a cursor in
 a comment or string). Only a script that still does not parse falls back to
 the textual `classify`.
 
+## Table search
+
+The command palette searches tables and views by name across every saved
+connection, VS Code style: a query starting with `>` (`COMMAND_PREFIX`)
+searches commands, anything else the tables (`PaletteMode`, `GoToTable` on
+secondary-p, `ToggleCommandPalette` on secondary-shift-p, which opens with
+`>` typed). Typing never asks a server. `object_index::ObjectIndex`, a
+global, holds the index in memory and in the app database
+(`indexed_objects`, `indexed_connections`, `app_database::object_index`),
+deleted with the connection by cascade. It fills two ways: the sidebar's
+listings are recorded as they load (`record_schema` from
+`connections/data_loading.rs`), and once the sidebar connects,
+`index_if_due` walks the whole connection when its index is a day old or
+missing and `database.index_for_search` is on. The walk runs in a detached
+tokio task on short lived read only connections, one per database on
+backends with schemas, skipping `Dialect::is_system_schema`, and keeps a
+database's old entries when it fails. Schemaless backends index the
+sidebar's top level as databases with no schema, the context a table gets
+there. Temporary connections (negative ids) are not indexed, and an edit
+that points a connection elsewhere (`forget_if_retargeted`) clears its
+index. `ObjectIndex::search` ranks with the palette's `fuzzy_score`, and
+leading `db.schema.` parts must name consecutive levels of an object's path.
+Columns are left out on purpose, as too noisy.
+
 ## Process list
 
 `editor/process_list.rs` lists a server's sessions and cancels a query or

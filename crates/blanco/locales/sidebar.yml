@@ -136,6 +136,9 @@ sidebar:
     refresh:
       en: "Refresh"
       sv: "Uppdatera"
+    refresh_search_index:
+      en: "Refresh Search Index"
+      sv: "Uppdatera sökindexet"
     save_connection:
       en: "Save Connection…"
       sv: "Spara anslutning…"

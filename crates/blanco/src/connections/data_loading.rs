@@ -1,8 +1,9 @@
 use anyhow::Context as _;
-use blanco_core::TableParent;
+use blanco_core::{EntityType, TableParent};
 use database::DatabaseService;
 use gpui::Context;
 
+use crate::object_index::{IndexTarget, ObjectIndex};
 use crate::result_ext::ResultExt;
 use crate::status_bar::{ActivityReporter, ActivityResult};
 
@@ -184,7 +185,13 @@ impl DatabaseMetadata {
 }
 
 /// A connection's top level, and the database and schema to open in it.
-type LoadedConnection = (DatabaseMetadata, Option<NamespaceTarget>);
+/// A connection's tree, where to open it, and the schema listings it read,
+/// for the search index: database, schema and objects.
+type LoadedConnection = (
+    DatabaseMetadata,
+    Option<NamespaceTarget>,
+    Vec<(String, Option<String>, Vec<(String, EntityType)>)>,
+);
 
 /// Why a connection's children are loaded, which decides what opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -335,7 +342,7 @@ impl ConnectionsPanel {
                         size_bytes: None,
                         keys_truncated: false,
                     };
-                    Ok((metadata, namespace))
+                    Ok((metadata, namespace, Vec::new()))
                 } else {
                     // For SQLite: Load schemas and their tables (no databases level)
                     let schemas = connection
@@ -352,6 +359,7 @@ impl ConnectionsPanel {
                     // Load tables, views, and routines for all schemas
                     // (SQLite/MySQL need this for proper tree display).
                     let mut schema_tables: Vec<(String, Vec<DatabaseTable>)> = Vec::new();
+                    let mut listings = Vec::new();
                     let mut keys_truncated = false;
                     for schema_name in &schemas {
                         let mut all_items: Vec<DatabaseTable> = Vec::new();
@@ -417,10 +425,20 @@ impl ConnectionsPanel {
                         } else {
                             connection.get_tables(Some(schema_name)).await
                         };
+                        let views = connection.get_views(Some(schema_name)).await;
+                        if let (Ok(tables), Ok(views)) = (&tables, &views)
+                            && connection.database_type().supports_sql()
+                        {
+                            listings.push((
+                                schema_name.clone(),
+                                None,
+                                indexed_objects(tables, views, &[]),
+                            ));
+                        }
                         if let Ok(v) = tables {
                             push(&mut all_items, v, DatabaseItemType::Table, &sizes);
                         }
-                        if let Ok(v) = connection.get_views(Some(schema_name)).await {
+                        if let Ok(v) = views {
                             push(&mut all_items, v, DatabaseItemType::View, &sizes);
                         }
                         if let Ok(v) = connection.list_procedures(Some(schema_name)).await {
@@ -456,16 +474,33 @@ impl ConnectionsPanel {
                         size_bytes: None,
                         keys_truncated,
                     };
-                    Ok((metadata, None))
+                    Ok((metadata, None, listings))
                 }
             }
             .await;
 
             match metadata_result {
-                Ok((metadata, namespace)) => {
+                Ok((metadata, namespace, listings)) => {
                     // Update the panel with loaded metadata
                     this_handle
                         .update(cx, |this, cx| {
+                            for (database_name, schema_name, objects) in listings {
+                                ObjectIndex::record_schema(
+                                    connection_id,
+                                    database_name,
+                                    schema_name,
+                                    objects,
+                                    cx,
+                                );
+                            }
+                            if let Some(target) = this
+                                .connections
+                                .iter()
+                                .find(|connection| connection.id == Some(connection_id))
+                                .and_then(IndexTarget::from_connection)
+                            {
+                                ObjectIndex::index_if_due(target, cx);
+                            }
                             // Clear loading state for this connection
                             let item_id = format!("connection:{}", connection_id);
                             this.set_item_loading(&item_id, false, cx);
@@ -791,6 +826,15 @@ impl ConnectionsPanel {
                         .log_err()
                         .unwrap_or_default();
 
+                    let listing = match (&tables_result, &views_result, &matviews_result) {
+                        (Ok(tables), Ok(views), Ok(matviews))
+                            if connection.database_type().supports_sql() =>
+                        {
+                            Some(indexed_objects(tables, views, matviews))
+                        }
+                        _ => None,
+                    };
+
                     let mut all_items: Vec<DatabaseTable> = Vec::new();
                     let push_named = |items: &mut Vec<DatabaseTable>,
                                       names: Vec<String>,
@@ -869,6 +913,15 @@ impl ConnectionsPanel {
 
                     // Update the panel with loaded items
                     this_handle.update(cx, |this, cx| {
+                        if let Some(objects) = listing {
+                            ObjectIndex::record_schema(
+                                connection_id,
+                                database_name.clone(),
+                                Some(schema_name.clone()),
+                                objects,
+                                cx,
+                            );
+                        }
                         this.note_reveal_load_landed(&format!(
                             "schema:{connection_id}:{database_name}:{schema_name}"
                         ));
@@ -901,6 +954,25 @@ impl ConnectionsPanel {
         })
         .detach();
     }
+}
+
+/// A schema's tables, views and materialized views as the search index
+/// stores them.
+fn indexed_objects(
+    tables: &[String],
+    views: &[String],
+    materialized_views: &[String],
+) -> Vec<(String, EntityType)> {
+    tables
+        .iter()
+        .map(|name| (name.clone(), EntityType::Table))
+        .chain(views.iter().map(|name| (name.clone(), EntityType::View)))
+        .chain(
+            materialized_views
+                .iter()
+                .map(|name| (name.clone(), EntityType::MaterializedView)),
+        )
+        .collect()
 }
 
 /// The database and schema a new session on the connection lands in, from

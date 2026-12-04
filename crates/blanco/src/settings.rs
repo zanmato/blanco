@@ -243,6 +243,9 @@ impl Settings {
                     settings.database.show_connection_notifications =
                         value.parse().unwrap_or_default();
                 }
+                "database.index_for_search" => {
+                    settings.database.index_for_search = value.parse().unwrap_or(true);
+                }
                 "database.idle_disconnect_minutes" => {
                     settings.database.idle_disconnect_minutes = value.parse().unwrap_or_default();
                 }
@@ -603,6 +606,10 @@ pub struct DatabaseSettings {
     /// connections open. A connection can override it.
     #[serde(default)]
     pub idle_disconnect_minutes: u32,
+    /// List every table and view of a connection in the background after
+    /// connecting, at most daily, so the command palette finds them.
+    #[serde(default = "default_true")]
+    pub index_for_search: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -899,6 +906,7 @@ impl Default for DatabaseSettings {
             show_connection_notifications: true,
             max_history_items: 1000,
             idle_disconnect_minutes: 0,
+            index_for_search: true,
         }
     }
 }

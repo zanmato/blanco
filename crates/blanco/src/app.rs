@@ -38,7 +38,7 @@ use crate::editor::RUN_CANCELLED;
 use crate::terminal_panel::TerminalPanel;
 use crate::{
     app_settings::AppSettings,
-    command_palette::CommandPalette,
+    command_palette::{CommandPalette, PaletteMode},
     connection_credentials,
     connection_modal::NewConnectionModal,
     connections::{ConnectionsPanel, ConnectionsPanelEvent},
@@ -106,6 +106,7 @@ actions!(
         ExplainQuery,
         ExplainAnalyzeQuery,
         ToggleCommandPalette,
+        GoToTable,
         CloseActiveTab,
         CloseOtherTabs,
         CloseTabsToTheLeft,
@@ -1673,10 +1674,10 @@ impl BlancoApp {
             )
     }
 
-    /// Looks like a search field but only opens the command palette, so the
-    /// palette can be found without knowing its shortcut.
+    /// Looks like a search field but only opens the command palette's table
+    /// search, so the palette can be found without knowing its shortcut.
     fn render_palette_trigger(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
-        let shortcut = Kbd::binding_for_action(&ToggleCommandPalette, None, window);
+        let shortcut = Kbd::binding_for_action(&GoToTable, None, window);
         h_flex()
             .id("palette-trigger")
             .items_center()
@@ -1696,14 +1697,14 @@ impl BlancoApp {
             .cursor_pointer()
             .hover(|this| this.border_color(cx.theme().accent_foreground))
             .on_click(|_, window, cx| {
-                window.dispatch_action(Box::new(ToggleCommandPalette), cx);
+                window.dispatch_action(Box::new(GoToTable), cx);
             })
             .child(
                 h_flex()
                     .items_center()
                     .gap_2()
                     .child(Icon::new(IconName::Search).size(px(14.)))
-                    .child(SharedString::from(t!("shell.title_bar.search_commands"))),
+                    .child(SharedString::from(t!("shell.title_bar.search_tables"))),
             )
             .when_some(shortcut, |this, kbd| this.child(kbd))
     }
@@ -3117,6 +3118,7 @@ impl BlancoApp {
 
                             let app_database = AppDatabase::global(cx).clone();
                             let db_service = database::DatabaseService::global(cx).clone();
+                            let before_edit = conn_data_ref.clone();
                             window
                                 .spawn(cx, async move |cx| {
                                     let result: anyhow::Result<()> = async {
@@ -3139,7 +3141,14 @@ impl BlancoApp {
                                                 .add_connection_config(config.without_secrets())
                                                 .await;
                                         }
-                                        cx.update(|_, cx| crate::windows::reload_connections(cx))?;
+                                        cx.update(|_, cx| {
+                                            crate::object_index::ObjectIndex::forget_if_retargeted(
+                                                &before_edit,
+                                                &connection_data,
+                                                cx,
+                                            );
+                                            crate::windows::reload_connections(cx)
+                                        })?;
                                         Ok(())
                                     }
                                     .await;
@@ -3393,7 +3402,13 @@ impl BlancoApp {
         cx: &mut Context<Self>,
     ) {
         self.command_palette.update(cx, |palette, cx| {
-            palette.toggle(window, cx);
+            palette.toggle(PaletteMode::Commands, window, cx);
+        });
+    }
+
+    fn on_go_to_table(&mut self, _: &GoToTable, window: &mut Window, cx: &mut Context<Self>) {
+        self.command_palette.update(cx, |palette, cx| {
+            palette.toggle(PaletteMode::Objects, window, cx);
         });
     }
 }
@@ -3564,6 +3579,7 @@ impl Render for BlancoApp {
             .on_action(cx.listener(Self::on_explain_analyze_query))
             .on_action(cx.listener(Self::on_connect_to_connection))
             .on_action(cx.listener(Self::on_toggle_command_palette))
+            .on_action(cx.listener(Self::on_go_to_table))
             .on_action(cx.listener(Self::on_import_connections))
             .on_action(cx.listener(Self::on_export_connections))
             .on_action(cx.listener(Self::on_open_database_file))

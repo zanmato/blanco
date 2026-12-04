@@ -141,6 +141,12 @@ settings:
     show_connection_notifications_description:
       en: "Show notifications when connecting to or disconnecting from databases."
       sv: "Visa aviseringar när en databas ansluts eller kopplas från."
+    index_for_search:
+      en: "Index for Search"
+      sv: "Indexera för sökning"
+    index_for_search_description:
+      en: "After you connect, list every table and view of the connection in the background, at most once a day, so the command palette finds them in every database. It opens read only connections of its own."
+      sv: "Lista alla tabeller och vyer i anslutningen i bakgrunden när du har anslutit, högst en gång om dagen, så att kommandopaletten hittar dem i alla databaser. Indexeringen öppnar egna skrivskyddade anslutningar."
     max_history_items:
       en: "Max History Items"
       sv: "Max antal historikposter"

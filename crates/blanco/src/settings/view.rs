@@ -988,6 +988,37 @@ impl SettingsView {
                                     .into_owned(),
                             ),
                             SettingItem::new(
+                                t!("settings.database.index_for_search"),
+                                SettingField::switch(
+                                    move |cx: &App| {
+                                        AppSettings::global(cx).settings.database.index_for_search
+                                    },
+                                    {
+                                        let view_handle = view_handle.clone();
+                                        move |val: bool, cx: &mut App| {
+                                            AppSettings::global_mut(cx)
+                                                .settings
+                                                .database
+                                                .index_for_search = val;
+
+                                            let key = "database.index_for_search".to_string();
+                                            let value = val.to_string();
+                                            if let Some(view) = view_handle.upgrade() {
+                                                view.update(cx, |view, cx| {
+                                                    view.save_setting_debounced(
+                                                        key, value, false, cx,
+                                                    );
+                                                });
+                                            }
+                                        }
+                                    },
+                                )
+                                .default_value(default_settings.database.index_for_search),
+                            )
+                            .description(
+                                t!("settings.database.index_for_search_description").into_owned(),
+                            ),
+                            SettingItem::new(
                                 t!("settings.database.max_history_items"),
                                 SettingField::number_input(
                                     NumberFieldOptions {

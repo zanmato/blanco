@@ -83,6 +83,7 @@ impl TestHarness {
 
             let db_service = DatabaseService::new(runtime_handle.clone());
             cx.set_global(db_service);
+            crate::object_index::ObjectIndex::init(cx);
 
             let settings = AppSettings::new(Settings::default());
             cx.set_global(settings);
@@ -204,6 +205,7 @@ impl FullAppHarness {
             let db_service = DatabaseService::new(runtime_handle.clone());
             cx.set_global(db_service);
             crate::mcp::McpService::init(cx);
+            crate::object_index::ObjectIndex::init(cx);
 
             let settings = AppSettings::new(Settings::default());
             cx.set_global(settings);

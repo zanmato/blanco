@@ -33,9 +33,9 @@ shell:
       en: "Select a table in the sidebar to export."
       sv: "Välj en tabell i sidopanelen att exportera."
   title_bar:
-    search_commands:
-      en: "Search commands"
-      sv: "Sök kommandon"
+    search_tables:
+      en: "Search tables and views"
+      sv: "Sök tabeller och vyer"
     toggle_sidebar:
       en: "Toggle Sidebar"
       sv: "Visa eller dölj sidopanel"

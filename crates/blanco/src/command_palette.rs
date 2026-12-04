@@ -12,9 +12,11 @@ use gpui_component::{
     v_flex, window_paddings,
 };
 
+use blanco_core::EntityType;
 use database::{DatabaseService, DatabaseType};
 
 use crate::{
+    app::OpenTableStructure,
     app::{
         ActivateEditorTab, ActivateNextTab, ActivatePreviousTab, BackupDatabase, CancelQuery,
         ClearCompareSelection, CloseActiveTab, CloseAllTabs, CloseOtherTabs, CloseTabsToTheLeft,
@@ -34,11 +36,25 @@ use crate::{
     connections::ConnectionsPanel,
     editor::EditorPanel,
     keybindings::action_label,
+    object_index::ObjectIndex,
     result_ext::ResultExt as _,
 };
 use app_database::EnvironmentType;
 
 const COMMAND_PALETTE_CONTEXT: &str = "CommandPalette";
+
+/// What a query starting with it searches: commands, where without it the
+/// palette searches tables and views.
+const COMMAND_PREFIX: char = '>';
+
+/// What the palette opens to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaletteMode {
+    /// Tables and views across connections, from the search index.
+    Objects,
+    /// Commands, with the query starting with [`COMMAND_PREFIX`].
+    Commands,
+}
 
 actions!(
     command_palette,
@@ -63,7 +79,10 @@ impl CommandItem {
     /// Whether selecting this item drills into another level rather than
     /// running a leaf action and closing the palette.
     fn is_navigable(&self) -> bool {
-        matches!(self.kind, ItemKind::Connection(_) | ItemKind::Database(_))
+        matches!(
+            self.kind,
+            ItemKind::Connection(_) | ItemKind::Database(_) | ItemKind::Object(_)
+        )
     }
 }
 
@@ -77,6 +96,58 @@ pub enum ItemKind {
     Connection(ConnectionRef),
     /// Navigable: push a level holding this database's leaf actions.
     Database(DatabaseRef),
+    /// A table or view from the search index: activating opens a query on
+    /// it, and navigating offers its actions.
+    Object(ObjectRef),
+}
+
+/// A table or view the search index knows, on a saved connection.
+#[derive(Clone, Debug)]
+pub struct ObjectRef {
+    pub connection_id: i64,
+    pub connection_name: String,
+    pub db_type: DatabaseType,
+    pub environment_type: EnvironmentType,
+    pub database_name: String,
+    pub schema_name: Option<String>,
+    pub name: String,
+    pub kind: EntityType,
+}
+
+impl ObjectRef {
+    fn context(&self) -> ConnectionContext {
+        ConnectionContext {
+            connection_id: self.connection_id,
+            connection_name: self.connection_name.clone(),
+            db_type: self.db_type,
+            database_name: self.database_name.clone(),
+            schema_name: self.schema_name.clone(),
+            environment_type: Some(self.environment_type),
+        }
+    }
+
+    /// Where the object lives, as the sidebar nests it.
+    fn location(&self) -> String {
+        match &self.schema_name {
+            Some(schema) => format!("{} › {schema}", self.database_name),
+            None => self.database_name.clone(),
+        }
+    }
+
+    fn icon(
+        &self,
+    ) -> (
+        blanco_ui::IconName,
+        fn(&gpui_component::Theme) -> gpui::Hsla,
+    ) {
+        match self.kind {
+            EntityType::Table => (blanco_ui::IconName::Sheet, |theme| theme.green),
+            EntityType::View => (blanco_ui::IconName::Eye, |theme| theme.cyan),
+            EntityType::MaterializedView => {
+                (blanco_ui::IconName::LayoutDashboard, |theme| theme.magenta)
+            }
+        }
+    }
 }
 
 /// A connection the palette can connect to and descend into.
@@ -174,6 +245,9 @@ pub enum CommandType {
     OpenProcessList(DatabaseRef),
     NewDashboard,
     OpenDashboard(i64),
+    QueryObject(ObjectRef),
+    OpenObjectStructure(ObjectRef),
+    CopyObjectName(ObjectRef),
 }
 
 /// One pushed level of the navigation stack. `crumb` labels the breadcrumb
@@ -182,6 +256,8 @@ struct NavLevel {
     crumb: SharedString,
     items: Vec<CommandItem>,
     placeholder: SharedString,
+    /// The query of the level below, given back when this one is left.
+    parent_query: String,
 }
 
 pub struct CommandPalette {
@@ -336,6 +412,10 @@ impl CommandPalette {
                     cx,
                 );
             }
+            ItemKind::Object(object) => {
+                self.hide(window, cx);
+                execute_command(&CommandType::QueryObject(object), window, cx);
+            }
         }
     }
 
@@ -363,15 +443,23 @@ impl CommandPalette {
     /// `Right` at the end of the filter: descend only into navigable items. A
     /// leaf is left for the input to no-op on.
     fn navigate_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let navigable = self
-            .list_state
-            .read(cx)
-            .delegate()
-            .selected_command()
-            .map(|c| c.is_navigable())
-            .unwrap_or(false);
-        if navigable {
-            self.activate_selected(window, cx);
+        let Some(command) = self.list_state.read(cx).delegate().selected_command() else {
+            return;
+        };
+        match command.kind {
+            ItemKind::Object(object) => {
+                let crumb: SharedString = object.name.clone().into();
+                let leaves = object_action_leaves(&object);
+                self.push_level(
+                    crumb,
+                    leaves,
+                    t!("palette.search_actions").into(),
+                    window,
+                    cx,
+                );
+            }
+            _ if command.is_navigable() => self.activate_selected(window, cx),
+            _ => {}
         }
     }
 
@@ -384,7 +472,7 @@ impl CommandPalette {
             return;
         }
         self.list_state.update(cx, |state, cx| {
-            state.delegate_mut().pop_level();
+            state.delegate_mut().pop_level(cx);
             cx.notify();
         });
         self.after_level_change(window, cx);
@@ -396,7 +484,7 @@ impl CommandPalette {
             return;
         }
         self.list_state.update(cx, |state, cx| {
-            state.delegate_mut().pop_to(depth);
+            state.delegate_mut().pop_to(depth, cx);
             cx.notify();
         });
         self.after_level_change(window, cx);
@@ -412,7 +500,9 @@ impl CommandPalette {
         cx: &mut Context<Self>,
     ) {
         self.list_state.update(cx, |state, cx| {
-            state.delegate_mut().push_level(crumb, items, placeholder);
+            state
+                .delegate_mut()
+                .push_level(crumb, items, placeholder, cx);
             cx.notify();
         });
         self.after_level_change(window, cx);
@@ -421,13 +511,16 @@ impl CommandPalette {
     /// Shared bookkeeping after the navigation stack changes: clear the input,
     /// update its placeholder, reset selection to the first row and refocus.
     fn after_level_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let placeholder = self.list_state.read(cx).delegate().placeholder();
+        let (placeholder, query) = {
+            let delegate = self.list_state.read(cx).delegate();
+            (delegate.placeholder(), delegate.query.clone())
+        };
         self.query_input.update(cx, |input, cx| {
-            input.set_value("", window, cx);
+            input.set_value(query.clone(), window, cx);
             input.set_placeholder(placeholder, window, cx);
         });
         self.list_state.update(cx, |state, cx| {
-            state.delegate_mut().set_query("", cx);
+            state.delegate_mut().set_query(&query, cx);
             let ix = if state.delegate().items_count(0, cx) > 0 {
                 Some(IndexPath::new(0))
             } else {
@@ -546,16 +639,22 @@ impl CommandPalette {
         .detach();
     }
 
-    pub fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.previous_focus = window.focused(cx).map(|h| h.downgrade());
+    pub fn show(&mut self, mode: PaletteMode, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.visible {
+            self.previous_focus = window.focused(cx).map(|h| h.downgrade());
+        }
         self.visible = true;
+        let query = match mode {
+            PaletteMode::Objects => String::new(),
+            PaletteMode::Commands => COMMAND_PREFIX.to_string(),
+        };
         self.query_input.update(cx, |input, cx| {
-            input.set_value("", window, cx);
+            input.set_value(query.clone(), window, cx);
             input.set_placeholder(t!("palette.placeholder"), window, cx);
         });
         self.list_state.update(cx, |state, cx| {
             state.delegate_mut().refresh_commands(cx);
-            state.delegate_mut().set_query("", cx);
+            state.delegate_mut().set_query(&query, cx);
             let ix = if state.delegate().items_count(0, cx) > 0 {
                 Some(IndexPath::new(0))
             } else {
@@ -583,11 +682,13 @@ impl CommandPalette {
         cx.notify();
     }
 
-    pub fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.visible {
+    /// Close the palette when it is open in `mode`, otherwise open it in
+    /// `mode`, which also switches an open palette to the other mode.
+    pub fn toggle(&mut self, mode: PaletteMode, window: &mut Window, cx: &mut Context<Self>) {
+        if self.visible && self.list_state.read(cx).delegate().mode() == Some(mode) {
             self.hide(window, cx);
         } else {
-            self.show(window, cx);
+            self.show(mode, window, cx);
         }
     }
 
@@ -606,6 +707,21 @@ impl CommandPalette {
             .map(|&ix| {
                 let delegate = self.list_state.read(cx).delegate();
                 delegate.current_items()[ix].label.clone()
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub fn filtered_objects(&self, cx: &App) -> Vec<(String, String)> {
+        let delegate = self.list_state.read(cx).delegate();
+        delegate
+            .filtered
+            .iter()
+            .filter_map(|&ix| match &delegate.current_items()[ix].kind {
+                ItemKind::Object(object) => {
+                    Some((object.database_name.clone(), object.name.clone()))
+                }
+                _ => None,
             })
             .collect()
     }
@@ -743,6 +859,17 @@ impl Render for CommandPalette {
                     .text_color(cx.theme().danger)
                     .child(error),
             )
+        } else if let Some(hint) = self.list_state.read(cx).delegate().empty_hint(cx) {
+            list_area.child(
+                v_flex().size_full().justify_center().px_6().child(
+                    div()
+                        .w_full()
+                        .text_sm()
+                        .text_center()
+                        .text_color(muted)
+                        .child(hint),
+                ),
+            )
         } else {
             list_area.child(List::new(&self.list_state))
         };
@@ -834,6 +961,24 @@ fn keybinding_for_command(cmd: &CommandType, window: &Window) -> Option<gpui_com
 
 fn execute_command(cmd: &CommandType, window: &mut Window, cx: &mut App) {
     match cmd {
+        CommandType::QueryObject(object) => window.dispatch_action(
+            Box::new(CreateNewQueryTab {
+                context: object.context(),
+                table_name: Some(object.name.clone()),
+                inspect_key: false,
+            }),
+            cx,
+        ),
+        CommandType::OpenObjectStructure(object) => window.dispatch_action(
+            Box::new(OpenTableStructure {
+                context: object.context(),
+                table_name: object.name.clone(),
+            }),
+            cx,
+        ),
+        CommandType::CopyObjectName(object) => {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(object.name.clone()));
+        }
         CommandType::RunQuery => window.dispatch_action(Box::new(RunQuery), cx),
         CommandType::ExplainQuery => window.dispatch_action(Box::new(ExplainQuery), cx),
         CommandType::ExplainAnalyzeQuery => {
@@ -988,6 +1133,10 @@ pub struct CommandPaletteDelegate {
     editor_panel: WeakEntity<EditorPanel>,
     /// The root level: base commands plus per-connection navigable items.
     root_commands: Vec<CommandItem>,
+    /// The saved connections whose tables the root level searches.
+    connections: std::collections::HashMap<i64, ConnectionRef>,
+    /// The tables and views the root level's query matches, best first.
+    objects: Vec<CommandItem>,
     /// Pushed navigation levels; empty == at the root.
     stack: Vec<NavLevel>,
     /// The labels of the current level's items in lower case, made when the
@@ -1011,6 +1160,8 @@ impl CommandPaletteDelegate {
             sidebar,
             editor_panel,
             root_commands: Vec::new(),
+            connections: std::collections::HashMap::new(),
+            objects: Vec::new(),
             stack: Vec::new(),
             labels: Vec::new(),
             filtered: Vec::new(),
@@ -1023,8 +1174,27 @@ impl CommandPaletteDelegate {
         delegate
     }
 
+    /// What the root level searches, `None` within a pushed level.
+    fn mode(&self) -> Option<PaletteMode> {
+        if !self.stack.is_empty() {
+            None
+        } else if self.query.starts_with(COMMAND_PREFIX) {
+            Some(PaletteMode::Commands)
+        } else {
+            Some(PaletteMode::Objects)
+        }
+    }
+
     /// The items for the current level (root or the top of the stack).
     fn current_items(&self) -> &[CommandItem] {
+        match self.mode() {
+            Some(PaletteMode::Objects) => &self.objects,
+            _ => self.level_items(),
+        }
+    }
+
+    /// The commands of the current level, which the label index covers.
+    fn level_items(&self) -> &[CommandItem] {
         self.stack
             .last()
             .map(|level| level.items.as_slice())
@@ -1033,12 +1203,39 @@ impl CommandPaletteDelegate {
 
     fn refresh_commands(&mut self, cx: &App) {
         self.root_commands = build_commands(&self.sidebar, &self.editor_panel, cx);
+        self.connections = self
+            .root_commands
+            .iter()
+            .filter_map(|item| match &item.kind {
+                ItemKind::Connection(connection) => {
+                    Some((connection.connection_id, connection.clone()))
+                }
+                _ => None,
+            })
+            .collect();
         self.stack.clear();
         self.loading = false;
         self.error = None;
         self.query.clear();
         self.index_labels();
-        self.apply_filter();
+        self.apply_filter(cx);
+    }
+
+    /// What the list shows instead of rows when the table search has none.
+    fn empty_hint(&self, cx: &App) -> Option<SharedString> {
+        if self.mode() != Some(PaletteMode::Objects) || !self.objects.is_empty() {
+            return None;
+        }
+        let nothing_indexed = cx.try_global::<ObjectIndex>().is_none_or(|index| {
+            index.is_empty(|connection_id| self.connections.contains_key(&connection_id))
+        });
+        Some(if nothing_indexed {
+            t!("palette.objects.nothing_indexed").into()
+        } else if self.query.trim().is_empty() {
+            t!("palette.objects.start").into()
+        } else {
+            t!("palette.objects.no_match").into()
+        })
     }
 
     fn push_level(
@@ -1046,33 +1243,34 @@ impl CommandPaletteDelegate {
         crumb: SharedString,
         items: Vec<CommandItem>,
         placeholder: SharedString,
+        cx: &App,
     ) {
         self.stack.push(NavLevel {
             crumb,
             items,
             placeholder,
+            parent_query: std::mem::take(&mut self.query),
         });
         self.error = None;
-        self.query.clear();
         self.index_labels();
-        self.apply_filter();
+        self.apply_filter(cx);
     }
 
-    fn pop_level(&mut self) {
-        self.stack.pop();
-        self.error = None;
-        self.query.clear();
-        self.index_labels();
-        self.apply_filter();
+    fn pop_level(&mut self, cx: &App) {
+        let depth = self.stack.len().saturating_sub(1);
+        self.pop_to(depth, cx);
     }
 
-    /// Truncate the stack to `depth` levels (0 == root).
-    fn pop_to(&mut self, depth: usize) {
+    /// Truncate the stack to `depth` levels (0 == root), giving back the
+    /// query the level at `depth` was searched with.
+    fn pop_to(&mut self, depth: usize, cx: &App) {
+        if let Some(level) = self.stack.get_mut(depth) {
+            self.query = std::mem::take(&mut level.parent_query);
+        }
         self.stack.truncate(depth);
         self.error = None;
-        self.query.clear();
         self.index_labels();
-        self.apply_filter();
+        self.apply_filter(cx);
     }
 
     fn set_loading(&mut self, loading: bool) {
@@ -1089,7 +1287,15 @@ impl CommandPaletteDelegate {
     /// Breadcrumb labels including the root, from root to the current level.
     fn breadcrumbs(&self) -> Vec<SharedString> {
         let mut crumbs = Vec::with_capacity(self.stack.len() + 1);
-        crumbs.push(t!("palette.root_crumb").into());
+        let from_tables = self
+            .stack
+            .first()
+            .is_some_and(|level| !level.parent_query.starts_with(COMMAND_PREFIX));
+        crumbs.push(if from_tables {
+            t!("palette.root_crumb_tables").into()
+        } else {
+            t!("palette.root_crumb").into()
+        });
         crumbs.extend(self.stack.iter().map(|level| level.crumb.clone()));
         crumbs
     }
@@ -1106,7 +1312,7 @@ impl CommandPaletteDelegate {
         self.query = query.to_string();
         // Typing dismisses a stale connection error so the list reappears.
         self.error = None;
-        self.apply_filter();
+        self.apply_filter(cx);
         self.selected_index = if self.filtered.is_empty() {
             None
         } else {
@@ -1118,19 +1324,28 @@ impl CommandPaletteDelegate {
     /// Lower case the labels of the current level's items.
     fn index_labels(&mut self) {
         self.labels = self
-            .current_items()
+            .level_items()
             .iter()
             .map(|item| item.label.to_lowercase())
             .collect();
     }
 
-    fn apply_filter(&mut self) {
-        if self.query.is_empty() {
+    fn apply_filter(&mut self, cx: &App) {
+        if self.mode() == Some(PaletteMode::Objects) {
+            self.objects = self.search_objects(cx);
+            self.filtered = (0..self.objects.len()).collect();
+            return;
+        }
+        let query = match self.mode() {
+            Some(PaletteMode::Commands) => self.query[COMMAND_PREFIX.len_utf8()..].trim_start(),
+            _ => self.query.as_str(),
+        };
+        if query.is_empty() {
             self.filtered = (0..self.labels.len()).collect();
             return;
         }
 
-        let query: Vec<char> = self.query.to_lowercase().chars().collect();
+        let query: Vec<char> = query.to_lowercase().chars().collect();
         let mut scored: Vec<(usize, i64)> = self
             .labels
             .iter()
@@ -1140,6 +1355,38 @@ impl CommandPaletteDelegate {
         // Stable, so equal scores keep the order the items were added in.
         scored.sort_by_key(|&(_, score)| std::cmp::Reverse(score));
         self.filtered = scored.into_iter().map(|(ix, _)| ix).collect();
+    }
+
+    fn search_objects(&self, cx: &App) -> Vec<CommandItem> {
+        if self.query.trim().is_empty() {
+            return Vec::new();
+        }
+        let Some(index) = cx.try_global::<ObjectIndex>() else {
+            return Vec::new();
+        };
+        index
+            .search(&self.query, |connection_id| {
+                self.connections.contains_key(&connection_id)
+            })
+            .into_iter()
+            .filter_map(|object| {
+                let connection = self.connections.get(&object.connection_id)?;
+                Some(CommandItem {
+                    label: object.name.clone(),
+                    group: String::new(),
+                    kind: ItemKind::Object(ObjectRef {
+                        connection_id: object.connection_id,
+                        connection_name: connection.connection_name.clone(),
+                        db_type: connection.db_type,
+                        environment_type: connection.environment_type,
+                        database_name: object.database_name,
+                        schema_name: object.schema_name,
+                        name: object.name,
+                        kind: object.kind,
+                    }),
+                })
+            })
+            .collect()
     }
 
     /// The item shown at `row`.
@@ -1156,7 +1403,7 @@ impl CommandPaletteDelegate {
 /// How well `query` matches `text` as a subsequence, higher for runs of
 /// consecutive characters and for matches at the start of a word. `None`
 /// when it doesn't match. Both are expected in lower case.
-fn fuzzy_score(text: &str, query: &[char]) -> Option<i64> {
+pub(crate) fn fuzzy_score(text: &str, query: &[char]) -> Option<i64> {
     if query.is_empty() {
         return Some(0);
     }
@@ -1173,7 +1420,7 @@ fn fuzzy_score(text: &str, query: &[char]) -> Option<i64> {
             if last_match.is_some_and(|last| last + 1 == i) {
                 bonus += 10;
             }
-            if matches!(previous, None | Some(' ') | Some('-')) {
+            if matches!(previous, None | Some(' ' | '-' | '_' | '.')) {
                 bonus += 5;
             }
             score += bonus;
@@ -1252,6 +1499,29 @@ fn database_action_leaves(database: &DatabaseRef) -> Vec<CommandItem> {
             kind: ItemKind::Command(CommandType::OpenProcessList(database.clone())),
         });
     }
+    leaves
+}
+
+/// What can be done with a table or view found by the search.
+fn object_action_leaves(object: &ObjectRef) -> Vec<CommandItem> {
+    let group: String = t!("palette.groups.action").into();
+    let mut leaves = vec![CommandItem {
+        label: t!("palette.objects.query").into(),
+        group: group.clone(),
+        kind: ItemKind::Command(CommandType::QueryObject(object.clone())),
+    }];
+    if object.db_type.supports_table_operations() {
+        leaves.push(CommandItem {
+            label: t!("palette.objects.open_structure").into(),
+            group: group.clone(),
+            kind: ItemKind::Command(CommandType::OpenObjectStructure(object.clone())),
+        });
+    }
+    leaves.push(CommandItem {
+        label: t!("palette.objects.copy_name").into(),
+        group,
+        kind: ItemKind::Command(CommandType::CopyObjectName(object.clone())),
+    });
     leaves
 }
 
@@ -1584,6 +1854,8 @@ pub struct CommandPaletteItemElement {
     selected_bg: gpui::Hsla,
     selected_fg: gpui::Hsla,
     keybinding: Option<gpui_component::kbd::Kbd>,
+    /// The icon and its color, for a table or view.
+    object_icon: Option<(blanco_ui::IconName, gpui::Hsla)>,
 }
 
 impl CommandPaletteItemElement {
@@ -1604,7 +1876,13 @@ impl CommandPaletteItemElement {
             selected_bg,
             selected_fg,
             keybinding,
+            object_icon: None,
         }
+    }
+
+    fn object_icon(mut self, icon: blanco_ui::IconName, color: gpui::Hsla) -> Self {
+        self.object_icon = Some((icon, color));
+        self
     }
 }
 
@@ -1633,6 +1911,59 @@ impl IntoElement for CommandPaletteItemElement {
             self.muted_color
         };
         let navigable = self.command.is_navigable();
+        if let ItemKind::Object(object) = &self.command.kind {
+            let (icon, icon_color) = self
+                .object_icon
+                .unwrap_or((blanco_ui::IconName::Sheet, group_color));
+            return div()
+                .id(id)
+                .w_full()
+                .px_2()
+                .py_1()
+                .rounded(px(4.))
+                .cursor_pointer()
+                .when(selected, |el| el.bg(selected_bg).text_color(selected_fg))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .text_sm()
+                        .child(
+                            gpui_component::Icon::new(icon)
+                                .size_4()
+                                .flex_shrink_0()
+                                .text_color(icon_color),
+                        )
+                        .child(div().flex_shrink_0().child(object.name.clone()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(group_color)
+                                .child(object.location()),
+                        )
+                        // The connection is a column of its own, as in the
+                        // editor's completions, so rows line up by it.
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .max_w(px(160.))
+                                .truncate()
+                                .text_xs()
+                                .text_color(group_color)
+                                .child(object.connection_name.clone()),
+                        )
+                        .child(
+                            div()
+                                .w(px(8.))
+                                .flex_shrink_0()
+                                .text_color(group_color)
+                                .when(selected, |this| this.child("›")),
+                        ),
+                );
+        }
         div()
             .id(id)
             .w_full()
@@ -1682,7 +2013,14 @@ impl ListDelegate for CommandPaletteDelegate {
             ItemKind::Command(ct) => keybinding_for_command(ct, window),
             _ => None,
         };
-        Some(CommandPaletteItemElement::new(
+        let object_icon = match &command.kind {
+            ItemKind::Object(object) => {
+                let (icon, color) = object.icon();
+                Some((icon, color(theme)))
+            }
+            _ => None,
+        };
+        let element = CommandPaletteItemElement::new(
             ix,
             command,
             selected,
@@ -1690,7 +2028,11 @@ impl ListDelegate for CommandPaletteDelegate {
             selected_bg,
             selected_fg,
             keybinding,
-        ))
+        );
+        Some(match object_icon {
+            Some((icon, color)) => element.object_icon(icon, color),
+            None => element,
+        })
     }
 
     fn perform_search(
@@ -1700,7 +2042,7 @@ impl ListDelegate for CommandPaletteDelegate {
         cx: &mut Context<ListState<Self>>,
     ) -> gpui::Task<()> {
         self.query = query.to_string();
-        self.apply_filter();
+        self.apply_filter(cx);
         cx.notify();
         gpui::Task::ready(())
     }
@@ -1806,6 +2148,7 @@ mod visual_tests {
 
             let db_service = DatabaseService::new(runtime_handle);
             cx.set_global(db_service);
+            crate::object_index::ObjectIndex::init(cx);
 
             let settings = AppSettings::new(Settings::default());
             cx.set_global(settings);
@@ -1853,7 +2196,7 @@ mod visual_tests {
         );
 
         palette.update_in(&mut cx, |p, window, cx| {
-            p.set_query_for_test("format sql", window, cx);
+            p.set_query_for_test(">format sql", window, cx);
         });
         cx.run_until_parked();
 
@@ -1921,7 +2264,7 @@ mod visual_tests {
         cx.run_until_parked();
 
         palette.update_in(&mut cx, |p, window, cx| {
-            p.set_query_for_test("toggle sidebar", window, cx);
+            p.set_query_for_test("> toggle sidebar", window, cx);
         });
         cx.run_until_parked();
 
@@ -1934,6 +2277,88 @@ mod visual_tests {
         assert_ne!(
             collapsed_before, collapsed_after,
             "executing Toggle Sidebar command should flip sidebar_collapsed"
+        );
+    }
+
+    /// Without the command prefix the palette searches the tables and views
+    /// the index holds, on every connection, and the prefix brings the
+    /// commands back.
+    #[gpui::test]
+    async fn palette_searches_indexed_tables_without_the_prefix(cx: &mut TestAppContext) {
+        use crate::app::GoToTable;
+        use crate::object_index::ObjectIndex;
+        use blanco_core::EntityType;
+
+        let (app, window_handle) = setup_app(cx);
+        let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+        cx.run_until_parked();
+
+        let connection_id = cx.update(|_, cx| {
+            app.read(cx)
+                .sidebar()
+                .read(cx)
+                .connections
+                .iter()
+                .find_map(|connection| connection.id)
+                .expect("the seeded connection")
+        });
+        cx.update(|_, cx| {
+            ObjectIndex::record_schema(
+                connection_id,
+                "shop".into(),
+                Some("public".into()),
+                vec![
+                    ("product_reviews".into(), EntityType::Table),
+                    ("products".into(), EntityType::Table),
+                    ("orders".into(), EntityType::Table),
+                ],
+                cx,
+            );
+            ObjectIndex::record_schema(
+                connection_id,
+                "archive".into(),
+                Some("public".into()),
+                vec![("product_reviews".into(), EntityType::View)],
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let palette = app.read_with(&cx, |app, _| app.command_palette().clone());
+        cx.update(|window, cx| {
+            let handle = app.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+            window.dispatch_action(Box::new(GoToTable), cx);
+        });
+        cx.run_until_parked();
+
+        palette.update_in(&mut cx, |p, window, cx| {
+            p.set_query_for_test("product_", window, cx);
+        });
+        let labels = palette.read_with(&cx, |p, cx| p.filtered_labels(cx));
+        assert_eq!(
+            labels,
+            vec!["product_reviews", "product_reviews"],
+            "both databases' product_reviews and nothing else, got {labels:?}"
+        );
+
+        palette.update_in(&mut cx, |p, window, cx| {
+            p.set_query_for_test("archive.prod", window, cx);
+        });
+        let objects = palette.read_with(&cx, |p, cx| p.filtered_objects(cx));
+        assert_eq!(
+            objects,
+            vec![("archive".to_string(), "product_reviews".to_string())],
+            "a database in front narrows the search to it"
+        );
+
+        palette.update_in(&mut cx, |p, window, cx| {
+            p.set_query_for_test(">product", window, cx);
+        });
+        let labels = palette.read_with(&cx, |p, cx| p.filtered_labels(cx));
+        assert!(
+            !labels.iter().any(|label| label == "product_reviews"),
+            "the command prefix searches commands only, got {labels:?}"
         );
     }
 

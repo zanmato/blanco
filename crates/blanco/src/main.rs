@@ -32,6 +32,7 @@ mod keybindings;
 mod logging;
 mod mcp;
 mod name_filter;
+mod object_index;
 mod redis_completion;
 mod redis_syntax;
 mod result_ext;
@@ -195,6 +196,7 @@ fn main() {
         db_service.set_secret_prompt(secret_prompt::DialogSecretPrompt::install(cx));
         cx.set_global(db_service);
         mcp::McpService::init(cx);
+        object_index::ObjectIndex::init(cx);
 
         // Load connections from app database and add them to the database service
         let app_database = AppDatabase::global(cx).clone();

@@ -1,8 +1,40 @@
 _version: 2
 palette:
   placeholder:
-    en: "Type a command or search"
-    sv: "Skriv ett kommando eller sök"
+    en: "Search tables and views, or type > for commands"
+    sv: "Sök tabeller och vyer, eller skriv > för kommandon"
+  objects:
+    start:
+      en: "Type part of a table or view name. Narrow it with database.schema. in front, or start with > for commands."
+      sv: "Skriv en del av namnet på en tabell eller vy. Avgränsa med databas.schema. framför, eller börja med > för kommandon."
+    no_match:
+      en: "No table or view matches. Tables are indexed after you connect, and a connection's menu refreshes its index."
+      sv: "Ingen tabell eller vy matchar. Tabeller indexeras när du ansluter, och en anslutnings meny uppdaterar dess index."
+    nothing_indexed:
+      en: "No tables are indexed yet. Connect to a database and its tables and views become searchable here. Type > for commands."
+      sv: "Inga tabeller är indexerade än. Anslut till en databas så blir dess tabeller och vyer sökbara här. Skriv > för kommandon."
+    query:
+      en: "Query"
+      sv: "Fråga"
+    open_structure:
+      en: "Open structure"
+      sv: "Öppna struktur"
+    copy_name:
+      en: "Copy name"
+      sv: "Kopiera namn"
+  index:
+    indexing:
+      en: "Indexing %{connection} for search"
+      sv: "Indexerar %{connection} för sökning"
+    indexed:
+      en: "Indexed %{connection} for search"
+      sv: "Indexerade %{connection} för sökning"
+    partly_indexed:
+      en: "Indexed %{connection}, except %{databases}"
+      sv: "Indexerade %{connection}, utom %{databases}"
+    failed:
+      en: "Could not index %{connection}: %{error}"
+      sv: "Kunde inte indexera %{connection}: %{error}"
   search_actions:
     en: "Search actions"
     sv: "Sök åtgärder"
@@ -15,6 +47,9 @@ palette:
   root_crumb:
     en: "Commands"
     sv: "Kommandon"
+  root_crumb_tables:
+    en: "Tables and views"
+    sv: "Tabeller och vyer"
   groups:
     query:
       en: "Query"

@@ -589,6 +589,9 @@ settings:
       ToggleCommandPalette:
         en: Toggle command palette
         sv: Visa eller dölj kommandopaletten
+      GoToTable:
+        en: Go to table or view
+        sv: Gå till tabell eller vy
       ToggleSidebar:
         en: Toggle sidebar
         sv: Visa eller dölj sidopanelen

@@ -20,6 +20,7 @@ use crate::connections::{
     ChildTables, ConnectionsPanel, CreateNewQueryTabParams, TreeItemIcon, TreeItemKind,
     TreeItemMetadata,
 };
+use crate::object_index::{IndexTarget, ObjectIndex};
 
 use blanco_ui::{
     IconName, SizeIndicator,
@@ -466,12 +467,32 @@ impl TreeDelegate for ConnectionsTreeDelegate {
                     schema_name: None,
                     environment_type: metadata.environment_type,
                 });
+                let indexable = metadata.db_type.supports_sql() && connection_id >= 0;
                 let menu = menu
                     .item(PopupMenuItem::new(t!("sidebar.menu.refresh")).on_click(
                         window.listener_for(&self.parent, move |this, _event, _window, cx| {
                             this.refresh_connection(connection_id, cx);
                         }),
                     ))
+                    .when(indexable, |menu| {
+                        menu.item(
+                            PopupMenuItem::new(t!("sidebar.menu.refresh_search_index"))
+                                .disabled(ObjectIndex::is_indexing(connection_id, cx))
+                                .on_click(window.listener_for(
+                                    &self.parent,
+                                    move |this, _event, _window, cx| {
+                                        if let Some(target) = this
+                                            .connections
+                                            .iter()
+                                            .find(|connection| connection.id == Some(connection_id))
+                                            .and_then(IndexTarget::from_connection)
+                                        {
+                                            ObjectIndex::index_connection(target, cx);
+                                        }
+                                    },
+                                )),
+                        )
+                    })
                     .when_some(key_listing, |menu, (pattern, truncated)| {
                         let filter_label = if pattern == "*" {
                             t!("sidebar.menu.filter_keys").into_owned()

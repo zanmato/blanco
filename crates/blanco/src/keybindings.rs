@@ -2,11 +2,11 @@ use crate::app::{
     ActivateNextTab, ActivatePreviousTab, CancelQuery, CloseActiveTab, CloseAllTabs,
     CloseOtherTabs, CloseTabsToTheLeft, CloseTabsToTheRight, CloseWindow, CommitChanges,
     CopySelection, DecreaseEditorFontSize, ExplainAnalyzeQuery, ExplainQuery, ExportTableData,
-    FormatQuery, ImportTableData, IncreaseEditorFontSize, LowerCaseKeywords, NewQueryTab,
-    NewWindow, OpenReferencedRow, OpenSettings, OpenTerminal, RefreshConnections, ReopenClosedTab,
-    ResetEditorFontSize, RollbackChanges, RunQuery, SaveTab, SaveTabAs, ToggleCommandPalette,
-    ToggleFilterBar, ToggleFocusEditorResults, ToggleLineComment, ToggleResults, ToggleRowDetail,
-    ToggleSidebar, UpperCaseKeywords,
+    FormatQuery, GoToTable, ImportTableData, IncreaseEditorFontSize, LowerCaseKeywords,
+    NewQueryTab, NewWindow, OpenReferencedRow, OpenSettings, OpenTerminal, RefreshConnections,
+    ReopenClosedTab, ResetEditorFontSize, RollbackChanges, RunQuery, SaveTab, SaveTabAs,
+    ToggleCommandPalette, ToggleFilterBar, ToggleFocusEditorResults, ToggleLineComment,
+    ToggleResults, ToggleRowDetail, ToggleSidebar, UpperCaseKeywords,
 };
 use crate::settings::Settings;
 use crate::snippets_panel::{DuplicateSnippet, RenameSnippet};
@@ -206,7 +206,13 @@ pub const CUSTOMIZABLE_BINDINGS: &[BindingDef] = &[
     BindingDef {
         action: "ToggleCommandPalette",
         group: "View",
-        default: "secondary-k",
+        default: "secondary-shift-p",
+        context: None,
+    },
+    BindingDef {
+        action: "GoToTable",
+        group: "View",
+        default: "secondary-p",
         context: None,
     },
     BindingDef {
@@ -414,6 +420,7 @@ fn key_binding(
         "UpperCaseKeywords" => Box::new(UpperCaseKeywords),
         "LowerCaseKeywords" => Box::new(LowerCaseKeywords),
         "ToggleCommandPalette" => Box::new(ToggleCommandPalette),
+        "GoToTable" => Box::new(GoToTable),
         "ToggleFilterBar" => Box::new(ToggleFilterBar),
         "NewWindow" => Box::new(NewWindow),
         "CloseWindow" => Box::new(CloseWindow),
