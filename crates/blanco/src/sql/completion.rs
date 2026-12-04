@@ -1276,8 +1276,9 @@ impl CompletionProvider for SqlCompletionProvider {
         cx: &mut App,
     ) -> Task<Result<CompletionResponse>> {
         let rope_clone = rope.clone();
-        let snippets = crate::snippet_completion::SnippetTriggers::for_kind(
+        let snippets = crate::snippet_completion::SnippetTriggers::for_editor(
             app_database::EditorKind::Query,
+            Some(self.driver),
             cx,
         );
         let provider = self.with_fetch_timeout(
@@ -1373,11 +1374,7 @@ impl CompletionProvider for SqlCompletionProvider {
                 let snippet_items = if matches!(plan, CompletionPlan::Nothing) {
                     Vec::new()
                 } else {
-                    crate::snippet_completion::snippet_items(
-                        &snippets,
-                        &context.current_word,
-                        range,
-                    )
+                    crate::snippet_completion::snippet_completions(&snippets, &rope_clone, offset)
                 };
 
                 let mut groups = match plan {

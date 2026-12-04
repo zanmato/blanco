@@ -1,6 +1,44 @@
 use sqlx::Row;
 
+use blanco_core::DatabaseType;
+
 use crate::{AppDatabase, EditorKind, SnippetData};
+
+/// How a trigger's database types are stored: their names, comma separated,
+/// or NULL for every type.
+fn encode_database_types(types: &[DatabaseType]) -> Option<String> {
+    (!types.is_empty()).then(|| {
+        types
+            .iter()
+            .map(DatabaseType::as_str)
+            .collect::<Vec<_>>()
+            .join(",")
+    })
+}
+
+/// A stored list of database types, leaving out names this build does not
+/// know, such as a backend a newer build added.
+fn decode_database_types(stored: Option<String>) -> Vec<DatabaseType> {
+    stored
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|name| DatabaseType::from_db_type_str(name.trim()))
+        .collect()
+}
+
+fn snippet_from_row(row: &sqlx::sqlite::SqliteRow) -> SnippetData {
+    SnippetData {
+        id: Some(row.get(0)),
+        name: row.get(1),
+        content: row.get(2),
+        parent_id: row.get(3),
+        is_group: row.get::<i64, _>(4) != 0,
+        position: row.get(5),
+        kind: EditorKind::from_stored(&row.get::<String, _>(6)),
+        trigger: row.get(7),
+        trigger_database_types: decode_database_types(row.get(8)),
+    }
+}
 
 impl AppDatabase {
     pub async fn save_snippet(&self, snippet: &SnippetData) -> Result<i64, sqlx::Error> {
@@ -12,7 +50,7 @@ impl AppDatabase {
                 sqlx::query(
                     r#"
                     UPDATE snippets
-                    SET name = ?, content = ?, kind = ?, parent_id = ?, is_group = ?, position = ?, trigger_word = ?, updated_at = ?
+                    SET name = ?, content = ?, kind = ?, parent_id = ?, is_group = ?, position = ?, trigger_word = ?, trigger_database_types = ?, updated_at = ?
                     WHERE id = ?
                     "#,
                 )
@@ -23,6 +61,7 @@ impl AppDatabase {
                 .bind(snippet.is_group as i64)
                 .bind(snippet.position)
                 .bind(&snippet.trigger)
+                .bind(encode_database_types(&snippet.trigger_database_types))
                 .bind(now)
                 .bind(id)
                 .execute(&pool)
@@ -31,8 +70,8 @@ impl AppDatabase {
             } else {
                 let result = sqlx::query(
                     r#"
-                    INSERT INTO snippets (name, content, kind, parent_id, is_group, position, trigger_word, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO snippets (name, content, kind, parent_id, is_group, position, trigger_word, trigger_database_types, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     "#,
                 )
                 .bind(&snippet.name)
@@ -42,6 +81,7 @@ impl AppDatabase {
                 .bind(snippet.is_group as i64)
                 .bind(snippet.position)
                 .bind(&snippet.trigger)
+                .bind(encode_database_types(&snippet.trigger_database_types))
                 .bind(now)
                 .bind(now)
                 .execute(&pool)
@@ -58,7 +98,7 @@ impl AppDatabase {
         self.run(async move {
             let rows = sqlx::query(
                 r#"
-                SELECT id, name, content, parent_id, is_group, position, kind, trigger_word
+                SELECT id, name, content, parent_id, is_group, position, kind, trigger_word, trigger_database_types
                 FROM snippets
                 ORDER BY position, name
                 "#,
@@ -66,19 +106,7 @@ impl AppDatabase {
             .fetch_all(&pool)
             .await?;
 
-            let snippets = rows
-                .into_iter()
-                .map(|row| SnippetData {
-                    id: Some(row.get(0)),
-                    name: row.get(1),
-                    content: row.get(2),
-                    parent_id: row.get(3),
-                    is_group: row.get::<i64, _>(4) != 0,
-                    position: row.get(5),
-                    kind: EditorKind::from_stored(&row.get::<String, _>(6)),
-                    trigger: row.get(7),
-                })
-                .collect();
+            let snippets = rows.iter().map(snippet_from_row).collect();
 
             Ok(snippets)
         })
@@ -90,7 +118,7 @@ impl AppDatabase {
         self.run(async move {
             let row = sqlx::query(
                 r#"
-                SELECT id, name, content, parent_id, is_group, position, kind, trigger_word
+                SELECT id, name, content, parent_id, is_group, position, kind, trigger_word, trigger_database_types
                 FROM snippets
                 WHERE id = ?
                 "#,
@@ -99,20 +127,7 @@ impl AppDatabase {
             .fetch_optional(&pool)
             .await?;
 
-            if let Some(row) = row {
-                Ok(Some(SnippetData {
-                    id: Some(row.get(0)),
-                    name: row.get(1),
-                    content: row.get(2),
-                    parent_id: row.get(3),
-                    is_group: row.get::<i64, _>(4) != 0,
-                    position: row.get(5),
-                    kind: EditorKind::from_stored(&row.get::<String, _>(6)),
-                    trigger: row.get(7),
-                }))
-            } else {
-                Ok(None)
-            }
+            Ok(row.as_ref().map(snippet_from_row))
         })
         .await
     }
@@ -142,18 +157,48 @@ impl AppDatabase {
         content: &str,
         kind: EditorKind,
         trigger: Option<&str>,
+        trigger_database_types: &[DatabaseType],
     ) -> Result<(), sqlx::Error> {
         let pool = self.pool();
         let content = content.to_string();
         let trigger = trigger.map(str::to_string);
+        let database_types = encode_database_types(trigger_database_types);
         let now = chrono::Utc::now().timestamp();
         self.run(async move {
             sqlx::query(
-                "UPDATE snippets SET content = ?, kind = ?, trigger_word = ?, updated_at = ? WHERE id = ?",
+                "UPDATE snippets SET content = ?, kind = ?, trigger_word = ?, trigger_database_types = ?, updated_at = ? WHERE id = ?",
             )
             .bind(content)
             .bind(kind.as_str())
             .bind(trigger)
+            .bind(database_types)
+            .bind(now)
+            .bind(id)
+            .execute(&pool)
+            .await?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Set or clear a snippet's trigger and the database types it is
+    /// offered in, leaving its text and kind as they are.
+    pub async fn update_snippet_trigger(
+        &self,
+        id: i64,
+        trigger: Option<&str>,
+        trigger_database_types: &[DatabaseType],
+    ) -> Result<(), sqlx::Error> {
+        let pool = self.pool();
+        let trigger = trigger.map(str::to_string);
+        let database_types = encode_database_types(trigger_database_types);
+        let now = chrono::Utc::now().timestamp();
+        self.run(async move {
+            sqlx::query(
+                "UPDATE snippets SET trigger_word = ?, trigger_database_types = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(trigger)
+            .bind(database_types)
             .bind(now)
             .bind(id)
             .execute(&pool)
@@ -227,6 +272,7 @@ mod tests {
             is_group: false,
             position: 0,
             trigger: None,
+            trigger_database_types: Vec::new(),
         }
     }
 
@@ -276,7 +322,7 @@ mod tests {
         let id = db.save_snippet(&child).await.unwrap();
 
         db.rename_snippet(id, "row counts").await.unwrap();
-        db.update_snippet_body(id, "SELECT 2", EditorKind::Script, Some("rc"))
+        db.update_snippet_body(id, "SELECT 2", EditorKind::Script, Some("rc"), &[])
             .await
             .unwrap();
 
@@ -359,5 +405,46 @@ mod tests {
             .expect("snippet should exist");
         assert_eq!(loaded.kind, EditorKind::Script);
         assert_eq!(loaded.content, "db.query('SELECT 1');");
+    }
+
+    #[tokio::test]
+    async fn a_trigger_keeps_the_database_types_it_is_offered_in() {
+        let db = in_memory_db().await;
+        let id = db
+            .save_snippet(&snippet("bloat", "SELECT 1", EditorKind::Query))
+            .await
+            .unwrap();
+        let loaded = db.get_snippet_by_id(id).await.unwrap().unwrap();
+        assert!(loaded.trigger_database_types.is_empty());
+
+        db.update_snippet_trigger(
+            id,
+            Some("bloat"),
+            &[DatabaseType::PostgreSQL, DatabaseType::CockroachDb],
+        )
+        .await
+        .unwrap();
+        let loaded = db.get_snippet_by_id(id).await.unwrap().unwrap();
+        assert_eq!(loaded.trigger.as_deref(), Some("bloat"));
+        assert_eq!(
+            loaded.trigger_database_types,
+            vec![DatabaseType::PostgreSQL, DatabaseType::CockroachDb]
+        );
+        assert_eq!(loaded.content, "SELECT 1", "the text stays");
+
+        db.update_snippet_trigger(id, None, &[]).await.unwrap();
+        let loaded = db.load_snippets().await.unwrap().remove(0);
+        assert_eq!(loaded.trigger, None);
+        assert!(loaded.trigger_database_types.is_empty());
+    }
+
+    #[test]
+    fn unknown_stored_database_types_are_left_out() {
+        assert_eq!(
+            decode_database_types(Some("PostgreSQL,Oracle, SQLite".into())),
+            vec![DatabaseType::PostgreSQL, DatabaseType::SQLite]
+        );
+        assert!(decode_database_types(None).is_empty());
+        assert_eq!(encode_database_types(&[]), None);
     }
 }

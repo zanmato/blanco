@@ -437,6 +437,51 @@ editor:
     trigger_single_word:
       en: "A trigger is a single word, without spaces."
       sv: "Ett utlösarord är ett enda ord utan mellanslag."
+    trigger_characters:
+      en: "Start with a letter or _, then use letters, digits, _ and -."
+      sv: "Börja med en bokstav eller _, och använd sedan bokstäver, siffror, _ och -."
+    trigger_hint:
+      en: "One word: letters, digits, _ and -."
+      sv: "Ett ord: bokstäver, siffror, _ och -."
+    trigger_taken:
+      en: "Also the trigger of %{name}. Both are offered."
+      sv: "Är också utlösarord för %{name}. Båda erbjuds."
+    add_trigger:
+      en: "Add trigger"
+      sv: "Lägg till utlösarord"
+    edit_trigger:
+      en: "Edit trigger"
+      sv: "Ändra utlösarord"
+    remove_trigger:
+      en: "Remove trigger"
+      sv: "Ta bort utlösarord"
+    trigger_title:
+      en: "Insert by typing a word"
+      sv: "Infoga genom att skriva ett ord"
+    trigger_explanation_query:
+      en: "Type the trigger in a query tab and this snippet shows up in the completions. Pick it to insert the snippet, then Tab moves between its placeholders."
+      sv: "Skriv utlösarordet i en frågeflik så visas kodsnutten bland förslagen. Välj den för att infoga kodsnutten, och flytta sedan mellan dess platshållare med Tabb."
+    trigger_explanation_script:
+      en: "Type the trigger in a script tab and this snippet shows up in the completions. Pick it to insert the snippet, then Tab moves between its placeholders."
+      sv: "Skriv utlösarordet i en skriptflik så visas kodsnutten bland förslagen. Välj den för att infoga kodsnutten, och flytta sedan mellan dess platshållare med Tabb."
+    trigger_label:
+      en: "Trigger"
+      sv: "Utlösarord"
+    works_in:
+      en: "Works in"
+      sv: "Fungerar i"
+    works_in_all:
+      en: "All connections"
+      sv: "Alla anslutningar"
+    works_in_chosen:
+      en: "Chosen database types"
+      sv: "Valda databastyper"
+    works_in_none_chosen:
+      en: "Pick at least one database type."
+      sv: "Välj minst en databastyp."
+    set_trigger:
+      en: "Set trigger"
+      sv: "Använd utlösarord"
     kind_query:
       en: "Query"
       sv: "Fråga"

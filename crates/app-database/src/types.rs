@@ -132,6 +132,8 @@ pub struct SnippetData {
     /// A word that offers the snippet in completion. Snippet text may hold
     /// tab stops (`$1`, `${1:default}`, `$0`) for where the caret lands.
     pub trigger: Option<String>,
+    /// The database types whose tabs offer the trigger, every one when empty.
+    pub trigger_database_types: Vec<DatabaseType>,
 }
 
 /// Data for a database connection

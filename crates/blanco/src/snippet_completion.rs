@@ -5,7 +5,9 @@
 use std::sync::Arc;
 
 use app_database::{EditorKind, SnippetData};
+use database::DatabaseType;
 use gpui::{App, Global};
+use gpui_component::input::{Rope, RopeExt};
 use lsp_types::{
     CompletionItem, CompletionItemKind, CompletionTextEdit, Documentation, InsertTextFormat,
     MarkupContent, MarkupKind, Range, TextEdit,
@@ -28,14 +30,26 @@ impl SnippetTriggers {
         cx.set_global(Self(Arc::new(triggered)));
     }
 
-    /// The triggered snippets meant for editors of `kind`.
-    pub fn for_kind(kind: EditorKind, cx: &App) -> Vec<SnippetData> {
+    /// Every snippet with a trigger.
+    pub fn all(cx: &App) -> Vec<SnippetData> {
+        cx.try_global::<Self>()
+            .map(|triggers| triggers.0.as_ref().clone())
+            .unwrap_or_default()
+    }
+
+    /// The triggered snippets meant for editors of `kind` on `database_type`.
+    /// An editor bound to no connection, as a snippet's own, gets them all.
+    pub fn for_editor(
+        kind: EditorKind,
+        database_type: Option<DatabaseType>,
+        cx: &App,
+    ) -> Vec<SnippetData> {
         cx.try_global::<Self>()
             .map(|triggers| {
                 triggers
                     .0
                     .iter()
-                    .filter(|snippet| snippet.kind == kind)
+                    .filter(|snippet| snippet.kind == kind && offered_in(snippet, database_type))
                     .cloned()
                     .collect()
             })
@@ -43,10 +57,58 @@ impl SnippetTriggers {
     }
 }
 
+/// Whether `snippet`'s trigger works on `database_type`: it names no types,
+/// or that one.
+pub fn offered_in(snippet: &SnippetData, database_type: Option<DatabaseType>) -> bool {
+    match database_type {
+        Some(database_type) => {
+            snippet.trigger_database_types.is_empty()
+                || snippet.trigger_database_types.contains(&database_type)
+        }
+        None => true,
+    }
+}
+
+/// Whether `character` can be part of a trigger. A trigger starts with a
+/// letter or `_`, and `-` may join its words, as in `ten-ago`.
+pub fn is_trigger_character(character: char) -> bool {
+    character.is_alphanumeric() || character == '_' || character == '-'
+}
+
+/// The trigger being typed at the end of `before_cursor`. It reaches back
+/// across `-`, which ends the word the rest of completion sees, so `ten-a`
+/// still narrows to `ten-ago`. Leading dashes belong to what came before,
+/// such as a `--` comment or a minus sign.
+fn typed_trigger(before_cursor: &str) -> &str {
+    let start = before_cursor
+        .char_indices()
+        .rev()
+        .find(|(_, character)| !is_trigger_character(*character))
+        .map_or(0, |(index, character)| index + character.len_utf8());
+    before_cursor[start..].trim_start_matches('-')
+}
+
+/// Completion items for the snippets whose trigger starts with what is typed
+/// before `offset`, each replacing all of it.
+pub fn snippet_completions(
+    snippets: &[SnippetData],
+    rope: &Rope,
+    offset: usize,
+) -> Vec<CompletionItem> {
+    let offset = offset.min(rope.len());
+    let before_cursor = rope.slice(0..offset).to_string();
+    let typed = typed_trigger(&before_cursor);
+    let range = Range::new(
+        rope.offset_to_position(offset - typed.len()),
+        rope.offset_to_position(offset),
+    );
+    snippet_items(snippets, typed, range)
+}
+
 /// Completion items for the snippets whose trigger starts with
 /// `current_word`, ignoring case. Nothing is offered for an empty word, so
 /// snippets do not crowd every list.
-pub fn snippet_items(
+fn snippet_items(
     snippets: &[SnippetData],
     current_word: &str,
     range: Range,
@@ -98,6 +160,7 @@ mod tests {
             is_group: false,
             position: 0,
             trigger: Some(trigger.to_string()),
+            trigger_database_types: Vec::new(),
         }
     }
 
@@ -124,5 +187,43 @@ mod tests {
 
         assert!(snippet_items(&snippets, "", range).is_empty());
         assert!(snippet_items(&snippets, "zz", range).is_empty());
+    }
+
+    #[test]
+    fn a_limited_trigger_is_offered_only_in_its_database_types() {
+        let mut limited = snippet("bloat", "SELECT 1");
+        limited.trigger_database_types = vec![DatabaseType::PostgreSQL, DatabaseType::CockroachDb];
+        assert!(offered_in(&limited, Some(DatabaseType::PostgreSQL)));
+        assert!(offered_in(&limited, Some(DatabaseType::CockroachDb)));
+        assert!(!offered_in(&limited, Some(DatabaseType::SQLite)));
+        assert!(
+            offered_in(&limited, None),
+            "a snippet's own editor, bound to no connection, offers every trigger"
+        );
+
+        let everywhere = snippet("sel", "SELECT 1");
+        assert!(offered_in(&everywhere, Some(DatabaseType::SQLite)));
+    }
+
+    #[test]
+    fn a_typed_trigger_reaches_back_across_dashes() {
+        assert_eq!(typed_trigger("SELECT ten-a"), "ten-a");
+        assert_eq!(typed_trigger("x - ten"), "ten");
+        assert_eq!(typed_trigger("--ten"), "ten");
+        assert_eq!(typed_trigger("(sel"), "sel");
+        assert_eq!(typed_trigger("SELECT "), "");
+
+        let snippets = [snippet("ten-ago", "now() - interval '10 minutes'")];
+        let rope = Rope::from("SELECT ten-a");
+        let items = snippet_completions(&snippets, &rope, rope.len());
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].text_edit,
+            Some(CompletionTextEdit::Edit(TextEdit::new(
+                Range::new(Position::new(0, 7), Position::new(0, 12)),
+                "now() - interval '10 minutes'".to_string()
+            ))),
+            "the whole of ten-a is replaced"
+        );
     }
 }

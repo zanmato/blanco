@@ -402,6 +402,21 @@ with the open brackets closed (`open_brackets`, which also finds a cursor in
 a comment or string). Only a script that still does not parse falls back to
 the textual `classify`.
 
+## Snippet triggers
+
+A snippet with a trigger word is offered in completion when the word's
+prefix is typed (`snippet_completion::SnippetTriggers`, a global the
+sidebar's snippet load fills). A trigger may join words with `-` (`ten-ago`), so
+`snippet_completions` reads its own prefix back across dashes rather than
+the completion context's word, which a `-` ends. `snippets.trigger_database_types` limits it
+to database types, stored as `DatabaseType::as_str` names, empty for every
+type. Editors ask `SnippetTriggers::for_editor` with their tab's type, and
+the snippet editor's own script completion passes none, which offers every
+trigger. The editor's Add trigger popover stores a trigger on a stored
+snippet at once with `update_snippet_trigger`, and dispatches
+`RefreshSnippets` from its code editor's focus handle: `App::dispatch_action`
+follows window focus, which nothing may hold once the popover closes.
+
 ## Table search
 
 The command palette searches tables and views by name across every saved

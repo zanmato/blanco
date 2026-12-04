@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 /// Schema version stored in SQLite's `PRAGMA user_version`. Bump it and append
 /// a step to [`MIGRATIONS`] for every schema change.
-pub const SCHEMA_VERSION: i64 = 16;
+pub const SCHEMA_VERSION: i64 = 17;
 
 /// The complete schema for a fresh database, at [`SCHEMA_VERSION`]. Keep it in
 /// sync with the migrations: a database created from this must be identical
@@ -93,6 +93,7 @@ const BASELINE: &[&str] = &[
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
         trigger_word TEXT,
+        trigger_database_types TEXT,
         FOREIGN KEY (parent_id) REFERENCES snippets(id) ON DELETE CASCADE
     )
     "#,
@@ -247,6 +248,7 @@ const MIGRATIONS: &[Migration] = &[
     |pool| Box::pin(migrate_v13_to_v14(pool)),
     |pool| Box::pin(migrate_v14_to_v15(pool)),
     |pool| Box::pin(migrate_v15_to_v16(pool)),
+    |pool| Box::pin(migrate_v16_to_v17(pool)),
 ];
 
 /// Columns that may be missing from an unversioned database, per table, in the
@@ -474,6 +476,13 @@ async fn migrate_v15_to_v16(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         .execute(&mut *transaction)
         .await?;
     transaction.commit().await
+}
+
+async fn migrate_v16_to_v17(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    sqlx::query("ALTER TABLE snippets ADD COLUMN trigger_database_types TEXT")
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 async fn existing_columns(pool: &SqlitePool, table: &str) -> Result<Vec<String>, sqlx::Error> {

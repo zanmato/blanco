@@ -160,6 +160,8 @@ impl SnippetsPanel {
             name: snippet.name.clone(),
             is_group: snippet.is_group,
             parent_id: snippet.parent_id,
+            trigger: snippet.trigger.clone(),
+            trigger_database_types: snippet.trigger_database_types.clone(),
         };
 
         let mut item = TreeItem::new(id, label).expanded(true);
@@ -316,6 +318,7 @@ impl SnippetsPanel {
             is_group,
             position: self.next_position(parent_id),
             trigger: None,
+            trigger_database_types: Vec::new(),
         };
         self.insert_then_rename(snippet, !is_group, window, cx);
     }
@@ -345,6 +348,7 @@ impl SnippetsPanel {
             ),
             position: self.next_position(original.parent_id),
             trigger: None,
+            trigger_database_types: Vec::new(),
             ..original
         };
         self.insert_then_rename(copy, false, window, cx);
@@ -648,6 +652,7 @@ mod tests {
                 is_group,
                 position,
                 trigger: None,
+                trigger_database_types: Vec::new(),
             };
 
         vec![

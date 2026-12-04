@@ -1,8 +1,8 @@
 use crate::snippets_panel::{DropPlacement, SnippetsPanel};
-use gpui::ClickEvent;
 use gpui::{
     App, Entity, InteractiveElement, ParentElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
+use gpui::{ClickEvent, StatefulInteractiveElement as _};
 use gpui_component::{ActiveTheme, Icon, Sizable as _, h_flex, input::Input};
 use gpui_component::{
     label::Label,
@@ -25,6 +25,8 @@ pub struct SnippetItemMetadata {
     pub name: String,
     pub is_group: bool,
     pub parent_id: Option<i64>,
+    pub trigger: Option<String>,
+    pub trigger_database_types: Vec<database::DatabaseType>,
 }
 
 /// Delegate for handling the snippets tree rendering and drag and drop
@@ -50,6 +52,8 @@ impl SnippetsTreeDelegate {
                     name: snippet.name.clone(),
                     is_group: snippet.is_group,
                     parent_id: snippet.parent_id,
+                    trigger: snippet.trigger.clone(),
+                    trigger_database_types: snippet.trigger_database_types.clone(),
                 });
             }
         }
@@ -94,6 +98,10 @@ impl DraggableTreeDelegate for SnippetsTreeDelegate {
         let depth = entry.depth();
 
         let metadata = self.get_snippet_metadata(item_id, cx);
+        let trigger = metadata
+            .as_ref()
+            .filter(|m| !m.is_group)
+            .and_then(|m| Some((m.trigger.clone()?, m.trigger_database_types.clone())));
         let (icon_name, is_group, has_parent) = if let Some(m) = metadata {
             (
                 if m.is_group {
@@ -173,7 +181,10 @@ impl DraggableTreeDelegate for SnippetsTreeDelegate {
                         ),
                         None => this
                             .child(Label::new(item.label.clone()).text_sm())
-                            .child(div().flex_1()),
+                            .child(div().flex_1())
+                            .when_some(trigger, |this, (trigger, database_types)| {
+                                this.child(trigger_badge(trigger, database_types, _ix, cx))
+                            }),
                     }),
             )
             .on_click(window.listener_for(
@@ -348,4 +359,54 @@ impl DraggableTreeDelegate for SnippetsTreeDelegate {
 /// Parse the `snippet:<id>` item id used for tree items.
 fn snippet_id(item_id: &str) -> Option<i64> {
     item_id.strip_prefix("snippet:")?.parse().ok()
+}
+
+/// What marks a snippet that a word inserts: the trigger icon and word, and
+/// the icons of the database types it is limited to. Hovering says how to use
+/// it.
+fn trigger_badge(
+    trigger: String,
+    database_types: Vec<database::DatabaseType>,
+    row: usize,
+    cx: &App,
+) -> impl gpui::IntoElement {
+    let theme = cx.theme();
+    let tooltip: gpui::SharedString = if database_types.is_empty() {
+        t!("sidebar.snippets.trigger_tooltip", trigger = trigger).into()
+    } else {
+        let types = database_types
+            .iter()
+            .map(|database_type| database_type.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        t!(
+            "sidebar.snippets.trigger_tooltip_limited",
+            trigger = trigger,
+            types = types
+        )
+        .into()
+    };
+    h_flex()
+        .id(("snippet-trigger", row))
+        .flex_shrink_0()
+        .gap_1()
+        .items_center()
+        .text_xs()
+        .text_color(theme.muted_foreground)
+        .child(
+            Icon::new(blanco_ui::IconName::Zap)
+                .xsmall()
+                .text_color(theme.warning),
+        )
+        .child(
+            div()
+                .font_family(theme.mono_font_family.clone())
+                .child(gpui::SharedString::from(trigger)),
+        )
+        .children(database_types.into_iter().map(|database_type| {
+            Icon::new(crate::connections::connection_type_icon(database_type)).xsmall()
+        }))
+        .tooltip(move |window, cx| {
+            gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
+        })
 }

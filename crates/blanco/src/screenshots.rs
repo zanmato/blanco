@@ -395,6 +395,7 @@ async fn seed_database(database: &AppDatabase) -> anyhow::Result<()> {
                 is_group: true,
                 position: group_position as i32,
                 trigger: None,
+                trigger_database_types: Vec::new(),
             })
             .await?;
         for (position, (name, content, kind)) in snippets.iter().enumerate() {
@@ -408,6 +409,7 @@ async fn seed_database(database: &AppDatabase) -> anyhow::Result<()> {
                     is_group: false,
                     position: position as i32,
                     trigger: None,
+                    trigger_database_types: Vec::new(),
                 })
                 .await?;
         }

@@ -146,12 +146,16 @@ pub struct ScriptCompletionProvider {
     /// driver, so the docs say so rather than letting a script find out at run
     /// time.
     supports_bind_parameters: bool,
+    /// The backend of the tab, which decides the snippets offered. A snippet's
+    /// own editor has none.
+    database_type: Option<database::DatabaseType>,
 }
 
 impl ScriptCompletionProvider {
     pub fn new(db_type: database::DatabaseType) -> Self {
         Self {
             supports_bind_parameters: db_type.supports_sql(),
+            database_type: Some(db_type),
         }
     }
 
@@ -160,6 +164,7 @@ impl ScriptCompletionProvider {
     pub fn for_snippet() -> Self {
         Self {
             supports_bind_parameters: true,
+            database_type: None,
         }
     }
 }
@@ -310,15 +315,16 @@ impl CompletionProvider for ScriptCompletionProvider {
         let end = start + current_word.len();
         let range = Range::new(rope.offset_to_position(start), rope.offset_to_position(end));
 
-        let snippets = crate::snippet_completion::SnippetTriggers::for_kind(
+        let snippets = crate::snippet_completion::SnippetTriggers::for_editor(
             app_database::EditorKind::Script,
+            self.database_type,
             cx,
         );
         // A member after `.` is never a snippet.
         let mut items = if text[..start].ends_with('.') {
             Vec::new()
         } else {
-            crate::snippet_completion::snippet_items(&snippets, current_word, range)
+            crate::snippet_completion::snippet_completions(&snippets, rope, offset)
         };
         items.extend(build_items(
             candidates,

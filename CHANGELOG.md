@@ -21,6 +21,8 @@ All notable changes to this project will be documented in this file.
   connections of its own, and a connection's menu has Refresh Search Index.
   Index for Search in the Database settings turns the background indexing
   off
+- A snippet's trigger can be limited to database types, so a PostgreSQL
+  maintenance query is offered only in PostgreSQL and CockroachDB tabs
 
 ### Changes
 
@@ -28,6 +30,10 @@ All notable changes to this project will be documented in this file.
 - Commands moved to Ctrl+Shift+P (Cmd+Shift+P on macOS), which opens the
   palette with `>` typed. Without `>` the palette searches tables. Ctrl+K no
   longer opens it, unless you set that shortcut yourself
+- The snippet editor sets a trigger through Add trigger, which explains what
+  a trigger does, checks the word as it is typed and saves it at once. The
+  snippets sidebar marks snippets with a trigger by its word, and the
+  connection icons of the database types it is limited to
 
 ### Fixes
 

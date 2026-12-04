@@ -409,6 +409,12 @@ sidebar:
     delete:
       en: "Delete"
       sv: "Ta bort"
+    trigger_tooltip:
+      en: "Type %{trigger} in a tab to insert this snippet"
+      sv: "Skriv %{trigger} i en flik för att infoga kodsnutten"
+    trigger_tooltip_limited:
+      en: "Type %{trigger} in a tab on %{types} to insert this snippet"
+      sv: "Skriv %{trigger} i en flik för %{types} för att infoga kodsnutten"
     empty:
       en: "No snippets yet"
       sv: "Inga kodsnuttar än"
