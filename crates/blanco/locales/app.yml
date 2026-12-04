@@ -84,6 +84,12 @@ menu:
   settings:
     en: Settings
     sv: Inställningar
+  check_for_updates_dialog:
+    en: Check for Updates…
+    sv: Sök efter uppdateringar…
+  check_for_updates:
+    en: Check for Updates
+    sv: Sök efter uppdateringar
   quit_blanco:
     en: Quit Blanco
     sv: Avsluta Blanco

@@ -205,88 +205,66 @@ shell:
       en: "Connect"
       sv: "Anslut"
   update:
-    updated:
-      en: "Updated to v%{version}, click to view changelog"
-      sv: "Uppdaterad till v%{version}, klicka för att se ändringsloggen"
+    dialog_title:
+      en: "Update available"
+      sv: "Uppdatering tillgänglig"
+    dialog_message:
+      en: "%{app} %{version} is available. You have %{current}."
+      sv: "%{app} %{version} finns. Du har %{current}."
+    system_package_hint:
+      en: "%{app} was installed as a system package, so updating asks for your password."
+      sv: "%{app} installerades som ett systempaket, så uppdateringen frågar efter ditt lösenord."
+    manual_hint:
+      en: "This copy of %{app} can't update itself. Get %{version} from the release page."
+      sv: "Den här kopian av %{app} kan inte uppdatera sig själv. Hämta %{version} från versionssidan."
+    release_notes:
+      en: "Release notes"
+      sv: "Versionsinformation"
+    no_release_notes:
+      en: "This release has no notes."
+      sv: "Den här versionen har ingen versionsinformation."
+    update_and_restart:
+      en: "Update and Restart"
+      sv: "Uppdatera och starta om"
+    open_release_page:
+      en: "Open Release Page"
+      sv: "Öppna versionssidan"
+    later:
+      en: "Later"
+      sv: "Senare"
+    skip_version:
+      en: "Skip This Version"
+      sv: "Hoppa över den här versionen"
+    close:
+      en: "Close"
+      sv: "Stäng"
+    whats_new_title:
+      en: "What's new in %{app} %{version}"
+      sv: "Nyheter i %{app} %{version}"
     update:
       en: "Update"
       sv: "Uppdatera"
-    download_tooltip:
-      en: "Download Blanco %{version}"
-      sv: "Ladda ned Blanco %{version}"
-    download_failed:
-      en: "Failed to download update: %{error}"
-      sv: "Det gick inte att ladda ned uppdateringen: %{error}"
-    release_page_tooltip:
-      en: "Open the Blanco %{version} release page"
-      sv: "Öppna versionssidan för Blanco %{version}"
-    downloading:
-      en: "Downloading"
-      sv: "Laddar ned"
-    restart:
-      en: "Restart"
-      sv: "Starta om"
-    restart_tooltip:
-      en: "Restart to update to Blanco %{version}"
-      sv: "Starta om för att uppdatera till Blanco %{version}"
-    apply_failed:
-      en: "Failed to apply update: %{error}"
-      sv: "Det gick inte att installera uppdateringen: %{error}"
-    errors:
-      no_checksum:
-        en: "%{file} has no entry for %{asset}"
-        sv: "%{file} saknar en rad för %{asset}"
-      checksum_mismatch:
-        en: "SHA-256 mismatch for %{asset}: expected %{expected}, got %{actual}"
-        sv: "SHA-256 stämmer inte för %{asset}: väntade %{expected}, fick %{actual}"
-      public_key_malformed:
-        en: "Embedded update public key is malformed"
-        sv: "Den inbyggda publika nyckeln för uppdateringar är felaktig"
-      signature_malformed:
-        en: "Release signature is malformed"
-        sv: "Versionens signatur är felaktig"
-      signature_invalid:
-        en: "Release signature does not verify against the embedded key"
-        sv: "Versionens signatur stämmer inte med den inbyggda nyckeln"
-      unavailable:
-        en: "Updates are not available"
-        sv: "Uppdateringar är inte tillgängliga"
-      no_platform_release:
-        en: "No release is built for this platform"
-        sv: "Ingen version byggs för den här plattformen"
-      missing_asset:
-        en: "Release %{version} has no %{asset} asset"
-        sv: "Version %{version} saknar filen %{asset}"
-      verification_failed:
-        en: "Downloaded update failed verification"
-        sv: "Den nedladdade uppdateringen kunde inte verifieras"
-      executable_without_name:
-        en: "Release executable path has no file name"
-        sv: "Sökvägen till versionens programfil saknar filnamn"
-      no_executable:
-        en: "Downloaded release does not contain the executable"
-        sv: "Den nedladdade versionen innehåller inte programfilen"
-      no_data_directory:
-        en: "Failed to get data directory"
-        sv: "Det gick inte att hitta datamappen"
-      not_downloaded:
-        en: "No update has been downloaded"
-        sv: "Ingen uppdatering har laddats ned"
-      staged_missing:
-        en: "No downloaded update found at %{path}"
-        sv: "Ingen nedladdad uppdatering finns i %{path}"
-      no_digest:
-        en: "Downloaded update has no recorded digest"
-        sv: "Den nedladdade uppdateringen saknar sparad kontrollsumma"
-      tampered:
-        en: "The downloaded update changed on disk and was discarded"
-        sv: "Den nedladdade uppdateringen ändrades på disken och har kastats"
-      no_executable_path:
-        en: "Failed to resolve the executable path"
-        sv: "Det gick inte att hitta programfilens sökväg"
-      replace_failed:
-        en: "Failed to replace %{path}"
-        sv: "Det gick inte att ersätta %{path}"
+    update_tooltip:
+      en: "%{app} %{version} is available"
+      sv: "%{app} %{version} finns"
+    updating:
+      en: "Updating"
+      sv: "Uppdaterar"
+    updated:
+      en: "Updated to %{version}. Click to see what's new."
+      sv: "Uppdaterad till %{version}. Klicka för att se nyheterna."
+    up_to_date:
+      en: "%{app} %{current} is the latest version."
+      sv: "%{app} %{current} är den senaste versionen."
+    managed:
+      en: "%{app} was installed with Nix, so update it through Nix."
+      sv: "%{app} installerades med Nix, så uppdatera via Nix."
+    check_failed:
+      en: "Couldn't check for updates: %{error}"
+      sv: "Det gick inte att söka efter uppdateringar: %{error}"
+    update_failed:
+      en: "Couldn't update: %{error}"
+      sv: "Det gick inte att uppdatera: %{error}"
   themes:
     folder_unreadable:
       en: "Theme folder %{path} could not be read: %{error}"

@@ -24,7 +24,7 @@ use gpui_component::{
     input::{Textarea, TextareaState},
     kbd::Kbd,
     menu::AppMenuBar,
-    notification::{Notification, NotificationType},
+    notification::NotificationType,
     resizable::{ResizablePanel, ResizableState, h_resizable, resizable_panel, v_resizable},
     spinner::Spinner,
     status_bar::StatusBar,
@@ -51,7 +51,6 @@ use crate::{
     result_ext::ResultExt,
     snippets_panel::{RefreshSnippets, RenameSnippet, SnippetsPanel, SnippetsPanelEvent},
     status_bar::{ActivityReporter, StatusBarState, StatusKind},
-    update_manager::{UpdateManager, UpdateState},
 };
 use app_database::{AppDatabase, ConnectionData};
 use blanco_core::{ConnectionContext, ExplainMode};
@@ -60,6 +59,7 @@ actions!(
     blanco_app,
     [
         Quit,
+        CheckForUpdates,
         NewWindow,
         CloseWindow,
         MoveTabToNewWindow,
@@ -609,10 +609,8 @@ impl BlancoApp {
                 }
             }),
         );
-        if let Some(update_manager) = UpdateManager::try_global(cx) {
-            let update_state = update_manager.state.clone();
-            subscriptions.push(cx.observe(&update_state, |_, _, cx| cx.notify()));
-        }
+        // Every window shows the title bar button, one of them the dialog.
+        subscriptions.extend(app_update::attach(window, cx));
 
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
@@ -645,25 +643,6 @@ impl BlancoApp {
             mcp_confirmations,
             _mcp_confirmation_task: mcp_confirmation_task,
         }
-    }
-
-    /// Tell the user the update they restarted for is the build now running.
-    pub(crate) fn notify_updated(window: &mut Window, cx: &mut Context<Self>) {
-        let version = env!("CARGO_PKG_VERSION");
-        window.defer(cx, move |window, cx| {
-            window.push_notification(
-                Notification::new()
-                    .message(SharedString::from(t!(
-                        "shell.update.updated",
-                        version = version
-                    )))
-                    .with_type(NotificationType::Success)
-                    .on_click(move |_, _, cx| {
-                        cx.open_url(&UpdateManager::changelog_url(&format!("v{version}")));
-                    }),
-                cx,
-            );
-        });
     }
 
     /// Track the window coming to the front, for requests that name no
@@ -1709,90 +1688,15 @@ impl BlancoApp {
             .when_some(shortcut, |this, kbd| this.child(kbd))
     }
 
-    /// Offers a newer release: "Update" downloads it, then "Restart" swaps the
-    /// executable and relaunches.
+    /// Offers a newer release, boxed like the palette trigger beside it, so it
+    /// takes the same height and offset to line up with it.
     fn render_update_button(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
-        let state = UpdateManager::try_global(cx)?.state.read(cx).clone();
-        // Boxed like the palette trigger beside it, so it takes the same
-        // height and offset to line up with it.
-        let button = Button::new("update")
-            .outline()
-            .small()
-            .h(TITLE_BAR_FIELD_HEIGHT)
-            .relative()
-            .top(TITLE_BAR_FIELD_OFFSET);
-        match state {
-            UpdateState::UpToDate => None,
-            UpdateState::Available(version) => Some(
-                button
-                    .label(t!("shell.update.update"))
-                    .tooltip(SharedString::from(t!(
-                        "shell.update.download_tooltip",
-                        version = version
-                    )))
-                    .on_click(|_, window, cx| {
-                        let download = UpdateManager::download_update(cx);
-                        window
-                            .spawn(cx, async move |cx| {
-                                let Err(error) = download.await else {
-                                    return;
-                                };
-                                tracing::error!("Failed to download update: {error:#}");
-                                cx.update(|window, cx| {
-                                    window.push_notification(
-                                        (
-                                            NotificationType::Error,
-                                            SharedString::from(t!(
-                                                "shell.update.download_failed",
-                                                error = format!("{error:#}")
-                                            )),
-                                        ),
-                                        cx,
-                                    );
-                                })
-                                .log_err();
-                            })
-                            .detach();
-                    }),
-            ),
-            UpdateState::Manual(version) => Some(
-                button
-                    .label(t!("shell.update.update"))
-                    .tooltip(SharedString::from(t!(
-                        "shell.update.release_page_tooltip",
-                        version = version
-                    )))
-                    .on_click(move |_, _, cx| {
-                        cx.open_url(&UpdateManager::changelog_url(&format!("v{version}")));
-                    }),
-            ),
-            UpdateState::Downloading(_) => {
-                Some(button.label(t!("shell.update.downloading")).loading(true))
-            }
-            UpdateState::Ready(version) => Some(
-                button
-                    .label(t!("shell.update.restart"))
-                    .tooltip(SharedString::from(t!(
-                        "shell.update.restart_tooltip",
-                        version = version
-                    )))
-                    .on_click(|_, window, cx| {
-                        if let Err(error) = UpdateManager::apply_pending_update(cx) {
-                            tracing::error!("Failed to apply update: {error:#}");
-                            window.push_notification(
-                                (
-                                    NotificationType::Error,
-                                    SharedString::from(t!(
-                                        "shell.update.apply_failed",
-                                        error = format!("{error:#}")
-                                    )),
-                                ),
-                                cx,
-                            );
-                        }
-                    }),
-            ),
-        }
+        app_update::update_button(cx).map(|button| {
+            button
+                .h(TITLE_BAR_FIELD_HEIGHT)
+                .relative()
+                .top(TITLE_BAR_FIELD_OFFSET)
+        })
     }
 
     fn render_sidebar_toggle(&self, _cx: &Context<Self>) -> impl IntoElement {
@@ -3428,6 +3332,7 @@ impl Render for BlancoApp {
             .flex()
             .flex_col()
             .on_action(cx.listener(Self::on_quit))
+            .on_action(|_: &CheckForUpdates, _, cx| app_update::check_for_updates(cx))
             .on_action(cx.listener(Self::on_close_window))
             .on_action(cx.listener(Self::on_move_tab_to_new_window))
             .on_action(cx.listener(Self::toggle_sidebar))
@@ -3858,6 +3763,7 @@ fn build_menu() -> Vec<Menu> {
             name: "Blanco".into(),
             items: vec![
                 MenuItem::action(t!("menu.settings_dialog"), OpenSettings),
+                MenuItem::action(t!("menu.check_for_updates_dialog"), CheckForUpdates),
                 MenuItem::separator(),
                 MenuItem::action(t!("menu.quit_blanco"), Quit),
             ],
@@ -3866,6 +3772,7 @@ fn build_menu() -> Vec<Menu> {
     } else {
         file_items.extend([
             MenuItem::action(t!("menu.settings"), OpenSettings),
+            MenuItem::action(t!("menu.check_for_updates"), CheckForUpdates),
             MenuItem::separator(),
             MenuItem::action(t!("menu.quit"), Quit),
         ]);

@@ -27,7 +27,6 @@ use crate::mcp::McpService;
 use crate::mcp::bridge::{McpRequest, send_reply};
 use crate::result_ext::ResultExt as _;
 use crate::status_bar::{ActivityResult, StatusBarState};
-use crate::update_manager::UpdateManager;
 
 /// Matches `StartupWMClass` in `resources/blanco.desktop`, so the desktop
 /// attributes windows and notifications to the installed launcher.
@@ -117,15 +116,6 @@ pub fn restore(cx: &mut App) {
     }
     if opened == 0 {
         open_new(None, cx).log_err();
-    }
-
-    if let Some(update_manager) = UpdateManager::try_global(cx)
-        && update_manager.updated_from.is_some()
-        && let Some(window) = frontmost_window(cx)
-    {
-        update_app(&window, cx, |_, window, cx| {
-            BlancoApp::notify_updated(window, cx)
-        });
     }
 
     spawn_open_file_listener(cx);

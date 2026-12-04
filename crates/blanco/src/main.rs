@@ -52,7 +52,7 @@ mod terminal_panel;
 #[cfg(test)]
 mod test_harness;
 mod time_format;
-mod update_manager;
+mod updates;
 mod virtual_keys;
 mod windows;
 
@@ -245,9 +245,7 @@ fn main() {
 
         settings::apply_font_settings(cx);
 
-        let update_manager = update_manager::UpdateManager::new(cx);
-        cx.set_global(update_manager);
-        update_manager::UpdateManager::start_polling(cx);
+        updates::init(cx);
 
         cx.set_text_rendering_mode(gpui::TextRenderingMode::Subpixel);
         cx.set_app_identity(windows::APP_ID, "Blanco");
