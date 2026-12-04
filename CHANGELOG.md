@@ -2,6 +2,26 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Features
+
+- The MCP server has a button in the status bar, beside the terminal toggle.
+  It opens a popover that turns the server and writes without confirmation
+  on and off, copies the server's URL, token and `claude mcp add` command,
+  and opens the agent workspace. A dot on the button shows whether the
+  server runs (green) or failed to start (red)
+
+### Changes
+
+- The status bar's buttons and icons are larger
+
+### Fixes
+
+- Blanco no longer crashes at startup when the MCP server is enabled and its
+  port is taken. The status bar reports the failure instead
+- The Update button in the title bar lines up with the command palette field
+
 ## [0.1.7] - 2026-12-01
 
 ### Features

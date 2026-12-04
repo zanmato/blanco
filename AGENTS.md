@@ -426,7 +426,13 @@ exercises every backend against the compose servers.
 
 Each window has a panel of terminals under its editor (`terminal_panel.rs`),
 in tabs of their own and independent of the editor's. Hiding it keeps the
-shells. A shell carries `BLANCO_TERMINAL_ID`, which the workspace's MCP
+shells. Beside the terminal toggle in the status bar, the MCP server's button
+(`mcp/controls.rs`) opens a popover that turns the server and its write policy
+on and off and copies its URL, token and `claude mcp add` command. A dot on it
+shows a running (green) or failed (red) server. It and the settings page change
+the settings through `McpService::set_enabled` and `set_allow_writes_setting`,
+which apply and save them. The server starts after `windows::init`, since a
+failed start reports to the status bar. A shell carries `BLANCO_TERMINAL_ID`, which the workspace's MCP
 configs send as the `x-blanco-terminal` header. It only tells whose window the
 agent looks at, where another window may be in front.
 

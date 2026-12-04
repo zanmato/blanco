@@ -596,6 +596,7 @@ impl BlancoApp {
         );
         subscriptions.push(Self::wire_window_activation(saved.id, window, cx));
         subscriptions.push(cx.observe(&terminal_panel, |_, _, cx| cx.notify()));
+        subscriptions.push(cx.observe_global::<crate::mcp::McpService>(|_, cx| cx.notify()));
         // The row detail sidebar opens and closes from its own buttons too.
         subscriptions.push(cx.observe(&row_detail, |_, _, cx| cx.notify()));
         // The app menu bar copies the menus when it is made, so it takes
@@ -1608,7 +1609,16 @@ impl BlancoApp {
                     .child(leading)
                     .child(line.text),
             )
-            .right(self.render_terminal_toggle(cx))
+            .right(
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    // Tests build the app without the MCP service.
+                    .when(cx.has_global::<crate::mcp::McpService>(), |this| {
+                        this.child(self.render_mcp_button(cx))
+                    })
+                    .child(self.render_terminal_toggle(cx)),
+            )
     }
 
     /// The window title bar: app logo and menu bar on the left, the sidebar
@@ -1672,13 +1682,9 @@ impl BlancoApp {
             .items_center()
             .justify_between()
             .gap_8()
-            .h(px(26.))
-            // The title bar centers this above its bottom border, but the
-            // themes paint that border in the background colour and the cards
-            // start 1px below it, so the band it visibly sits in reaches 2px
-            // further down. Half of that recenters it.
+            .h(TITLE_BAR_FIELD_HEIGHT)
             .relative()
-            .top(px(1.))
+            .top(TITLE_BAR_FIELD_OFFSET)
             .w(px(420.))
             .px_3()
             .rounded_md()
@@ -1706,7 +1712,14 @@ impl BlancoApp {
     /// executable and relaunches.
     fn render_update_button(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
         let state = UpdateManager::try_global(cx)?.state.read(cx).clone();
-        let button = Button::new("update").outline().small();
+        // Boxed like the palette trigger beside it, so it takes the same
+        // height and offset to line up with it.
+        let button = Button::new("update")
+            .outline()
+            .small()
+            .h(TITLE_BAR_FIELD_HEIGHT)
+            .relative()
+            .top(TITLE_BAR_FIELD_OFFSET);
         match state {
             UpdateState::UpToDate => None,
             UpdateState::Available(version) => Some(
@@ -1796,12 +1809,23 @@ impl BlancoApp {
             })
     }
 
+    fn render_mcp_button(&self, cx: &Context<Self>) -> impl IntoElement {
+        let editor_panel = self.editor_panel.downgrade();
+        crate::mcp::controls::footer_button(
+            move |window, cx| {
+                if let Err(error) =
+                    editor_panel.update(cx, |panel, cx| panel.show_mcp_settings(window, cx))
+                {
+                    tracing::warn!("Failed to open the MCP settings: {error}");
+                }
+            },
+            cx,
+        )
+    }
+
     fn render_terminal_toggle(&self, cx: &Context<Self>) -> impl IntoElement {
-        Button::new("toggle-terminal")
-            .ghost()
-            .xsmall()
+        crate::status_bar::status_bar_button("toggle-terminal", IconName::SquareTerminal)
             .selected(self.terminal_panel.read(cx).is_open())
-            .icon(IconName::SquareTerminal)
             .tooltip(SharedString::from(t!("editor.toggle_terminal")))
             .on_click(|_, window, cx| {
                 window.dispatch_action(Box::new(OpenTerminal), cx);
@@ -3633,6 +3657,16 @@ impl Render for BlancoApp {
 
 /// Width over height of `images/blanco.svg` (2304x512).
 const LOGO_ASPECT_RATIO: f32 = 4.5;
+
+/// Height of the boxed controls in the title bar: the palette trigger and
+/// the update button.
+const TITLE_BAR_FIELD_HEIGHT: gpui::Pixels = px(26.);
+
+/// The title bar centers its children above its bottom border, but the themes
+/// paint that border in the background colour and the cards start 1px below
+/// it, so the band the boxed controls visibly sit in reaches 2px further down.
+/// Half of that recenters them.
+const TITLE_BAR_FIELD_OFFSET: gpui::Pixels = px(1.);
 
 /// Bind the app's keys and install its menus. Called once at startup.
 pub(crate) fn init_menus(cx: &mut App) {

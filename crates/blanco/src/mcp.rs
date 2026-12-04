@@ -5,6 +5,7 @@
 //! for the agent workspace folder that carries the connection details.
 
 pub(crate) mod bridge;
+pub(crate) mod controls;
 pub(crate) mod discovery;
 pub(crate) mod server;
 pub(crate) mod tools;
@@ -99,6 +100,24 @@ impl McpService {
         cx.update_global::<Self, _>(|service, _| {
             service.allow_writes.store(allow_writes, Ordering::Relaxed);
         });
+    }
+
+    /// Turn the server on or off as the `mcp.enabled` setting and save it.
+    pub(crate) fn set_enabled(cx: &mut App, enabled: bool) {
+        AppSettings::global_mut(cx).settings.mcp.enabled = enabled;
+        if enabled {
+            Self::start(cx);
+        } else {
+            Self::stop(cx);
+        }
+        crate::settings::persist_setting("mcp.enabled", enabled.to_string(), cx);
+    }
+
+    /// Change the `mcp.allow_writes` setting, apply it and save it.
+    pub(crate) fn set_allow_writes_setting(cx: &mut App, allow_writes: bool) {
+        AppSettings::global_mut(cx).settings.mcp.allow_writes = allow_writes;
+        Self::set_allow_writes(cx, allow_writes);
+        crate::settings::persist_setting("mcp.allow_writes", allow_writes.to_string(), cx);
     }
 
     /// Bind the configured port and start serving. Failures (port in use,

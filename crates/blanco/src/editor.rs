@@ -701,6 +701,18 @@ impl EditorPanel {
         cx.notify();
     }
 
+    /// Open the settings tab, or switch to it, on the MCP server's page.
+    pub fn show_mcp_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_settings_tab(window, cx);
+        for tab in &self.tabs {
+            if let TabType::Settings(settings_tab) = tab {
+                settings_tab
+                    .settings_view
+                    .update(cx, |view, cx| view.show_mcp_page(cx));
+            }
+        }
+    }
+
     pub fn create_snippet_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // New snippets start as queries; the footer toggle switches them.
         let snippet_editor =

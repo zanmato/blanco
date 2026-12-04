@@ -318,3 +318,15 @@ settings:
     open_workspace:
       en: "Open workspace folder"
       sv: "Öppna arbetsytans mapp"
+    footer_running:
+      en: "MCP server running at %{url}"
+      sv: "MCP-servern körs på %{url}"
+    footer_stopped:
+      en: "MCP server is off"
+      sv: "MCP-servern är avstängd"
+    footer_error:
+      en: "MCP server failed"
+      sv: "MCP-servern har slutat fungera"
+    more_settings:
+      en: "More settings"
+      sv: "Fler inställningar"

@@ -1,5 +1,5 @@
 use crate::app_settings::AppSettings;
-use crate::mcp::{McpService, McpStatus};
+use crate::mcp::McpService;
 use crate::settings::csv_group::csv_group;
 use crate::settings::formatter_page::formatter_page;
 use crate::settings::keybindings_page::keybindings_page;
@@ -8,22 +8,18 @@ use crate::settings::{
 };
 use app_database::AppDatabase;
 use gpui::{
-    App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable, IntoElement,
-    ParentElement, Render, SharedString, Styled, Subscription, Task, Window, div,
-    prelude::FluentBuilder as _, px, rems,
+    App, AppContext, Context, Entity, FocusHandle, Focusable, IntoElement, Render, SharedString,
+    Styled, Subscription, Task, Window, px, rems,
 };
 use gpui_component::ThemeRegistry;
 use gpui_component::{
     ActiveTheme, Sizable,
-    button::Button,
     group_box::GroupBoxVariant,
-    h_flex,
     select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState},
     setting::{
-        NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage,
+        NumberFieldOptions, SelectIndex, SettingField, SettingGroup, SettingItem, SettingPage,
         Settings as GpuiSettings,
     },
-    v_flex,
 };
 use std::time::Duration;
 
@@ -118,7 +114,18 @@ pub struct SettingsView {
     mono_font_select: Option<Entity<SelectState<SearchableVec<FontOption>>>>,
     environment_tags_editor: Option<Entity<super::environments_page::EnvironmentTagsEditor>>,
     theme_browser: Option<Entity<vsx_themes::ThemeBrowser>>,
+    /// The settings component picks its page only when its state is made,
+    /// so showing a page anew renders it under a new id.
+    generation: usize,
+    initial_page: InitialPage,
     _subscriptions: Vec<Subscription>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum InitialPage {
+    #[default]
+    First,
+    Mcp,
 }
 
 impl SettingsView {
@@ -130,6 +137,8 @@ impl SettingsView {
             mono_font_select: None,
             environment_tags_editor: None,
             theme_browser: None,
+            generation: 0,
+            initial_page: InitialPage::First,
             // Re-render when the MCP server starts, stops or fails so the
             // status row stays current.
             _subscriptions: vec![
@@ -143,6 +152,12 @@ impl SettingsView {
                 }),
             ],
         }
+    }
+
+    pub fn show_mcp_page(&mut self, cx: &mut Context<Self>) {
+        self.initial_page = InitialPage::Mcp;
+        self.generation += 1;
+        cx.notify();
     }
 
     fn ensure_font_selects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1487,210 +1502,76 @@ impl SettingsView {
                             .expect("created before the pages"),
                     ),
                 ]),
-            // MCP Server Settings Page
-            SettingPage::new(t!("settings.mcp.page"))
-                .resettable(true)
-                .groups(vec![
-                    SettingGroup::new()
-                        .title(t!("settings.mcp.server"))
-                        .items(vec![
-                            SettingItem::new(
-                                t!("settings.mcp.enable"),
-                                SettingField::switch(
-                                    move |cx: &App| AppSettings::global(cx).settings.mcp.enabled,
-                                    {
-                                        let view_handle = view_handle.clone();
-                                        move |val: bool, cx: &mut App| {
-                                            AppSettings::global_mut(cx).settings.mcp.enabled = val;
-                                            if val {
-                                                McpService::start(cx);
-                                            } else {
-                                                McpService::stop(cx);
-                                            }
-
-                                            let key = "mcp.enabled".to_string();
-                                            let value = val.to_string();
-                                            if let Some(view) = view_handle.upgrade() {
-                                                view.update(cx, |view, cx| {
-                                                    view.save_setting_debounced(
-                                                        key, value, false, cx,
-                                                    );
-                                                });
-                                            }
-                                        }
-                                    },
-                                )
-                                .default_value(default_settings.mcp.enabled),
-                            )
-                            .description(t!("settings.mcp.enable_description").into_owned()),
-                            SettingItem::new(
-                                t!("settings.mcp.port"),
-                                SettingField::number_input(
-                                    NumberFieldOptions {
-                                        min: 1024.0,
-                                        max: 65535.0,
-                                        step: 1.0,
-                                    },
-                                    move |cx: &App| {
-                                        AppSettings::global(cx).settings.mcp.port as f64
-                                    },
-                                    {
-                                        let view_handle = view_handle.clone();
-                                        move |val: f64, cx: &mut App| {
-                                            let port = val.clamp(1024.0, 65535.0) as u16;
-                                            AppSettings::global_mut(cx).settings.mcp.port = port;
-                                            if McpService::global(cx).is_running() {
-                                                McpService::restart(cx);
-                                            }
-
-                                            let key = "mcp.port".to_string();
-                                            if let Some(view) = view_handle.upgrade() {
-                                                view.update(cx, |view, cx| {
-                                                    view.save_setting_debounced(
-                                                        key,
-                                                        port.to_string(),
-                                                        false,
-                                                        cx,
-                                                    );
-                                                });
-                                            }
-                                        }
-                                    },
-                                )
-                                .default_value(default_settings.mcp.port as f64),
-                            )
-                            .description(t!("settings.mcp.port_description").into_owned()),
-                            SettingItem::new(
-                                t!("settings.mcp.allow_writes"),
-                                SettingField::switch(
-                                    move |cx: &App| {
-                                        AppSettings::global(cx).settings.mcp.allow_writes
-                                    },
-                                    {
-                                        let view_handle = view_handle;
-                                        move |val: bool, cx: &mut App| {
-                                            AppSettings::global_mut(cx).settings.mcp.allow_writes =
-                                                val;
-                                            McpService::set_allow_writes(cx, val);
-
-                                            let key = "mcp.allow_writes".to_string();
-                                            let value = val.to_string();
-                                            if let Some(view) = view_handle.upgrade() {
-                                                view.update(cx, |view, cx| {
-                                                    view.save_setting_debounced(
-                                                        key, value, false, cx,
-                                                    );
-                                                });
-                                            }
-                                        }
-                                    },
-                                )
-                                .default_value(default_settings.mcp.allow_writes),
-                            )
-                            .description(t!("settings.mcp.allow_writes_description").into_owned()),
-                            SettingItem::render(|_, _, cx| mcp_status_element(cx)),
-                        ]),
-                ]),
         ]
     }
-}
 
-/// Status line plus the copy buttons an agent setup needs: endpoint URL, token,
-/// the `claude mcp add` one-liner and the agent workspace folder.
-fn mcp_status_element(cx: &mut App) -> gpui::AnyElement {
-    let theme = cx.theme();
-    let workspace = crate::mcp::discovery::workspace_dir();
-    let (status_text, status_color, endpoint) = match McpService::global(cx).status() {
-        McpStatus::Running { port, token } => (
-            t!(
-                "settings.mcp.running_at",
-                url = crate::mcp::discovery::server_url(*port)
-            )
-            .into_owned(),
-            theme.green,
-            Some((*port, token.clone())),
-        ),
-        McpStatus::Stopped => (
-            t!("settings.mcp.stopped").to_string(),
-            theme.muted_foreground,
-            None,
-        ),
-        McpStatus::Error(message) => (
-            t!("settings.mcp.error", message = message).into_owned(),
-            theme.red,
-            None,
-        ),
-    };
+    fn mcp_page(&self, cx: &mut Context<Self>) -> SettingPage {
+        let default_settings = Settings::default();
+        let view_handle = cx.entity().downgrade();
+        SettingPage::new(t!("settings.mcp.page"))
+            .resettable(true)
+            .groups(vec![
+                SettingGroup::new()
+                    .title(t!("settings.mcp.server"))
+                    .items(vec![
+                        SettingItem::new(
+                            t!("settings.mcp.enable"),
+                            SettingField::switch(
+                                move |cx: &App| AppSettings::global(cx).settings.mcp.enabled,
+                                |val: bool, cx: &mut App| McpService::set_enabled(cx, val),
+                            )
+                            .default_value(default_settings.mcp.enabled),
+                        )
+                        .description(t!("settings.mcp.enable_description").into_owned()),
+                        SettingItem::new(
+                            t!("settings.mcp.port"),
+                            SettingField::number_input(
+                                NumberFieldOptions {
+                                    min: 1024.0,
+                                    max: 65535.0,
+                                    step: 1.0,
+                                },
+                                move |cx: &App| AppSettings::global(cx).settings.mcp.port as f64,
+                                {
+                                    move |val: f64, cx: &mut App| {
+                                        let port = val.clamp(1024.0, 65535.0) as u16;
+                                        AppSettings::global_mut(cx).settings.mcp.port = port;
+                                        if McpService::global(cx).is_running() {
+                                            McpService::restart(cx);
+                                        }
 
-    v_flex()
-        .gap_2()
-        .w_full()
-        .child(
-            v_flex()
-                .gap_1()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(t!("settings.mcp.status")),
-                )
-                .child(div().text_sm().text_color(status_color).child(status_text))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(t!("settings.mcp.workspace", path = workspace.display())),
-                ),
-        )
-        .child(
-            h_flex()
-                .gap_2()
-                .flex_wrap()
-                .when_some(endpoint, |this, (port, token)| {
-                    let url = crate::mcp::discovery::server_url(port);
-                    let command = crate::mcp::discovery::claude_mcp_add_command(port, &token);
-                    this.child(
-                        Button::new("mcp-copy-url")
-                            .small()
-                            .outline()
-                            .label(t!("settings.mcp.copy_url"))
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
-                            }),
-                    )
-                    .child(
-                        Button::new("mcp-copy-token")
-                            .small()
-                            .outline()
-                            .label(t!("settings.mcp.copy_token"))
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(token.clone()));
-                            }),
-                    )
-                    .child(
-                        Button::new("mcp-copy-claude-command")
-                            .small()
-                            .outline()
-                            .label(t!("settings.mcp.copy_claude_command"))
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
-                            }),
-                    )
-                })
-                .child(
-                    Button::new("mcp-open-workspace")
-                        .small()
-                        .outline()
-                        .label(t!("settings.mcp.open_workspace"))
-                        .on_click(move |_, _, cx| {
-                            if let Err(error) = std::fs::create_dir_all(&workspace) {
-                                tracing::warn!("Failed to create the agent workspace: {error}");
-                            }
-                            cx.reveal_path(&workspace);
-                        }),
-                ),
-        )
-        .into_any_element()
+                                        let key = "mcp.port".to_string();
+                                        if let Some(view) = view_handle.upgrade() {
+                                            view.update(cx, |view, cx| {
+                                                view.save_setting_debounced(
+                                                    key,
+                                                    port.to_string(),
+                                                    false,
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    }
+                                },
+                            )
+                            .default_value(default_settings.mcp.port as f64),
+                        )
+                        .description(t!("settings.mcp.port_description").into_owned()),
+                        SettingItem::new(
+                            t!("settings.mcp.allow_writes"),
+                            SettingField::switch(
+                                move |cx: &App| AppSettings::global(cx).settings.mcp.allow_writes,
+                                |val: bool, cx: &mut App| {
+                                    McpService::set_allow_writes_setting(cx, val)
+                                },
+                            )
+                            .default_value(default_settings.mcp.allow_writes),
+                        )
+                        .description(t!("settings.mcp.allow_writes_description").into_owned()),
+                        SettingItem::render(|_, _, cx| crate::mcp::controls::status_element(cx)),
+                    ]),
+            ])
+    }
 }
 
 impl Focusable for SettingsView {
@@ -1722,14 +1603,27 @@ impl Render for SettingsView {
                 Some(cx.new(|cx| vsx_themes::ThemeBrowser::new(options, window, cx)));
         }
 
+        let mut pages = self.setting_pages(cx);
+        let mcp_page_ix = pages.len();
+        pages.push(self.mcp_page(cx));
+        let initial_page_ix = match self.initial_page {
+            InitialPage::First => 0,
+            InitialPage::Mcp => mcp_page_ix,
+        };
+
         // The settings component keeps its search box from its first render,
         // so each language gets its own state.
         GpuiSettings::new(SharedString::from(format!(
-            "blanco-settings-{}",
-            rust_i18n::locale().as_ref() as &str
+            "blanco-settings-{}-{}",
+            rust_i18n::locale().as_ref() as &str,
+            self.generation
         )))
+        .default_selected_index(SelectIndex {
+            page_ix: initial_page_ix,
+            group_ix: None,
+        })
         .with_group_variant(GroupBoxVariant::Outline)
-        .pages(self.setting_pages(cx))
+        .pages(pages)
     }
 }
 

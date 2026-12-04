@@ -12,6 +12,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{App, AppContext as _, Context, Entity, Global, SharedString, Task};
+use gpui::{ElementId, ParentElement as _, Styled as _};
+use gpui_component::{
+    Icon, Sizable as _,
+    button::{Button, ButtonVariants as _},
+};
 use smol::channel;
 
 /// How long a finished activity's outcome lingers before the bar returns to idle.
@@ -265,4 +270,16 @@ impl StatusBarState {
             text: t!("shell.status.ready").into(),
         }
     }
+}
+
+/// An icon button for the status bar's right side. The icon is placed as a
+/// child rather than through `Button::icon`, which sizes it with the button
+/// and leaves it small beside the sidebar's icons.
+pub(crate) fn status_bar_button(id: impl Into<ElementId>, icon: impl Into<Icon>) -> Button {
+    Button::new(id)
+        .ghost()
+        .small()
+        .size_6()
+        .px_0()
+        .child(icon.into().size_4())
 }

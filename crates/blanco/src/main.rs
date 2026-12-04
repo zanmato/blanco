@@ -243,10 +243,6 @@ fn main() {
 
         settings::apply_font_settings(cx);
 
-        if AppSettings::global(cx).settings.mcp.enabled {
-            mcp::McpService::start(cx);
-        }
-
         let update_manager = update_manager::UpdateManager::new(cx);
         cx.set_global(update_manager);
         update_manager::UpdateManager::start_polling(cx);
@@ -256,6 +252,11 @@ fn main() {
 
         app::init_menus(cx);
         windows::init(cx);
+        // A start that fails reports to the status bar, which `windows::init`
+        // sets up.
+        if AppSettings::global(cx).settings.mcp.enabled {
+            mcp::McpService::start(cx);
+        }
         cx.spawn(async move |cx| cx.update(windows::restore))
             .detach();
 
