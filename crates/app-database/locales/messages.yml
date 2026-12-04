@@ -11,6 +11,42 @@ app_database:
   import_not_connections_file:
     en: "This is not a Blanco connections file"
     sv: "Det här är ingen anslutningsfil från Blanco"
+  tableplus_wrong_password:
+    en: "The password does not open this TablePlus export"
+    sv: "Lösenordet öppnar inte den här exporten från TablePlus"
+  tableplus_not_export:
+    en: "This is not a TablePlus export"
+    sv: "Det här är ingen export från TablePlus"
+  tableplus_damaged:
+    en: "The TablePlus export is damaged"
+    sv: "Exporten från TablePlus är skadad"
+  tableplus_not_json:
+    en: "The TablePlus export holds no connections Blanco can read: %{error}"
+    sv: "Exporten från TablePlus innehåller inga anslutningar som Blanco kan läsa: %{error}"
+  tableplus_no_connections:
+    en: "The TablePlus export holds no list of connections"
+    sv: "Exporten från TablePlus innehåller ingen lista med anslutningar"
+  tableplus_unnamed:
+    en: "Unnamed connection"
+    sv: "Namnlös anslutning"
+  tableplus_unsupported_driver:
+    en: "Blanco does not support %{driver}"
+    sv: "Blanco har inte stöd för %{driver}"
+  tableplus_socket:
+    en: "connects through a socket, which Blanco does not support"
+    sv: "ansluter via en socket, vilket Blanco inte har stöd för"
+  tableplus_redis_mode:
+    en: "only standalone Redis connections can be imported"
+    sv: "bara fristående Redis-anslutningar kan importeras"
+  tableplus_no_path:
+    en: "names no database file"
+    sv: "anger ingen databasfil"
+  tableplus_no_host:
+    en: "names no host"
+    sv: "anger ingen värd"
+  tableplus_no_ssh_host:
+    en: "uses SSH but names no SSH server"
+    sv: "använder SSH men anger ingen SSH-server"
   import_newer_version:
     en: "This connections file was written by a newer Blanco"
     sv: "Den här anslutningsfilen skrevs av en nyare version av Blanco"

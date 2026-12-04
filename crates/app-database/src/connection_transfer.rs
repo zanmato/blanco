@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::{ConnectionData, EnvironmentType};
 use database::{DatabaseType, RedisTopology, SecretKind};
 
+pub mod tableplus;
+
 /// Identifies the document format, so a wrong file is refused clearly.
 const FORMAT: &str = "blanco-connections";
 const VERSION: u32 = 1;
@@ -203,6 +205,21 @@ pub struct ImportPlan {
     pub add: Vec<(ConnectionData, Option<String>)>,
     /// Names of connections that are already saved with the same settings.
     pub skipped: Vec<String>,
+    /// Connections the file holds that Blanco cannot use, by name, with the
+    /// reason.
+    pub unsupported: Vec<(String, String)>,
+}
+
+impl ImportPlan {
+    /// Whether any connection to add brings a password or passphrase along,
+    /// which Blanco's own exports never do and other apps' may.
+    pub fn carries_secrets(&self) -> bool {
+        self.add.iter().any(|(connection, _)| {
+            connection.password.is_some()
+                || connection.ssh_password.is_some()
+                || connection.ssh_private_key_password.is_some()
+        })
+    }
 }
 
 /// Plan an import next to `existing`: a connection already saved with the

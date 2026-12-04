@@ -269,8 +269,7 @@ is that hidden one, with value deferral off too. `pg_dump` fails on its
 catalog, so there is no backup. The function catalog is generated with
 `python3 scripts/extract-sql-functions.py cockroachdb`, which folds the
 per-type overloads CockroachDB lists into polymorphic signatures. The compose
-`cockroachtestdb` is a secure single node (user and password `blanco`, port
-26258) whose `docker/cockroach/init.sql` grants the user `admin`, as the
+`cockroachtestdb` is a secure single node (user and password `blanco`, port 26258) whose `docker/cockroach/init.sql` grants the user `admin`, as the
 process list test needs. `test_cockroachdb_catalog_differences` covers the
 driver's differences.
 
@@ -416,6 +415,20 @@ trigger. The editor's Add trigger popover stores a trigger on a stored
 snippet at once with `update_snippet_trigger`, and dispatches
 `RefreshSnippets` from its code editor's focus handle: `App::dispatch_action`
 follows window focus, which nothing may hold once the popover closes.
+
+## Importing connections
+
+Import Connections reads Blanco's own export (`connection_transfer`, no
+secrets) or a TablePlus export (`connection_transfer::tableplus`). TablePlus
+seals its JSON in an RNCryptor container: PBKDF2-SHA1 keys, AES-256-CBC and
+an HMAC-SHA256 checked first, so a wrong password is `WrongPassword` and the
+sidebar asks again (`read_import_file`), after trying the empty password a
+password-less export is sealed with. Exports carry
+passwords but not private keys, so `DatabaseKeyPassword` becomes the SSH key
+passphrase, tried on the default keys. Groups are flattened, and socket,
+Cluster or Sentinel Redis and unknown drivers are listed as unsupported in
+the confirmation. Imported secrets go to the keyring, and a connection whose
+secrets cannot be stored is removed again.
 
 ## Table search
 
@@ -813,18 +826,15 @@ so change both together. Tests build `BlancoApp` without the global, hence `try_
 ## Nix
 
 `flake.nix` builds Blanco from source with crane (`nix/package.nix`) for
-x86_64 and aarch64 Linux, and offers it as an overlay and a dev shell. The
+x86*64 and aarch64 Linux, and offers it as an overlay and a dev shell. The
 package's source is a fileset of `Cargo.toml`, `Cargo.lock`, `.cargo`,
 `crates` and `scripts/cxx-limited`, so a build input outside those must be
 added there. `.cargo/config.toml`'s relative `CXX` does not survive crane's
-dependency build, so the package sets `CXX_<target>` to a wrapper that runs
-`scripts/cxx-limited` from the store. GPUI loads Vulkan, Wayland, xkbcommon
+dependency build, so the package sets `CXX*<target>`to a wrapper that runs`scripts/cxx-limited` from the store. GPUI loads Vulkan, Wayland, xkbcommon
 and the X11 libraries with dlopen, so they reach the binary as an rpath
 (`runtimeLibraries`) rather than a wrapper's `LD_LIBRARY_PATH`, which the
 shell in Blanco's terminal would inherit. A new library loaded that way belongs in that list.
-`dontPatchELF` keeps the fixup's `--shrink-rpath` from dropping them again.
-`scripts/nix-docker` runs any Nix command against the checkout in the
-`nixos/nix` container, with the store in a volume, for testing on a machine
+`dontPatchELF`keeps the fixup's`--shrink-rpath`from dropping them again.`scripts/nix-docker`runs any Nix command against the checkout in the`nixos/nix` container, with the store in a volume, for testing on a machine
 without Nix (`scripts/nix-docker nix build -L .#blanco`), and
 `scripts/nix-docker bash scripts/nix-smoke` starts the package under Xvfb with
 Mesa's software Vulkan driver and saves a screenshot. The flake sees only

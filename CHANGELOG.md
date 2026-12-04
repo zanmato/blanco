@@ -21,6 +21,10 @@ All notable changes to this project will be documented in this file.
   connections of its own, and a connection's menu has Refresh Search Index.
   Index for Search in the Database settings turns the background indexing
   off
+- Import Connections reads TablePlus exports (`.tableplusconnection`),
+  asking for the password they were exported with. Database and SSH
+  passwords come along into the system keyring. Connections Blanco cannot
+  use, such as socket connections or other drivers, are listed and skipped
 - A snippet's trigger can be limited to database types, so a PostgreSQL
   maintenance query is offered only in PostgreSQL and CockroachDB tabs
 

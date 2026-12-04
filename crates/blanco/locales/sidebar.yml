@@ -324,6 +324,33 @@ sidebar:
     passwords_note:
       en: "Passwords are not part of the file. Add them by editing each connection."
       sv: "Lösenord ingår inte i filen. Lägg till dem genom att redigera varje anslutning."
+    passwords_saved_note:
+      en: "Passwords in the file are stored in the system keyring."
+      sv: "Lösenord i filen sparas i systemets nyckelring."
+    unsupported:
+      en: "Skip, not supported: %{entries}"
+      sv: "Hoppas över, stöds inte: %{entries}"
+    unsupported_entry:
+      en: "%{name} (%{reason})"
+      sv: "%{name} (%{reason})"
+    none_supported:
+      en: "Nothing to import: %{entries}"
+      sv: "Inget att importera: %{entries}"
+    password_title:
+      en: "Open TablePlus Export"
+      sv: "Öppna export från TablePlus"
+    password_description:
+      en: "Enter the password the connections were exported with."
+      sv: "Ange lösenordet som anslutningarna exporterades med."
+    password_refused:
+      en: "That password does not open the file."
+      sv: "Det lösenordet öppnar inte filen."
+    password_placeholder:
+      en: "Export password"
+      sv: "Exportlösenord"
+    password_open:
+      en: "Open"
+      sv: "Öppna"
     import:
       en: "Import"
       sv: "Importera"

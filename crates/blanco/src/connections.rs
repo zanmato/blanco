@@ -27,8 +27,9 @@ use blanco_ui::tree::{Tree, TreeEvent, TreeItem, TreeState};
 use crate::name_filter::NameFilter;
 use database::DatabaseService;
 use gpui::{
-    App, AppContext, Context, Entity, EventEmitter, IntoElement, ParentElement, Render,
-    SharedString, Styled, Subscription, Window, div, prelude::FluentBuilder as _, px,
+    App, AppContext, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
+    ParentElement, Render, SharedString, StatefulInteractiveElement as _, Styled, Subscription,
+    Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
     ActiveTheme as _, Sizable as _, WindowExt,
@@ -1298,16 +1299,18 @@ impl ConnectionsPanel {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
-            let parsed = smol::fs::read_to_string(&path)
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|text| app_database::connection_transfer::parse_connections(&text));
-            this.update_in(cx, |this, window, cx| match parsed {
-                Ok(incoming) => {
-                    let plan =
-                        app_database::connection_transfer::plan_import(incoming, &this.connections);
+            let read = read_import_file(&path, &this, cx).await;
+            this.update_in(cx, |this, window, cx| match read {
+                Ok(Some(file)) => {
+                    let mut plan = app_database::connection_transfer::plan_import(
+                        file.connections,
+                        &this.connections,
+                    );
+                    plan.unsupported = file.unsupported;
                     this.confirm_import(plan, window, cx);
                 }
+                // The password was not given.
+                Ok(None) => {}
                 Err(error) => window.push_notification(
                     (
                         NotificationType::Error,
@@ -1330,14 +1333,29 @@ impl ConnectionsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let unsupported = plan
+            .unsupported
+            .iter()
+            .map(|(name, reason)| {
+                t!(
+                    "sidebar.transfer.unsupported_entry",
+                    name = name,
+                    reason = reason
+                )
+                .into_owned()
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
         if plan.add.is_empty() {
-            let message = if plan.skipped.is_empty() {
-                t!("sidebar.transfer.file_empty")
-            } else {
+            let message = if !plan.skipped.is_empty() {
                 t!(
                     "sidebar.transfer.nothing_to_import",
                     names = plan.skipped.join(", ")
                 )
+            } else if !unsupported.is_empty() {
+                t!("sidebar.transfer.none_supported", entries = unsupported)
+            } else {
+                t!("sidebar.transfer.file_empty")
             };
             window.push_notification((NotificationType::Info, SharedString::from(message)), cx);
             return;
@@ -1373,7 +1391,15 @@ impl ConnectionsPanel {
                                     t!("sidebar.transfer.add_other", count = plan.add.len())
                                 }),
                         )
-                        .children(add_lines)
+                        // A whole app's worth of connections would push the
+                        // notes and buttons out of the dialog.
+                        .child(
+                            v_flex()
+                                .id("import-connection-names")
+                                .max_h(px(280.))
+                                .overflow_y_scroll()
+                                .children(add_lines),
+                        )
                         .when(!plan.skipped.is_empty(), |this| {
                             this.child(
                                 div()
@@ -1385,11 +1411,26 @@ impl ConnectionsPanel {
                                     )),
                             )
                         })
+                        .when(!unsupported.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(t!(
+                                        "sidebar.transfer.unsupported",
+                                        entries = unsupported.clone()
+                                    )),
+                            )
+                        })
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(t!("sidebar.transfer.passwords_note")),
+                                .child(if plan.carries_secrets() {
+                                    t!("sidebar.transfer.passwords_saved_note")
+                                } else {
+                                    t!("sidebar.transfer.passwords_note")
+                                }),
                         ),
                 )
                 .footer(
@@ -1445,16 +1486,41 @@ impl ConnectionsPanel {
             let mut saved = 0usize;
             let mut failures = Vec::new();
             for mut connection in connections {
-                match app_database.save_connection(&connection).await {
-                    Ok(id) => {
-                        connection.id = Some(id);
-                        if let Some(config) = connection.to_connection_config() {
-                            db_service.add_connection_config(config).await;
-                        }
-                        saved += 1;
+                let id = match app_database.save_connection(&connection).await {
+                    Ok(id) => id,
+                    Err(error) => {
+                        failures.push(format!("{}: {error}", connection.name));
+                        continue;
                     }
-                    Err(error) => failures.push(format!("{}: {error}", connection.name)),
+                };
+                connection.id = Some(id);
+                // Another app's export may bring passwords along. A connection
+                // whose secrets cannot be stored is taken back out rather than
+                // left without them.
+                let has_secrets = connection.password.is_some()
+                    || connection.ssh_password.is_some()
+                    || connection.ssh_private_key_password.is_some();
+                if has_secrets
+                    && let Err(error) =
+                        connection_credentials::write_connection(id, &connection, cx).await
+                {
+                    if let Err(cleanup_error) = app_database.delete_connection(id).await {
+                        tracing::error!(
+                            "Failed to remove an imported connection whose secrets were not stored: {cleanup_error}"
+                        );
+                    }
+                    connection_credentials::delete_connection(id, cx)
+                        .await
+                        .log_err();
+                    failures.push(format!("{}: {error:#}", connection.name));
+                    continue;
                 }
+                if let Some(config) = connection.to_connection_config() {
+                    db_service
+                        .add_connection_config(config.without_secrets())
+                        .await;
+                }
+                saved += 1;
             }
             this.update_in(cx, |_, window, cx| {
                 crate::windows::reload_connections(cx);
@@ -1921,4 +1987,153 @@ mod tests {
             "a match without matching children keeps its own state"
         );
     }
+}
+
+/// Connections read from a file picked for import.
+struct ImportFile {
+    connections: Vec<ConnectionData>,
+    unsupported: Vec<(String, String)>,
+}
+
+/// Read a Blanco connections file or a TablePlus export. A TablePlus export
+/// is tried with the empty password first, which opens one exported without
+/// a password, then with what the user types until it opens. `None` when the
+/// user gives up.
+async fn read_import_file(
+    path: &std::path::Path,
+    this: &gpui::WeakEntity<ConnectionsPanel>,
+    cx: &mut gpui::AsyncWindowContext,
+) -> anyhow::Result<Option<ImportFile>> {
+    use app_database::connection_transfer::{parse_connections, tableplus};
+
+    let bytes = smol::fs::read(path).await?;
+    if !tableplus::is_export(&bytes) {
+        return Ok(Some(ImportFile {
+            connections: parse_connections(&String::from_utf8_lossy(&bytes))?,
+            unsupported: Vec::new(),
+        }));
+    }
+    let bytes = std::sync::Arc::new(bytes);
+    let mut password = String::new();
+    let mut refused = false;
+    loop {
+        let attempt = cx
+            .background_spawn({
+                let bytes = bytes.clone();
+                let password = password.clone();
+                async move { tableplus::decrypt(&bytes, &password) }
+            })
+            .await;
+        match attempt {
+            Ok(json) => {
+                let parsed = tableplus::parse(&json)?;
+                return Ok(Some(ImportFile {
+                    connections: parsed.connections,
+                    unsupported: parsed.unsupported,
+                }));
+            }
+            Err(error) if error.is::<tableplus::WrongPassword>() => {
+                let answer =
+                    this.update_in(cx, |_, window, cx| ask_export_password(refused, window, cx))?;
+                let Ok(Some(answer)) = answer.recv().await else {
+                    return Ok(None);
+                };
+                password = answer;
+                refused = true;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Ask for the password a TablePlus export was sealed with. The receiver
+/// gets the password, or `None` when the dialog is dismissed.
+fn ask_export_password(
+    refused: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> smol::channel::Receiver<Option<String>> {
+    let (answer, receiver) = smol::channel::bounded(1);
+    let input = cx.new(|cx| {
+        InputState::new(window, cx)
+            .masked(true)
+            .placeholder(t!("sidebar.transfer.password_placeholder"))
+    });
+    let submitted = std::rc::Rc::new(std::cell::Cell::new(false));
+    let enter_subscription = std::rc::Rc::new(window.subscribe(&input, cx, {
+        let answer = answer.clone();
+        let submitted = submitted.clone();
+        move |input, event: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { .. } = event {
+                submitted.set(true);
+                answer
+                    .try_send(Some(input.read(cx).value().to_string()))
+                    .ok();
+                window.close_dialog(cx);
+            }
+        }
+    }));
+    window.open_dialog(cx, {
+        let input = input.clone();
+        move |dialog, _, cx| {
+            let _keep_subscribed = &enter_subscription;
+            let answer_ok = answer.clone();
+            let answer_close = answer.clone();
+            let submitted_ok = submitted.clone();
+            let submitted_close = submitted.clone();
+            let input_ok = input.clone();
+            dialog
+                .title(t!("sidebar.transfer.password_title"))
+                .w(px(420.))
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_sm()
+                                .child(t!("sidebar.transfer.password_description")),
+                        )
+                        .when(refused, |this| {
+                            this.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().danger)
+                                    .child(t!("sidebar.transfer.password_refused")),
+                            )
+                        })
+                        .child(Input::new(&input).mask_toggle()),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            DialogClose::new().child(
+                                Button::new("import-password-cancel")
+                                    .label(t!("sidebar.cancel"))
+                                    .outline(),
+                            ),
+                        )
+                        .child(
+                            DialogAction::new().child(
+                                Button::new("import-password-open")
+                                    .primary()
+                                    .label(t!("sidebar.transfer.password_open")),
+                            ),
+                        ),
+                )
+                .on_ok(move |_, _, cx| {
+                    submitted_ok.set(true);
+                    answer_ok
+                        .try_send(Some(input_ok.read(cx).value().to_string()))
+                        .ok();
+                    true
+                })
+                .on_close(move |_, _, _| {
+                    if !submitted_close.get() {
+                        answer_close.try_send(None).ok();
+                    }
+                })
+        }
+    });
+    gpui::Focusable::focus_handle(input.read(cx), cx).focus(window, cx);
+    receiver
 }
