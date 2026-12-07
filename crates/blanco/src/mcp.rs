@@ -50,6 +50,10 @@ pub(crate) struct McpService {
     /// the channel.
     receiver: Option<smol::channel::Receiver<McpRequest>>,
     allow_writes: Arc<AtomicBool>,
+    /// The bearer token every request must carry. It stays the same across
+    /// restarts, so an agent configured with it once keeps working, until the
+    /// user regenerates it.
+    token: String,
     running: Option<RunningServer>,
     status: McpStatus,
 }
@@ -61,10 +65,12 @@ impl McpService {
     /// takes the bridge receiver.
     pub(crate) fn init(cx: &mut App) {
         let (client, receiver) = McpBridgeClient::channel();
+        let token = load_or_create_token(cx);
         cx.set_global(Self {
             client,
             receiver: Some(receiver),
             allow_writes: Arc::new(AtomicBool::new(false)),
+            token,
             running: None,
             status: McpStatus::Stopped,
         });
@@ -132,7 +138,7 @@ impl McpService {
         let allow_writes = settings.allow_writes;
         Self::set_allow_writes(cx, allow_writes);
 
-        let token = generate_token();
+        let token = Self::global(cx).token.clone();
         let listener = match server::bind(port) {
             Ok(listener) => listener,
             Err(error) => {
@@ -222,6 +228,18 @@ impl McpService {
         });
     }
 
+    /// Replace the token with a new one and save it. A running server
+    /// restarts with it, which ends every session and rewrites the workspace
+    /// files, so only agents configured elsewhere need the new token.
+    pub(crate) fn regenerate_token(cx: &mut App) {
+        let token = generate_token();
+        save_token(token.clone(), cx);
+        cx.update_global::<Self, _>(|service, _| service.token = token);
+        if Self::global(cx).is_running() {
+            Self::restart(cx);
+        }
+    }
+
     pub(crate) fn restart(cx: &mut App) {
         Self::stop(cx);
         Self::start(cx);
@@ -239,12 +257,121 @@ impl McpService {
     }
 }
 
-/// 256 bits of randomness as 64 hex characters. Regenerated on every start so
-/// a leaked token stops working at the next restart.
+const TOKEN_SETTING: &str = "mcp.token";
+
+/// The saved token, or a new one saved for next time. Read once at startup,
+/// blocking like the other startup reads, since `start` needs it at once.
+fn load_or_create_token(cx: &mut App) -> String {
+    let Some(app_database) = cx.try_global::<AppDatabase>().cloned() else {
+        return generate_token();
+    };
+    let runtime_handle = gpui_tokio::Tokio::handle(cx);
+    match runtime_handle
+        .block_on(async move { app_database.load_secret_setting(TOKEN_SETTING).await })
+    {
+        Ok(Some(token)) if !token.is_empty() => token,
+        Ok(_) => {
+            let token = generate_token();
+            save_token(token.clone(), cx);
+            token
+        }
+        // Not saved, so the stored token is used again once the database reads.
+        Err(error) => {
+            tracing::error!("Failed to load the MCP token: {error}");
+            generate_token()
+        }
+    }
+}
+
+fn save_token(token: String, cx: &mut App) {
+    let Some(app_database) = cx.try_global::<AppDatabase>().cloned() else {
+        return;
+    };
+    let save = gpui_tokio::Tokio::spawn_result(cx, async move {
+        app_database
+            .save_setting(TOKEN_SETTING, &token, true)
+            .await
+            .map_err(anyhow::Error::from)
+    });
+    cx.spawn(async move |_| {
+        if let Err(error) = save.await {
+            tracing::error!("Failed to save the MCP token: {error:#}");
+        }
+    })
+    .detach();
+}
+
+/// 256 bits of randomness as 64 hex characters.
 fn generate_token() -> String {
     format!(
         "{}{}",
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    fn stored_token(cx: &mut TestAppContext) -> Option<String> {
+        cx.update(|cx| {
+            let app_database = AppDatabase::global(cx).clone();
+            gpui_tokio::Tokio::handle(cx)
+                .block_on(async move { app_database.load_secret_setting(TOKEN_SETTING).await })
+                .expect("load the token")
+        })
+    }
+
+    fn service_token(cx: &mut TestAppContext) -> String {
+        cx.update(|cx| McpService::global(cx).token.clone())
+    }
+
+    /// The saved token once the detached save has reached the database.
+    async fn saved_token(cx: &mut TestAppContext, expected: &str) {
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if stored_token(cx).as_deref() == Some(expected) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("the token {expected} was never saved");
+    }
+
+    #[gpui::test]
+    async fn test_token_survives_restarts_until_regenerated(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_tokio::init(cx);
+            let runtime_handle = gpui_tokio::Tokio::handle(cx);
+            let app_database = runtime_handle
+                .block_on(AppDatabase::new_in_memory(runtime_handle.clone()))
+                .expect("in-memory database");
+            cx.set_global(app_database);
+            McpService::init(cx);
+        });
+        let first = service_token(cx);
+        assert_eq!(first.len(), 64);
+        saved_token(cx, &first).await;
+
+        // A new start reads the saved token rather than making one.
+        cx.update(|cx| {
+            cx.remove_global::<McpService>();
+            McpService::init(cx);
+        });
+        assert_eq!(service_token(cx), first);
+
+        cx.update(McpService::regenerate_token);
+        let second = service_token(cx);
+        assert_ne!(second, first);
+        saved_token(cx, &second).await;
+
+        cx.update(|cx| {
+            cx.remove_global::<McpService>();
+            McpService::init(cx);
+        });
+        assert_eq!(service_token(cx), second);
+    }
 }

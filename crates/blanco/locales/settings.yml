@@ -283,14 +283,14 @@ settings:
       en: "Enable MCP server"
       sv: "Aktivera MCP-servern"
     enable_description:
-      en: "Expose the open tabs, saved connections, SQL execution and schema browsing to external agents (Claude Code, OpenCode, ...) over a local MCP endpoint on 127.0.0.1. Requests must carry the bearer token shown below."
-      sv: "Ge externa agenter (Claude Code, OpenCode med flera) tillgång till öppna flikar, sparade anslutningar, körning av SQL och schemabläddring via en lokal MCP-ändpunkt på 127.0.0.1. Förfrågningar måste ha den bearer-token som visas nedan."
+      en: "Expose the open tabs, saved connections, SQL execution and schema browsing to external agents (Claude Code, OpenCode, ...) over a local MCP endpoint on 127.0.0.1. Requests must carry the server's bearer token, which stays the same across restarts until you regenerate it."
+      sv: "Ge externa agenter (Claude Code, OpenCode med flera) tillgång till öppna flikar, sparade anslutningar, körning av SQL och schemabläddring via en lokal MCP-ändpunkt på 127.0.0.1. Förfrågningar måste ha serverns bearer-token, som är densamma mellan omstarter tills du skapar en ny."
     port:
       en: "Port"
       sv: "Port"
     port_description:
-      en: "Loopback port the server listens on. Changing it restarts a running server and rotates the token."
-      sv: "Porten på loopback som servern lyssnar på. En ändring startar om en körande server och byter token."
+      en: "Loopback port the server listens on. Changing it restarts a running server."
+      sv: "Porten på loopback som servern lyssnar på. En ändring startar om en körande server."
     allow_writes:
       en: "Allow writes without confirmation"
       sv: "Tillåt skrivningar utan bekräftelse"
@@ -318,6 +318,18 @@ settings:
     copy_token:
       en: "Copy token"
       sv: "Kopiera token"
+    regenerate_token:
+      en: "Regenerate token"
+      sv: "Skapa ny token"
+    regenerate_token_title:
+      en: "Regenerate the MCP token?"
+      sv: "Skapa en ny MCP-token?"
+    regenerate_token_body:
+      en: "Agents set up with the current token stop working until they get the new one. The agent workspace is updated automatically, but agents added with `claude mcp add` or configured by hand must be set up again."
+      sv: "Agenter som använder den nuvarande token slutar fungera tills de får den nya. Agentens arbetsyta uppdateras automatiskt, men agenter som lagts till med `claude mcp add` eller konfigurerats för hand måste konfigureras om."
+    regenerate_token_cancel:
+      en: "Cancel"
+      sv: "Avbryt"
     copy_claude_command:
       en: "Copy `claude mcp add` command"
       sv: "Kopiera kommandot `claude mcp add`"

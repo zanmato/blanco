@@ -167,7 +167,8 @@ fn readme(port: u16, token: &str) -> String {
 This folder is managed by Blanco. Start a coding agent with this directory as its\n\
 working directory and it will find the Blanco MCP server (tabs, connections, SQL,\n\
 schema) at `{url}`.\n\n\
-Files regenerated every time the MCP server starts (the token rotates):\n\n\
+Files rewritten every time the MCP server starts. The token stays the same until it is\n\
+regenerated in Blanco's MCP settings:\n\n\
 - `.mcp.json`: project-scoped config for Claude Code (`claude`).\n\
 - `opencode.json`: project config for OpenCode (`opencode`).\n\
 - `mcp.json`: plain `{{url, token, pid}}` for scripts.\n\

@@ -3,12 +3,13 @@
 
 use blanco_ui::IconName;
 use gpui::{
-    AnyElement, App, ClipboardItem, IntoElement, ParentElement, Styled, Window, div,
+    AnyElement, App, ClipboardItem, IntoElement, ParentElement, SharedString, Styled, Window, div,
     prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme, Sizable,
+    ActiveTheme, Sizable, WindowExt as _,
     button::{Button, ButtonVariants as _},
+    dialog::{DialogAction, DialogClose, DialogFooter},
     h_flex,
     popover::{Popover, PopoverState},
     switch::Switch,
@@ -193,6 +194,13 @@ pub(crate) fn status_element(cx: &mut App) -> AnyElement {
                     )
                 })
                 .child(
+                    Button::new("mcp-regenerate-token")
+                        .small()
+                        .outline()
+                        .label(t!("settings.mcp.regenerate_token"))
+                        .on_click(|_, window, cx| confirm_regenerate_token(window, cx)),
+                )
+                .child(
                     Button::new("mcp-open-workspace")
                         .small()
                         .outline()
@@ -206,4 +214,31 @@ pub(crate) fn status_element(cx: &mut App) -> AnyElement {
                 ),
         )
         .into_any_element()
+}
+
+/// Agents configured with the old token stop working, so ask first.
+fn confirm_regenerate_token(window: &mut Window, cx: &mut App) {
+    window.open_dialog(cx, |dialog, _, _| {
+        dialog
+            .title(t!("settings.mcp.regenerate_token_title"))
+            .child(SharedString::from(t!("settings.mcp.regenerate_token_body")))
+            .footer(
+                DialogFooter::new()
+                    .child(
+                        DialogClose::new().child(
+                            Button::new("mcp-regenerate-token-cancel")
+                                .label(t!("settings.mcp.regenerate_token_cancel"))
+                                .outline(),
+                        ),
+                    )
+                    .child(
+                        DialogAction::new().child(
+                            Button::new("mcp-regenerate-token-confirm")
+                                .danger()
+                                .label(t!("settings.mcp.regenerate_token"))
+                                .on_click(|_, _, cx| McpService::regenerate_token(cx)),
+                        ),
+                    ),
+            )
+    });
 }

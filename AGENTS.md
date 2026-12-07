@@ -480,7 +480,11 @@ Each window has a panel of terminals under its editor (`terminal_panel.rs`),
 in tabs of their own and independent of the editor's. Hiding it keeps the
 shells. Beside the terminal toggle in the status bar, the MCP server's button
 (`mcp/controls.rs`) opens a popover that turns the server and its write policy
-on and off and copies its URL, token and `claude mcp add` command. A dot on it
+on and off, copies its URL, token and `claude mcp add` command, and regenerates
+the token. The token is kept in the app database's `settings` table as the
+secret `mcp.token` (`load_secret_setting`, never in the bulk settings load) and
+stays the same across restarts, so an agent configured with it once keeps
+working. Regenerating saves a new one and restarts a running server. A dot on it
 shows a running (green) or failed (red) server. It and the settings page change
 the settings through `McpService::set_enabled` and `set_allow_writes_setting`,
 which apply and save them. The server starts after `windows::init`, since a
