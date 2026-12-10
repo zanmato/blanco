@@ -246,6 +246,19 @@ same way; `Dialect::new_file_statement` makes SQLite write its header at once.
 The `.deb` ships `blanco-duckdb.xml`, since shared-mime-info has no DuckDB
 type for the desktop entry to claim.
 
+## SQL Server
+
+`crates/mssql` drives SQL Server through tiberius from our fork
+`zanmato/tiberius` (branch `blanco`, on 0.13). The fork adds the
+`rustls-ring` feature: 0.13's `rustls` builds aws-lc-rs and falls back to it,
+and with ring compiled in as well, rustls would panic in other crates that
+build a config without an installed provider. Changes to the fork are made
+there and the lockfile bumped (`cargo update -p tiberius`). tiberius' own
+handshake and command timeouts are switched off in `build_tiberius_config`,
+since Blanco's connect and query timeouts bound those. A `sql_variant` value
+arrives as its base type and a CLR type (`geography`, `hierarchyid`) as its
+bytes, both read by `column_data_text`.
+
 ## CockroachDB
 
 CockroachDB speaks PostgreSQL's protocol, so it is its own `DatabaseType` on

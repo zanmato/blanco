@@ -193,6 +193,59 @@ mod tests {
         Ok(())
     }
 
+    /// `sql_variant` values show as their base type, and CLR types such as
+    /// `geography` and `hierarchyid` as their bytes, where reading either
+    /// column used to panic inside the driver.
+    #[tokio::test]
+    async fn test_mssql_variant_and_clr_columns() -> Result<(), Box<dyn std::error::Error>> {
+        let conn = match connect_or_skip("test_mssql_variant_and_clr_columns").await {
+            ConnectOutcome::Connected(c) => c,
+            ConnectOutcome::Skip(r) => return r,
+        };
+        let result = conn
+            .execute_query(
+                "SELECT v FROM (VALUES \
+                    (1, CAST(42 AS sql_variant)), \
+                    (2, CAST(N'text' AS sql_variant)), \
+                    (3, CAST(CAST(-1.50 AS DECIMAL(5, 2)) AS sql_variant)), \
+                    (4, CAST(CAST('2026-12-10' AS DATE) AS sql_variant)), \
+                    (5, CAST(CAST('2026-12-10T08:30:00' AS DATETIME2(0)) AS sql_variant)), \
+                    (6, CAST(NULL AS sql_variant))) AS t(n, v) ORDER BY n",
+                None,
+                None,
+            )
+            .await?;
+        let text = |value: &str| vec![Some(value.to_string())];
+        assert_eq!(
+            result.rows,
+            vec![
+                text("42"),
+                text("text"),
+                text("-1.50"),
+                text("2026-12-10"),
+                text("2026-12-10 08:30:00"),
+                vec![None],
+            ]
+        );
+        let result = conn
+            .execute_query(
+                "SELECT geography::Point(59.33, 18.07, 4326) AS place, \
+                    hierarchyid::Parse('/1/2/') AS node, 7 AS after",
+                None,
+                None,
+            )
+            .await?;
+        assert_eq!(
+            result.rows,
+            vec![vec![
+                Some("0xe6100000010c0ad7a3703daa4d4052b81e85eb113240".to_string()),
+                Some("0x5b40".to_string()),
+                Some("7".to_string()),
+            ]]
+        );
+        Ok(())
+    }
+
     /// DECIMAL(38) values keep every digit, including a scale beyond the 28
     /// digits `rust_decimal` holds, which used to fail the whole query.
     #[tokio::test]

@@ -21,11 +21,13 @@ percent-encoding = "2"
 chrono = { workspace = true }
 uuid = { workspace = true }
 
-tiberius = { version = "0.12", default-features = false, features = [
+# Our fork of 0.13, whose `rustls-ring` feature keeps TLS on ring like the
+# rest of the workspace instead of building aws-lc-rs.
+tiberius = { git = "https://github.com/zanmato/tiberius", branch = "blanco", default-features = false, features = [
     "tds73",
     "chrono",
     "rust_decimal",
-    "rustls",
+    "rustls-ring",
 ] }
 tokio-util = { version = "0.7", features = ["compat"] }
 rust_decimal = { workspace = true }

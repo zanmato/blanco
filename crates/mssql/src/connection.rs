@@ -210,6 +210,12 @@ impl MssqlConnection {
         if let Some(db) = database.or(self.initial_database.as_deref()) {
             config.database(db);
         }
+        // Blanco bounds connecting with its connect timeout and a run with
+        // the query timeout setting. tiberius' own limits, 15 seconds for the
+        // handshake and 30 seconds of silence while reading results, would
+        // fail a long query the user allowed to run.
+        config.handshake_timeout(None);
+        config.command_timeout(None);
 
         config
     }
@@ -364,6 +370,10 @@ impl MssqlConnection {
                 .ok()
                 .flatten()
                 .map(blanco_core::binary::encode),
+            ColumnType::Unknown => row
+                .cells()
+                .nth(col_index)
+                .and_then(|(_, data)| column_data_text(data)),
             _ => try_str(col_index),
         }
     }
@@ -1476,6 +1486,45 @@ impl Connection for MssqlConnection {
 
 /// A DECIMAL's digits with the point placed by its scale, as SQL Server
 /// writes it: `-0.0500` for -500 at scale 4.
+/// Text for a value whose column type says nothing of what it holds: a
+/// `sql_variant` brings each value as its own base type, and a CLR type such
+/// as `geography` or `hierarchyid` as its bytes.
+fn column_data_text(data: &tiberius::ColumnData<'static>) -> Option<String> {
+    use tiberius::{ColumnData, FromSql as _};
+    match data {
+        ColumnData::U8(value) => value.map(|value| value.to_string()),
+        ColumnData::I16(value) => value.map(|value| value.to_string()),
+        ColumnData::I32(value) => value.map(|value| value.to_string()),
+        ColumnData::I64(value) => value.map(|value| value.to_string()),
+        ColumnData::F32(value) => value.map(|value| value.to_string()),
+        ColumnData::F64(value) => value.map(|value| value.to_string()),
+        ColumnData::Bit(value) => value.map(|value| value.to_string()),
+        ColumnData::String(value) => value.as_ref().map(|value| value.to_string()),
+        ColumnData::Guid(value) => value.map(|value| value.to_string()),
+        ColumnData::Binary(value) => value.as_deref().map(blanco_core::binary::encode),
+        ColumnData::Numeric(value) => value.map(|value| numeric_text(value.value(), value.scale())),
+        ColumnData::Xml(value) => value.as_ref().map(|value| value.to_string()),
+        ColumnData::DateTime(_) | ColumnData::SmallDateTime(_) | ColumnData::DateTime2(_) => {
+            chrono::NaiveDateTime::from_sql(data)
+                .ok()
+                .flatten()
+                .map(|value| value.to_string())
+        }
+        ColumnData::Date(_) => chrono::NaiveDate::from_sql(data)
+            .ok()
+            .flatten()
+            .map(|value| value.to_string()),
+        ColumnData::Time(_) => chrono::NaiveTime::from_sql(data)
+            .ok()
+            .flatten()
+            .map(|value| value.to_string()),
+        ColumnData::DateTimeOffset(_) => chrono::DateTime::<chrono::FixedOffset>::from_sql(data)
+            .ok()
+            .flatten()
+            .map(|value| value.to_string()),
+    }
+}
+
 fn numeric_text(value: i128, scale: u8) -> String {
     let digits = value.unsigned_abs().to_string();
     let scale = usize::from(scale);
