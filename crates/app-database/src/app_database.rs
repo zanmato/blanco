@@ -7,6 +7,7 @@ pub mod connection_transfer;
 mod connections;
 mod dashboards;
 mod environment_tags;
+mod mcp_access_keys;
 mod object_index;
 mod query_history;
 mod query_tabs;
@@ -19,6 +20,7 @@ mod windows;
 
 pub use connections::LegacyConnectionCredentials;
 pub use dashboards::{DASHBOARD_COLUMNS, DashboardData, DashboardPanelData, PanelConnection};
+pub use mcp_access_keys::{AccessKeyTabs, AccessKeyWrites, McpAccessKey};
 pub use object_index::{IndexedObject, IndexedSchema};
 pub use schema::{app_db_path, init_schema};
 pub use types::{

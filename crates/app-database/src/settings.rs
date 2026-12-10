@@ -34,6 +34,19 @@ impl AppDatabase {
         .await
     }
 
+    pub async fn delete_setting(&self, key: &str) -> Result<(), sqlx::Error> {
+        let pool = self.pool();
+        let key = key.to_string();
+        self.run(async move {
+            sqlx::query("DELETE FROM settings WHERE key = ?")
+                .bind(&key)
+                .execute(&pool)
+                .await?;
+            Ok(())
+        })
+        .await
+    }
+
     /// A setting saved with `is_secret`, which `load_all_settings` leaves out.
     pub async fn load_secret_setting(&self, key: &str) -> Result<Option<String>, sqlx::Error> {
         let pool = self.pool();

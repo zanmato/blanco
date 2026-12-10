@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 /// Schema version stored in SQLite's `PRAGMA user_version`. Bump it and append
 /// a step to [`MIGRATIONS`] for every schema change.
-pub const SCHEMA_VERSION: i64 = 17;
+pub const SCHEMA_VERSION: i64 = 18;
 
 /// The complete schema for a fresh database, at [`SCHEMA_VERSION`]. Keep it in
 /// sync with the migrations: a database created from this must be identical
@@ -120,6 +120,8 @@ const BASELINE: &[&str] = &[
     WINDOW_DASHBOARDS_TABLE,
     INDEXED_OBJECTS_TABLE,
     INDEXED_CONNECTIONS_TABLE,
+    MCP_ACCESS_KEYS_TABLE,
+    MCP_ACCESS_KEY_CONNECTIONS_TABLE,
 ];
 
 /// The dashboards a window has open as tabs, after its query tabs.
@@ -209,6 +211,35 @@ const INDEXED_CONNECTIONS_TABLE: &str = r#"
     )
     "#;
 
+/// The keys agents present to Blanco's MCP server. Only a hash of a key is
+/// kept. The built in terminal key has none, since every terminal is given a
+/// key of its own that lives only in memory.
+const MCP_ACCESS_KEYS_TABLE: &str = r#"
+    CREATE TABLE mcp_access_keys (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        built_in INTEGER NOT NULL DEFAULT 0,
+        token_hash TEXT UNIQUE,
+        token_hint TEXT,
+        all_connections INTEGER NOT NULL DEFAULT 1,
+        ask_for_more INTEGER NOT NULL DEFAULT 0,
+        writes TEXT NOT NULL DEFAULT 'ask',
+        tabs TEXT NOT NULL DEFAULT 'all',
+        created_at INTEGER NOT NULL,
+        last_used_at INTEGER,
+        revoked_at INTEGER
+    )
+    "#;
+
+/// The connections a key with `all_connections` off reaches.
+const MCP_ACCESS_KEY_CONNECTIONS_TABLE: &str = r#"
+    CREATE TABLE mcp_access_key_connections (
+        key_id INTEGER NOT NULL REFERENCES mcp_access_keys(id) ON DELETE CASCADE,
+        connection_id INTEGER NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
+        PRIMARY KEY (key_id, connection_id)
+    )
+    "#;
+
 const WINDOWS_TABLE: &str = r#"
     CREATE TABLE windows (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -249,6 +280,7 @@ const MIGRATIONS: &[Migration] = &[
     |pool| Box::pin(migrate_v14_to_v15(pool)),
     |pool| Box::pin(migrate_v15_to_v16(pool)),
     |pool| Box::pin(migrate_v16_to_v17(pool)),
+    |pool| Box::pin(migrate_v17_to_v18(pool)),
 ];
 
 /// Columns that may be missing from an unversioned database, per table, in the
@@ -483,6 +515,17 @@ async fn migrate_v16_to_v17(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         .execute(pool)
         .await?;
     Ok(())
+}
+
+async fn migrate_v17_to_v18(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let mut transaction = pool.begin().await?;
+    sqlx::query(MCP_ACCESS_KEYS_TABLE)
+        .execute(&mut *transaction)
+        .await?;
+    sqlx::query(MCP_ACCESS_KEY_CONNECTIONS_TABLE)
+        .execute(&mut *transaction)
+        .await?;
+    transaction.commit().await
 }
 
 async fn existing_columns(pool: &SqlitePool, table: &str) -> Result<Vec<String>, sqlx::Error> {
