@@ -99,7 +99,7 @@ sqlx = { version = "0.9", features = [
 rust_decimal = "1.32"
 
 # SQL parsing
-sqlparser = "0.61"
+sqlparser = "0.64"
 
 tempfile = "3.8"
 dirs = "5"

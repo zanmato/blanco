@@ -72,7 +72,7 @@ impl TableExtractor {
             Statement::Query(query) => self.extract_from_query(query, alias),
             Statement::Insert(insert) => match &insert.table {
                 TableObject::TableName(name) => Some(self.table_path(name)),
-                TableObject::TableFunction(_) => None,
+                TableObject::TableFunction(_) | TableObject::TableQuery(_) => None,
             },
             Statement::Update(update) => {
                 self.extract_from_table_factor(&update.table.relation, alias)
@@ -422,5 +422,22 @@ mod tests {
                 .unwrap(),
             "orders"
         );
+    }
+
+    /// sqlparser before 0.64 parsed the first argument of a call twice on
+    /// dialects with expression named arguments, so time doubled with each
+    /// level of nesting and this took days, freezing the window it ran on.
+    #[test]
+    fn test_deeply_nested_calls_parse_quickly() {
+        let mut expression = "body".to_string();
+        for _ in 0..30 {
+            expression = format!("replace({expression}, 'a', 'b')");
+        }
+        let sql = format!("SELECT {expression} FROM documents");
+
+        for driver in [DatabaseType::PostgreSQL, DatabaseType::MsSql] {
+            let extractor = TableExtractor::for_driver(driver);
+            assert_eq!(extractor.extract_table(&sql, false).unwrap(), "documents");
+        }
     }
 }
