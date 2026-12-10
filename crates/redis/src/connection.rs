@@ -7,7 +7,7 @@ use blanco_core::{
     StatementTimer,
 };
 use fred::prelude::*;
-use fred::types::{ClusterHash, CustomCommand};
+use fred::types::{ClientUnblockFlag, ClusterHash, CustomCommand};
 use futures::StreamExt as _;
 
 use crate::command::{key_to_string, reply_to_query_result, tokenize, value_to_string};
@@ -70,6 +70,30 @@ pub struct RedisConnection {
     session_database: Arc<Mutex<Option<i64>>>,
 }
 
+/// A blocking command waiting in the session. Stop and the query timeout
+/// drop the run, and the session would stay blocked until the command's own
+/// timeout, with every command typed after it queued behind. Dropped while
+/// it still waits, it unblocks the session's connection.
+struct BlockingCommand(Option<Client>);
+
+impl Drop for BlockingCommand {
+    fn drop(&mut self) {
+        let Some(session) = self.0.take() else {
+            return;
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(async move {
+                    if let Err(error) = session.unblock_self(Some(ClientUnblockFlag::Error)).await {
+                        tracing::warn!("Could not unblock a dropped command: {error}");
+                    }
+                });
+            }
+            Err(error) => tracing::warn!("Could not unblock a dropped command: {error}"),
+        }
+    }
+}
+
 impl RedisConnection {
     /// Build (but do not yet connect) a Redis client from a connection URL
     /// (see [`config`]). Call [`Connection::connect`] to establish the link.
@@ -129,11 +153,12 @@ impl RedisConnection {
             .iter()
             .map(|argument| Value::Bytes(argument.clone().into()))
             .collect();
-        let reply: Value = self
-            .session
-            .custom(custom, values)
-            .await
-            .map_err(|e| anyhow!("{e}"))?;
+        let mut waiting = blocking.then(|| BlockingCommand(Some(self.session.clone())));
+        let reply = self.session.custom::<Value, _>(custom, values).await;
+        if let Some(waiting) = waiting.as_mut() {
+            waiting.0 = None;
+        }
+        let reply = reply.map_err(|e| anyhow!("{e}"))?;
         if name == "SELECT"
             && let Some(database) = subcommand.and_then(|database| database.parse::<i64>().ok())
             && let Ok(mut selected) = self.session_database.lock()
@@ -465,6 +490,28 @@ mod tests {
             }
             _ => None,
         }
+    }
+
+    /// A blocking command whose run is dropped, as Stop and the query
+    /// timeout drop it, must not leave the session blocked behind it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropped_blocking_command_leaves_the_session_free() {
+        let Some(redis) = test_connection(None).await else {
+            return;
+        };
+        let key = format!("blanco:cancel:{}", std::process::id());
+        let blpop = format!("BLPOP {key} 30");
+        let run = redis.run_line(&blpop);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), run)
+                .await
+                .is_err(),
+            "BLPOP should still block when it is dropped"
+        );
+        let next = tokio::time::timeout(std::time::Duration::from_secs(5), redis.run_line("PING"))
+            .await
+            .expect("the session waited for the dropped BLPOP");
+        assert!(next.is_ok(), "{next:?}");
     }
 
     #[tokio::test]

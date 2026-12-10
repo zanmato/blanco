@@ -577,6 +577,23 @@ comment shows the split after the total, and query history stores it in
 `execution_us`/`fetch_us` next to the whole run's `duration_ms`. A new driver
 path that builds a `QueryResult` from a server query should fill `timing`.
 
+Stop and the query timeout drop the run's future, so every driver turns a
+dropped run into a stop on the server. Without that the statement runs on:
+sqlx hands a dropped connection back to the pool by waiting for its statement
+to end. PostgreSQL, CockroachDB and MySQL keep one pooled connection per
+database, a session that carries `SET`, temporary tables and transactions
+across runs, whose id is recorded when it connects
+(`Dialect::own_session_id_query`). `blanco_core::sqlx_cancel::RunningStatement`
+dropped before the server answered sends `Dialect::cancel_query_statement`
+from a connection of its own and closes the busy one (sqlx keeps the
+protocol's own cancel key private). SQL Server drops the client, which stops
+the batch, since tiberius sends no attention signal. ClickHouse names each
+query with a `query_id` and kills it by that, because an aggregate writes
+nothing until it ends and never learns the client left. SQLite calls
+`sqlite3_interrupt`, DuckDB interrupts its session, and Redis unblocks the
+session from a dropped blocking command (fred's `unblock_self`). Each driver
+has a test that drops a long statement and checks the server.
+
 ## Types and sequences
 
 The sidebar lists PostgreSQL's (and CockroachDB's) enums, composite types,

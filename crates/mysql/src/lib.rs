@@ -44,6 +44,77 @@ mod tests {
         }
     }
 
+    /// A run dropped before the server answers, as Stop and the query
+    /// timeout drop it, must stop on the server too and must not hold up the
+    /// next run. Runs share one session, so a variable set in one is there in
+    /// the next.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_dropped_run_is_cancelled_on_the_server() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let connection_string = default_connection_string();
+        let mut connection = crate::MysqlConnection::from_connection_string(&connection_string)?;
+        if let Err(error) = connection.connect(&connection_string).await {
+            return handle_unreachable("test_dropped_run_is_cancelled_on_the_server", &error);
+        }
+        let database = Some("blanco");
+        connection
+            .execute_script("SET @blanco_session_check = 42", database)
+            .await?;
+        let carried = connection
+            .execute_query("SELECT @blanco_session_check", database, None)
+            .await?;
+        assert_eq!(carried.rows, vec![vec![Some("42".to_string())]]);
+
+        let marker = format!(
+            "blanco_cancel_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        );
+        let observer = sqlx::mysql::MySqlPoolOptions::new()
+            .max_connections(1)
+            .connect(&connection_string)
+            .await?;
+        let running = async || -> Result<i64, sqlx::Error> {
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM information_schema.PROCESSLIST \
+                 WHERE COMMAND = 'Query' AND INFO LIKE CONCAT('%', ?, '%') \
+                 AND ID <> CONNECTION_ID()",
+            )
+            .bind(&marker)
+            .fetch_one(&observer)
+            .await
+        };
+
+        let sleep = format!("SELECT SLEEP(30) AS {marker}");
+        let run = connection.execute_script(&sleep, database);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), run)
+                .await
+                .is_err(),
+            "the sleep should still run when it is dropped"
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while running().await? > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the dropped sleep still runs on the server"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+
+        let next = connection.execute_query("SELECT 1", database, None);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), next)
+            .await
+            .map_err(|_| "the next run waited for the dropped one")??;
+        assert_eq!(result.rows, vec![vec![Some("1".to_string())]]);
+        observer.close().await;
+        connection.close().await?;
+        Ok(())
+    }
+
     /// A DECIMAL wider than 28 digits comes back digit for digit, through a
     /// prepared statement and through a script, which use different protocols.
     #[tokio::test]

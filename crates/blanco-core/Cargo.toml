@@ -26,9 +26,11 @@ sqlparser = { workspace = true }
 # `ConnectionLost` marker. Enabled by the sqlx-based driver crates only, so
 # non-sqlx consumers of blanco-core don't pull sqlx in.
 sqlx = { workspace = true, optional = true }
+# Cancelling a dropped statement runs on the Tokio runtime sqlx uses.
+tokio = { workspace = true, optional = true }
 
 [features]
-sqlx = ["dep:sqlx"]
+sqlx = ["dep:sqlx", "dep:tokio"]
 
 [lints]
 workspace = true

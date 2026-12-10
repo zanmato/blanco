@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use tiberius::{AuthMethod, Client, Config as TiberiusConfig, Query, QueryItem, Row};
 use tokio::net::TcpStream;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
 use crate::schema;
@@ -21,6 +21,38 @@ use crate::schema;
 /// A live tiberius client over a tokio TCP stream (tiberius speaks futures-io,
 /// so the stream is adapted with tokio-util's compat shim).
 type MssqlClient = Client<Compat<TcpStream>>;
+
+/// A batch running on a database's client. Stop and the query timeout drop
+/// the run, and the client would stay cached halfway through its reply with
+/// the batch still running on the server. Dropped before the server answered,
+/// it drops the client too: SQL Server stops a batch whose connection closed,
+/// and the next run connects again.
+struct RunningBatch {
+    guard: OwnedMutexGuard<Option<MssqlClient>>,
+    finished: bool,
+}
+
+impl RunningBatch {
+    fn client(&mut self) -> &mut MssqlClient {
+        self.guard
+            .as_mut()
+            .expect("client established before the batch started")
+    }
+
+    /// The server has answered, with results or an error.
+    fn finish(&mut self) -> &mut Option<MssqlClient> {
+        self.finished = true;
+        &mut self.guard
+    }
+}
+
+impl Drop for RunningBatch {
+    fn drop(&mut self) {
+        if !self.finished {
+            *self.guard = None;
+        }
+    }
+}
 
 /// Run a batch and collect its result sets, timing each one. A set starts
 /// with its metadata and ends at the last message it got, since the stream
@@ -260,6 +292,19 @@ impl MssqlConnection {
             "mssql.too_many_redirects",
             attempts = MAX_ROUTING_REDIRECTS
         )))
+    }
+
+    /// Lock `database`'s client, connecting it if needed, for a batch whose
+    /// client is dropped if the batch is.
+    async fn start_batch(&self, database: Option<&str>) -> Result<RunningBatch> {
+        let mut guard = self.client_slot(database).await.lock_owned().await;
+        if guard.is_none() {
+            *guard = Some(self.establish(database).await?);
+        }
+        Ok(RunningBatch {
+            guard,
+            finished: false,
+        })
     }
 
     /// Get (creating if needed) the per-database client slot. The returned slot
@@ -590,26 +635,19 @@ impl Connection for MssqlConnection {
         database_name: Option<&str>,
         _parameters: Option<&[String]>,
     ) -> Result<QueryResult> {
-        let slot = self.client_slot(database_name).await;
-        let mut guard = slot.lock().await;
-        if guard.is_none() {
-            *guard = Some(self.establish(database_name).await?);
-        }
-        let client = guard.as_mut().expect("client established above");
-
-        // `simple_query` + `into_results` both borrow the client; run them in one
-        // block so only the owned result sets escape. On a transport error drop
-        // the cached client so the next call reconnects.
-        let result_sets = match run_batches(client, query).await {
+        let mut batch = self.start_batch(database_name).await?;
+        let outcome = run_batches(batch.client(), query).await;
+        let slot = batch.finish();
+        let result_sets = match outcome {
             Ok(result_sets) => result_sets,
             Err(error) => {
                 if is_connection_lost(&error) {
-                    *guard = None;
+                    *slot = None;
                 }
                 return Err(anyhow::anyhow!(t!("mssql.query_error", error = error)));
             }
         };
-        drop(guard);
+        drop(batch);
         let timing = QueryTiming::sum(result_sets.iter().map(|(_, timing)| *timing));
 
         let mut columns: Vec<String> = Vec::new();
@@ -709,23 +747,19 @@ impl Connection for MssqlConnection {
         query: &str,
         database_name: Option<&str>,
     ) -> Result<Vec<QueryResult>> {
-        let slot = self.client_slot(database_name).await;
-        let mut guard = slot.lock().await;
-        if guard.is_none() {
-            *guard = Some(self.establish(database_name).await?);
-        }
-        let client = guard.as_mut().expect("client established above");
-
-        let result_sets = match run_batches(client, query).await {
+        let mut batch = self.start_batch(database_name).await?;
+        let outcome = run_batches(batch.client(), query).await;
+        let slot = batch.finish();
+        let result_sets = match outcome {
             Ok(result_sets) => result_sets,
             Err(error) => {
                 if is_connection_lost(&error) {
-                    *guard = None;
+                    *slot = None;
                 }
                 return Err(anyhow::anyhow!(t!("mssql.query_error", error = error)));
             }
         };
-        drop(guard);
+        drop(batch);
 
         let mut out: Vec<QueryResult> = Vec::with_capacity(result_sets.len());
         for (result_set, timing) in result_sets {

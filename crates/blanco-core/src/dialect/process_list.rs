@@ -137,6 +137,22 @@ impl Dialect {
         }
     }
 
+    /// The query a session answers with its own id, in the form
+    /// `cancel_query_statement` takes. `None` where the driver does not
+    /// cancel a run that was stopped or timed out from another session.
+    pub fn own_session_id_query(&self) -> Option<&'static str> {
+        match self.0 {
+            DatabaseType::PostgreSQL => Some("SELECT pg_backend_pid()::text"),
+            DatabaseType::CockroachDb => Some("SELECT current_setting('session_id')"),
+            DatabaseType::MySQL => Some("SELECT CAST(CONNECTION_ID() AS CHAR)"),
+            DatabaseType::MsSql
+            | DatabaseType::ClickHouse
+            | DatabaseType::Redis
+            | DatabaseType::SQLite
+            | DatabaseType::DuckDb => None,
+        }
+    }
+
     /// The statement that ends session `id`, rolling back its open
     /// transaction. `None` where the backend cannot, or `id` is not a
     /// session id of this backend. ClickHouse queries belong to no session

@@ -1,15 +1,30 @@
 use anyhow::Result;
+use blanco_core::sqlx_cancel::{RunningStatement, SessionId};
 use futures::StreamExt;
 use sqlx::{Column, Row, TypeInfo};
 
 use super::{PostgresConnection, QueryParam};
-use blanco_core::{ColumnType, QueryResult, QueryTiming, StatementTimer};
+use blanco_core::{ColumnType, DatabaseType, QueryResult, QueryTiming, StatementTimer};
+
+/// A database's pool and the session id of the connection it holds.
+#[derive(Clone)]
+pub(crate) struct DatabasePool {
+    pub(crate) pool: sqlx::PgPool,
+    pub(crate) session: SessionId,
+    pub(crate) database_type: DatabaseType,
+}
+
+impl DatabasePool {
+    async fn start_statement(&self) -> Result<RunningStatement<sqlx::Postgres>, sqlx::Error> {
+        RunningStatement::start(&self.pool, &self.session, self.database_type).await
+    }
+}
 
 impl PostgresConnection {
     /// Helper method to execute a query with parameters
     pub(crate) async fn execute_query_with_params(
         &self,
-        pool: &sqlx::PgPool,
+        pool: &DatabasePool,
         sql_template: &str,
         parameters: &[QueryParam],
     ) -> Result<QueryResult> {
@@ -22,12 +37,12 @@ impl PostgresConnection {
 
         // Taken before the timer starts, so opening a connection does not
         // count as execution.
-        let mut connection = pool.acquire().await?;
+        let mut statement = pool.start_statement().await?;
         let mut timer = StatementTimer::start();
 
         // Use raw_sql for queries without parameters, otherwise use query with bindings
         let mut results = if parameters.is_empty() {
-            sqlx::raw_sql(sqlx::AssertSqlSafe(sql_template)).fetch_many(&mut *connection)
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql_template)).fetch_many(&mut *statement.connection)
         } else {
             let mut query = sqlx::query(sqlx::AssertSqlSafe(sql_template));
             for param in parameters {
@@ -41,7 +56,7 @@ impl PostgresConnection {
                 };
             }
             #[allow(deprecated)]
-            query.fetch_many(&mut *connection)
+            query.fetch_many(&mut *statement.connection)
         };
 
         let mut columns: Vec<String> = Vec::new();
@@ -52,7 +67,15 @@ impl PostgresConnection {
         let mut rows_affected: u64 = 0;
 
         while let Some(result) = results.next().await {
-            match result? {
+            let result = match result {
+                Ok(result) => result,
+                // The server ended the statement itself.
+                Err(error) => {
+                    statement.cancel.disarm();
+                    return Err(error.into());
+                }
+            };
+            match result {
                 Either::Left(execution_result) => {
                     rows_affected += execution_result.rows_affected();
                 }
@@ -97,10 +120,11 @@ impl PostgresConnection {
         }
         let timing = timer.finish();
         drop(results);
-        drop(connection);
+        statement.cancel.disarm();
+        drop(statement);
         if !unnamed.is_empty() {
             let oids: Vec<u32> = unnamed.iter().map(|&(_, oid)| oid).collect();
-            let names = type_names(pool, &oids).await?;
+            let names = type_names(&pool.pool, &oids).await?;
             for (column, oid) in unnamed {
                 if let Some(name) = names.get(&oid) {
                     name_column(&mut column_types, &mut rows, column, name);
@@ -127,7 +151,7 @@ impl PostgresConnection {
     /// statement boundary.
     pub(crate) async fn execute_script_inner(
         &self,
-        pool: &sqlx::PgPool,
+        pool: &DatabasePool,
         sql: &str,
     ) -> Result<Vec<QueryResult>> {
         use sqlx::Either;
@@ -149,11 +173,20 @@ impl PostgresConnection {
         {
             // Taken before the timer starts, so opening a connection does not
             // count as execution.
-            let mut connection = pool.acquire().await?;
+            let mut statement = pool.start_statement().await?;
             let mut timer = StatementTimer::start();
-            let mut results = sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).fetch_many(&mut *connection);
+            let mut results =
+                sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).fetch_many(&mut *statement.connection);
             while let Some(result) = results.next().await {
-                match result? {
+                let result = match result {
+                    Ok(result) => result,
+                    // The server ended the script itself.
+                    Err(error) => {
+                        statement.cancel.disarm();
+                        return Err(error.into());
+                    }
+                };
+                match result {
                     Either::Left(execution_result) => {
                         let mut acc = current.take().unwrap_or_default();
                         acc.rows_affected += execution_result.rows_affected();
@@ -171,13 +204,14 @@ impl PostgresConnection {
                 acc.timing = Some(timer.finish());
                 finish(acc, &mut out);
             }
+            statement.cancel.disarm();
         }
 
         // The pool's one connection is free again now that the script is
         // read, so the names come from `pg_type` in one query.
         if !unnamed.is_empty() {
             let oids: Vec<u32> = unnamed.iter().map(|&(_, _, oid)| oid).collect();
-            let names = type_names(pool, &oids).await?;
+            let names = type_names(&pool.pool, &oids).await?;
             for (result, column, oid) in unnamed {
                 if let (Some(name), Some(result)) = (names.get(&oid), out.get_mut(result)) {
                     name_column(&mut result.column_types, &mut result.rows, column, name);

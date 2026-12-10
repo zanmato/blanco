@@ -41,6 +41,8 @@ fred = { version = "10.1", default-features = false, features = [
     "i-streams",
     "i-server",
     "i-std",
+    # `unblock_self`, which frees the session from a dropped blocking command.
+    "i-client",
     "transactions",
     "enable-rustls-ring",
     "sentinel-auth",

@@ -7,6 +7,46 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePool};
 use sqlx::{Column, ConnectOptions, Row, TypeInfo, ValueRef};
 use std::str::FromStr;
 
+/// A statement running on a pooled connection. Stop and the query timeout
+/// drop the run, and sqlx stops a statement only when it next has a row to
+/// pass on, so one that returns nothing until it ends (an aggregate, an
+/// endless recursive query) would hold its connection and the database lock
+/// until then. Dropped before it finished, it interrupts the statement.
+struct RunningStatement {
+    connection: sqlx::pool::PoolConnection<sqlx::Sqlite>,
+    /// Cleared once the statement has ended, with rows or an error.
+    interrupt: Option<Interrupt>,
+}
+
+/// The handle of a connection, used only to interrupt it.
+struct Interrupt(std::ptr::NonNull<libsqlite3_sys::sqlite3>);
+
+// SAFETY: the handle is only passed to `sqlite3_interrupt`, which SQLite
+// allows from any thread while the connection is open.
+unsafe impl Send for Interrupt {}
+
+impl RunningStatement {
+    async fn start(pool: &SqlitePool) -> Result<Self, sqlx::Error> {
+        let mut connection = pool.acquire().await?;
+        let handle = connection.lock_handle().await?.as_raw_handle();
+        Ok(Self {
+            connection,
+            interrupt: Some(Interrupt(handle)),
+        })
+    }
+}
+
+impl Drop for RunningStatement {
+    fn drop(&mut self) {
+        if let Some(Interrupt(handle)) = self.interrupt.take() {
+            // SAFETY: `handle` belongs to `self.connection`, which is still
+            // open: fields are dropped after this runs. Interrupting a
+            // connection with no statement running does nothing.
+            unsafe { libsqlite3_sys::sqlite3_interrupt(handle.as_ptr()) };
+        }
+    }
+}
+
 /// SQLite connection implementation of the Connection trait
 /// This uses SQLX directly to provide a unified interface
 pub struct SqliteConnection {
@@ -90,6 +130,11 @@ impl SqliteConnection {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn pool(&self) -> Option<&SqlitePool> {
+        self.pool.as_ref()
+    }
+
     /// Helper method to connect asynchronously
     async fn connect_async(&mut self, database_path: &str) -> Result<sqlx::SqlitePool> {
         let options = SqliteConnectOptions::from_str(database_path)?
@@ -112,7 +157,7 @@ impl SqliteConnection {
             .ok_or_else(|| anyhow::anyhow!(t!("sqlite.not_connected")))?;
         // Taken before the timer starts, so opening a connection does not
         // count as execution.
-        let mut connection = pool.acquire().await?;
+        let mut statement = RunningStatement::start(pool).await?;
         let mut timer = StatementTimer::start();
 
         // Build query: use raw_sql for no parameters, otherwise bind parameters
@@ -123,9 +168,9 @@ impl SqliteConnection {
                     q = q.bind(param);
                 }
                 #[allow(deprecated)]
-                q.fetch_many(&mut *connection)
+                q.fetch_many(&mut *statement.connection)
             }
-            _ => sqlx::raw_sql(sqlx::AssertSqlSafe(query)).fetch_many(&mut *connection),
+            _ => sqlx::raw_sql(sqlx::AssertSqlSafe(query)).fetch_many(&mut *statement.connection),
         };
 
         // Use fetch_many to handle both row-returning and row-affecting queries
@@ -139,7 +184,14 @@ impl SqliteConnection {
         let mut rows_affected: u64 = 0;
 
         while let Some(result) = results.next().await {
-            match result? {
+            let result = match result {
+                Ok(result) => result,
+                Err(error) => {
+                    statement.interrupt = None;
+                    return Err(error.into());
+                }
+            };
+            match result {
                 Either::Left(execution_result) => {
                     rows_affected += execution_result.rows_affected();
                 }
@@ -176,6 +228,7 @@ impl SqliteConnection {
             }
         }
         let timing = timer.finish();
+        statement.interrupt = None;
 
         Ok(QueryResult {
             columns,
@@ -205,16 +258,24 @@ impl SqliteConnection {
             .ok_or_else(|| anyhow::anyhow!(t!("sqlite.not_connected")))?;
         // Taken before the timer starts, so opening a connection does not
         // count as execution.
-        let mut connection = pool.acquire().await?;
+        let mut statement = RunningStatement::start(pool).await?;
         let mut timer = StatementTimer::start();
 
-        let mut results = sqlx::raw_sql(sqlx::AssertSqlSafe(query)).fetch_many(&mut *connection);
+        let mut results =
+            sqlx::raw_sql(sqlx::AssertSqlSafe(query)).fetch_many(&mut *statement.connection);
 
         let mut out: Vec<QueryResult> = Vec::new();
         let mut current: Option<SqliteStatementAcc> = None;
 
         while let Some(result) = results.next().await {
-            match result? {
+            let result = match result {
+                Ok(result) => result,
+                Err(error) => {
+                    statement.interrupt = None;
+                    return Err(error.into());
+                }
+            };
+            match result {
                 Either::Left(execution_result) => {
                     let mut acc = current.take().unwrap_or_default();
                     acc.rows_affected += execution_result.rows_affected();
@@ -227,6 +288,7 @@ impl SqliteConnection {
                 }
             }
         }
+        statement.interrupt = None;
         // A trailing row-returning statement has no Left marker of its own.
         if let Some(acc) = current.take() {
             out.push(acc.finalize(timer.finish()));

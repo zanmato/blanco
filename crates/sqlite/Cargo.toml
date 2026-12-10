@@ -14,6 +14,9 @@ async-trait = { workspace = true }
 
 # Database dependencies
 sqlx = { workspace = true, features = ["sqlite", "chrono", "uuid"] }
+# `sqlite3_interrupt`, which sqlx does not offer, to stop a dropped run's
+# statement. The release sqlx-sqlite links, with no features of its own.
+libsqlite3-sys = { version = "0.30", default-features = false }
 
 # Common dependencies
 serde_json = { workspace = true }

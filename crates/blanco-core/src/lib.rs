@@ -106,6 +106,9 @@ pub fn is_connection_lost(error: &anyhow::Error) -> bool {
     error.downcast_ref::<ConnectionLost>().is_some()
 }
 
+#[cfg(feature = "sqlx")]
+pub mod sqlx_cancel;
+
 /// Typed classification of `sqlx::Error` into the shared [`ConnectionLost`]
 /// marker. Lives behind the `sqlx` feature so only the sqlx-based driver crates
 /// pull it in.

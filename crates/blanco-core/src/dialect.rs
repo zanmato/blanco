@@ -188,10 +188,11 @@ impl Dialect {
         match self.0 {
             DatabaseType::PostgreSQL
             | DatabaseType::CockroachDb
+            | DatabaseType::MySQL
             | DatabaseType::MsSql
             | DatabaseType::DuckDb
             | DatabaseType::Redis => true,
-            DatabaseType::SQLite | DatabaseType::MySQL | DatabaseType::ClickHouse => false,
+            DatabaseType::SQLite | DatabaseType::ClickHouse => false,
         }
     }
 

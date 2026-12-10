@@ -81,7 +81,7 @@ impl Connection for MysqlConnection {
             .write()
             .await
             .drain()
-            .map(|(_, pool)| pool)
+            .map(|(_, pool)| pool.pool)
             .collect();
         for pool in pools {
             pool.close().await;
@@ -119,10 +119,13 @@ impl Connection for MysqlConnection {
             .or(self.initial_database.as_deref())
             .ok_or_else(|| anyhow::anyhow!(t!("mysql.no_database")))?;
 
-        let pool = self.get_or_create_pool(database).await?;
+        let pool = self.get_or_create_database_pool(database).await?;
         // Taken before the timer starts, so opening a connection does not
         // count as execution.
-        let mut connection = pool.acquire().await.map_err(blanco_core::tag_sqlx)?;
+        let mut statement = pool
+            .start_statement()
+            .await
+            .map_err(blanco_core::tag_sqlx)?;
         let mut timer = StatementTimer::start();
 
         // Build query: use raw_sql for no parameters, otherwise bind parameters
@@ -133,9 +136,9 @@ impl Connection for MysqlConnection {
                     q = q.bind(param);
                 }
                 #[allow(deprecated)]
-                q.fetch_many(&mut *connection)
+                q.fetch_many(&mut *statement.connection)
             }
-            _ => sqlx::raw_sql(sqlx::AssertSqlSafe(query)).fetch_many(&mut *connection),
+            _ => sqlx::raw_sql(sqlx::AssertSqlSafe(query)).fetch_many(&mut *statement.connection),
         };
 
         // Use fetch_many to handle both row-returning and row-affecting queries
@@ -149,7 +152,15 @@ impl Connection for MysqlConnection {
         let mut rows_affected: u64 = 0;
 
         while let Some(result) = results.next().await {
-            match result.map_err(blanco_core::tag_sqlx)? {
+            let result = match result {
+                Ok(result) => result,
+                // The server ended the statement itself.
+                Err(error) => {
+                    statement.cancel.disarm();
+                    return Err(blanco_core::tag_sqlx(error));
+                }
+            };
+            match result {
                 Either::Left(execution_result) => {
                     rows_affected += execution_result.rows_affected();
                 }
@@ -195,6 +206,7 @@ impl Connection for MysqlConnection {
         }
 
         let timing = timer.finish();
+        statement.cancel.disarm();
 
         Ok(QueryResult {
             columns,
@@ -220,18 +232,30 @@ impl Connection for MysqlConnection {
         let database = database_name
             .or(self.initial_database.as_deref())
             .ok_or_else(|| anyhow::anyhow!(t!("mysql.no_database")))?;
-        let pool = self.get_or_create_pool(database).await?;
+        let pool = self.get_or_create_database_pool(database).await?;
         // Taken before the timer starts, so opening a connection does not
         // count as execution.
-        let mut connection = pool.acquire().await.map_err(blanco_core::tag_sqlx)?;
+        let mut statement = pool
+            .start_statement()
+            .await
+            .map_err(blanco_core::tag_sqlx)?;
         let mut timer = StatementTimer::start();
-        let mut results = sqlx::raw_sql(sqlx::AssertSqlSafe(query)).fetch_many(&mut *connection);
+        let mut results =
+            sqlx::raw_sql(sqlx::AssertSqlSafe(query)).fetch_many(&mut *statement.connection);
 
         let mut out: Vec<QueryResult> = Vec::new();
         let mut current: Option<MysqlStmtAcc> = None;
 
         while let Some(result) = results.next().await {
-            match result.map_err(blanco_core::tag_sqlx)? {
+            let result = match result {
+                Ok(result) => result,
+                // The server ended the script itself.
+                Err(error) => {
+                    statement.cancel.disarm();
+                    return Err(blanco_core::tag_sqlx(error));
+                }
+            };
+            match result {
                 Either::Left(exec) => {
                     let mut acc = current.take().unwrap_or_default();
                     acc.rows_affected += exec.rows_affected();
@@ -248,6 +272,7 @@ impl Connection for MysqlConnection {
         if let Some(acc) = current.take() {
             out.push(acc.finalize(timer.finish()));
         }
+        statement.cancel.disarm();
 
         Ok(out)
     }

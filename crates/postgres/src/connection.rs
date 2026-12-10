@@ -5,6 +5,9 @@ mod types;
 
 pub use types::{PgConnectionKey, PgServerKey, PostgresSshConfig, QueryParam};
 
+use blanco_core::sqlx_cancel::SessionId;
+use execute::DatabasePool;
+
 use anyhow::Result;
 use blanco_core::{Connection, DatabaseType};
 use smol::lock::RwLock;
@@ -18,7 +21,7 @@ pub struct PostgresConnection {
     /// PostgreSQL, or a server speaking its protocol (CockroachDB), whose
     /// catalog differs in places.
     database_type: DatabaseType,
-    pools: Arc<RwLock<HashMap<String, sqlx::PgPool>>>, // database_name -> connection pool
+    pools: Arc<RwLock<HashMap<String, DatabasePool>>>, // database_name -> connection pool
     server_key: PgServerKey,                           // Server-level connection key (no database)
     display_name: String,
     server_connection_string: String, // Connection string without database
@@ -217,6 +220,10 @@ impl PostgresConnection {
 
     /// Get or create a connection pool for a specific database
     pub(crate) async fn get_or_create_pool(&self, database: &str) -> Result<sqlx::PgPool> {
+        Ok(self.get_or_create_database_pool(database).await?.pool)
+    }
+
+    pub(crate) async fn get_or_create_database_pool(&self, database: &str) -> Result<DatabasePool> {
         let mut pools = self.pools.write().await;
 
         if let Some(pool) = pools.get(database) {
@@ -224,7 +231,11 @@ impl PostgresConnection {
         }
 
         let database_connection_string = self.connection_string_for_database(database)?;
+        let session = SessionId::default();
+        let session_id_query = self.database_type.dialect().own_session_id_query();
         let pool = PgPoolOptions::new()
+            // One connection, so the session id the last one to connect
+            // recorded is the id of the connection a run acquires.
             .max_connections(1)
             // sqlx pings a pooled connection before handing it out, which
             // costs a full round trip on every query to a remote server. A
@@ -234,6 +245,16 @@ impl PostgresConnection {
             // Bound how long acquiring (and therefore establishing) a connection
             // may take so an unreachable host fails fast instead of hanging.
             .acquire_timeout(blanco_core::connect_timeout())
+            .after_connect({
+                let session = session.clone();
+                move |connection, _| {
+                    let session = session.clone();
+                    Box::pin(async move {
+                        session.set(read_session_id(connection, session_id_query).await);
+                        Ok(())
+                    })
+                }
+            })
             .connect_with(Self::connect_options(&database_connection_string)?)
             .await
             .map_err(|e| {
@@ -241,6 +262,11 @@ impl PostgresConnection {
                     .context(t!("postgres.connect_database_failed", database = database))
             })?;
 
+        let pool = DatabasePool {
+            pool,
+            session,
+            database_type: self.database_type,
+        };
         pools.insert(database.to_string(), pool.clone());
 
         Ok(pool)
@@ -276,5 +302,25 @@ impl PostgresConnection {
             )
             .await?
             .into_first_column())
+    }
+}
+
+/// The id of the session `connection` is, which a run cancelled from another
+/// connection is found by. `None` leaves runs on it uncancellable, which is
+/// logged rather than failing the connection.
+async fn read_session_id(
+    connection: &mut sqlx::PgConnection,
+    query: Option<&'static str>,
+) -> Option<String> {
+    let query = query?;
+    match sqlx::query_scalar::<_, String>(query)
+        .fetch_one(connection)
+        .await
+    {
+        Ok(id) => Some(id),
+        Err(error) => {
+            tracing::warn!("Could not read the session id, so runs cannot be cancelled: {error}");
+            None
+        }
     }
 }

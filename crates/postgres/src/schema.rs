@@ -251,13 +251,16 @@ impl PostgresConnection {
     ) -> Result<blanco_core::QueryResult> {
         let database_name = database_name.ok_or(anyhow::anyhow!("missing database"))?;
 
-        let pool = self.get_or_create_pool(database_name).await.map_err(|e| {
-            anyhow::anyhow!(t!(
-                "postgres.pool_failed_because",
-                database = database_name,
-                error = e
-            ))
-        })?;
+        let pool = self
+            .get_or_create_database_pool(database_name)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(t!(
+                    "postgres.pool_failed_because",
+                    database = database_name,
+                    error = e
+                ))
+            })?;
 
         self.execute_query_with_params(&pool, query, parameters)
             .await

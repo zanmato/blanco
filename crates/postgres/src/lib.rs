@@ -1263,6 +1263,85 @@ mod tests {
         Ok(())
     }
 
+    /// A run dropped before the server answers, as Stop and the query
+    /// timeout drop it, must stop on the server too, and must not hold up
+    /// the next run on the pool's one connection.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_dropped_run_is_cancelled_on_the_server() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let servers = [
+            (
+                blanco_core::DatabaseType::PostgreSQL,
+                default_connection_string(),
+                "SELECT count(*)::bigint FROM pg_stat_activity \
+                 WHERE state = 'active' AND query LIKE '%' || $1 || '%' \
+                 AND pid <> pg_backend_pid()",
+            ),
+            (
+                blanco_core::DatabaseType::CockroachDb,
+                env::var("COCKROACH_CONNECTION_STRING").unwrap_or_else(|_| {
+                    "postgres://blanco:blanco@localhost:26258/blanco?sslmode=require".to_string()
+                }),
+                "SELECT count(*)::INT8 FROM [SHOW CLUSTER QUERIES] \
+                 WHERE query LIKE '%' || $1 || '%' \
+                 AND session_id <> current_setting('session_id')",
+            ),
+        ];
+        for (database_type, connection_string, running_query) in servers {
+            let mut connection =
+                crate::PostgresConnection::from_connection_string(&connection_string)?
+                    .with_database_type(database_type);
+            connection.connect(&connection_string).await?;
+            if let Err(error) = connection.ping().await {
+                handle_unreachable(
+                    &format!("test_dropped_run_is_cancelled_on_the_server ({database_type:?})"),
+                    &error,
+                )?;
+                continue;
+            }
+            let marker = format!("blanco_cancel_{}", uuid::Uuid::new_v4().simple());
+            let observer = PgPoolOptions::new()
+                .max_connections(1)
+                .connect(&connection_string)
+                .await?;
+            let running = async || -> Result<i64, sqlx::Error> {
+                sqlx::query_scalar(running_query)
+                    .bind(&marker)
+                    .fetch_one(&observer)
+                    .await
+            };
+
+            let sleep = format!("SELECT pg_sleep(30) AS {marker}");
+            let run = connection.execute_script(&sleep, Some("blanco"));
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(1), run)
+                    .await
+                    .is_err(),
+                "{database_type:?}: the sleep should still run when it is dropped"
+            );
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while running().await? > 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{database_type:?}: the dropped sleep still runs on the server"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+
+            let next = connection.execute_query("SELECT 1", Some("blanco"), None);
+            let result = tokio::time::timeout(std::time::Duration::from_secs(10), next)
+                .await
+                .map_err(|_| {
+                    format!("{database_type:?}: the next run waited for the dropped one")
+                })??;
+            assert_eq!(result.rows, vec![vec![Some("1".to_string())]]);
+            observer.close().await;
+            connection.close().await?;
+        }
+        Ok(())
+    }
+
     /// The schema graph's bulk reads must list what the per-table reads do,
     /// on PostgreSQL and on CockroachDB, which this driver also serves.
     #[tokio::test]

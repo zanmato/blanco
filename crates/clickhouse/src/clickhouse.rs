@@ -211,21 +211,34 @@ impl ClickhouseConnection {
             .iter()
             .map(|(name, value)| (format!("param_{name}"), escape_parameter(value)))
             .collect();
+        let mut running = RunningQuery {
+            query_id: uuid::Uuid::new_v4().to_string(),
+            http: self.http.clone(),
+            url: self.build_query_url(None, &[]),
+            finished: false,
+        };
         let mut timer = StatementTimer::start();
-        let mut response = self
-            .http
-            .post(&url)
-            .query(&parameters)
-            .body(sql.to_string())
-            .send()
-            .await
-            .map_err(tag_reqwest)?;
-        let status = response.status();
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(tag_reqwest)? {
-            timer.row();
-            bytes.extend_from_slice(&chunk);
+        let read = async {
+            let mut response = self
+                .http
+                .post(&url)
+                .query(&[("query_id", running.query_id.as_str())])
+                .query(&parameters)
+                .body(sql.to_string())
+                .send()
+                .await
+                .map_err(tag_reqwest)?;
+            let status = response.status();
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(tag_reqwest)? {
+                timer.row();
+                bytes.extend_from_slice(&chunk);
+            }
+            anyhow::Ok((status, bytes))
         }
+        .await;
+        running.finished = true;
+        let (status, bytes) = read?;
         let body = String::from_utf8_lossy(&bytes).into_owned();
         if !status.is_success() {
             return Err(anyhow::anyhow!(t!(
@@ -279,6 +292,49 @@ impl ClickhouseConnection {
         blanco_core::DatabaseType::ClickHouse
             .dialect()
             .column_type(type_name)
+    }
+}
+
+/// A query sent over HTTP. ClickHouse learns that a client went away only
+/// when it next writes to it, so a query that writes nothing until it ends,
+/// an aggregate, would run on after Stop or the query timeout dropped its
+/// run. Dropped before the response was read, it kills the query by its id.
+struct RunningQuery {
+    query_id: String,
+    http: reqwest::Client,
+    url: String,
+    finished: bool,
+}
+
+impl Drop for RunningQuery {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let kill = self.http.post(&self.url).body(format!(
+            "KILL QUERY WHERE query_id = {} ASYNC",
+            blanco_core::DatabaseType::ClickHouse
+                .dialect()
+                .string_literal(&self.query_id)
+        ));
+        let send = async move {
+            match tokio::time::timeout(blanco_core::connect_timeout(), kill.send()).await {
+                Ok(Ok(response)) if response.status().is_success() => {
+                    tracing::debug!("Killed a dropped query")
+                }
+                Ok(Ok(response)) => {
+                    tracing::warn!("Could not kill a dropped query: {}", response.status())
+                }
+                Ok(Err(error)) => tracing::warn!("Could not kill a dropped query: {error}"),
+                Err(_) => tracing::warn!("Killing a dropped query timed out"),
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(send);
+            }
+            Err(error) => tracing::warn!("Could not kill a dropped query: {error}"),
+        }
     }
 }
 
@@ -570,6 +626,59 @@ mod tests {
             );
             Ok(())
         }
+    }
+
+    /// A run dropped before the server answers, as Stop and the query
+    /// timeout drop it, must stop on the server too.
+    #[test]
+    fn test_dropped_run_is_cancelled_on_the_server() -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        runtime.block_on(async {
+            let connection_string = env::var("CLICKHOUSE_CONNECTION_STRING").unwrap_or_else(|_| {
+                "http://blanco:blanco@localhost:8124/?database=blanco".to_string()
+            });
+            let mut connection = ClickhouseConnection::from_connection_string(&connection_string)?;
+            if let Err(error) = connection.connect(&connection_string).await {
+                return require_db_or_skip("test_dropped_run_is_cancelled_on_the_server", &error);
+            }
+            let marker = format!(
+                "blanco_cancel_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_nanos()
+            );
+            let running = format!(
+                "SELECT count() FROM system.processes \
+                 WHERE query LIKE '%{marker}%' AND query NOT LIKE '%system.processes%'"
+            );
+
+            // An aggregate writes nothing until it ends, so the server cannot
+            // learn from a failed write that the client left.
+            let sleep =
+                format!("SELECT sum(sipHash64(number)) AS {marker} FROM numbers(100000000000)");
+            let run = connection.execute_query(&sleep, None, None);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(1), run)
+                    .await
+                    .is_err(),
+                "the sleep should still run when it is dropped"
+            );
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let count = connection.execute_query(&running, None, None).await?;
+                if count.rows == vec![vec![Some("0".to_string())]] {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the dropped sleep still runs on the server"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Ok(())
+        })
     }
 
     #[test]

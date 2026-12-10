@@ -22,6 +22,41 @@ mod tests {
     use std::env;
     use tempfile::NamedTempFile;
 
+    /// A run dropped before it finishes, as Stop and the query timeout drop
+    /// it, must stop its statement, which otherwise keeps its connection
+    /// busy until it ends, here never.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_dropped_run_is_interrupted() -> Result<(), Box<dyn std::error::Error>> {
+        let file = NamedTempFile::new()?;
+        let connection_string = format!("sqlite:{}", file.path().to_string_lossy());
+        let mut connection = crate::SqliteConnection::new(connection_string.clone())?;
+        connection.connect(&connection_string).await?;
+        let pool = connection.pool().ok_or("not connected")?.clone();
+
+        let endless = "WITH RECURSIVE counter(n) AS \
+                       (SELECT 1 UNION ALL SELECT n + 1 FROM counter) \
+                       SELECT count(*) FROM counter";
+        let run = connection.execute_script(endless, None);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), run)
+                .await
+                .is_err(),
+            "the endless query should still run when it is dropped"
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while pool.num_idle() < pool.size() as usize {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the dropped query still holds its connection"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let result = connection.execute_query("SELECT 1", None, None).await?;
+        assert_eq!(result.rows, vec![vec![Some("1".to_string())]]);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_sqlite_data_type_serialization() -> Result<(), Box<dyn std::error::Error>> {
         async {

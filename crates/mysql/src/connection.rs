@@ -1,17 +1,32 @@
 mod connection_impl;
 
 use anyhow::Result;
+use blanco_core::DatabaseType;
 use blanco_core::connection_trait::ColumnType;
+use blanco_core::sqlx_cancel::{RunningStatement, SessionId};
 use smol::lock::RwLock;
 use sqlx::Row;
 use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// A database's pool and the session id of the connection it holds.
+#[derive(Clone)]
+pub(crate) struct DatabasePool {
+    pub(crate) pool: sqlx::MySqlPool,
+    pub(crate) session: SessionId,
+}
+
+impl DatabasePool {
+    async fn start_statement(&self) -> Result<RunningStatement<sqlx::MySql>, sqlx::Error> {
+        RunningStatement::start(&self.pool, &self.session, DatabaseType::MySQL).await
+    }
+}
+
 /// MySQL connection implementation of the Connection trait
 /// This uses SQLX directly to provide a unified interface with database-specific connection pools
 pub struct MysqlConnection {
-    pools: Arc<RwLock<HashMap<String, sqlx::MySqlPool>>>, // database_name -> connection pool
+    pools: Arc<RwLock<HashMap<String, DatabasePool>>>, // database_name -> connection pool
     /// What the connection string names, credentials decoded and its SSL
     /// parameters included. Each pool sets its own database on a copy.
     options: MySqlConnectOptions,
@@ -99,6 +114,13 @@ impl MysqlConnection {
 
     /// Get or create a connection pool for the specified database
     pub async fn get_or_create_pool(&self, database_name: &str) -> Result<sqlx::MySqlPool> {
+        Ok(self.get_or_create_database_pool(database_name).await?.pool)
+    }
+
+    pub(crate) async fn get_or_create_database_pool(
+        &self,
+        database_name: &str,
+    ) -> Result<DatabasePool> {
         let pools = self.pools.read().await;
 
         if let Some(pool) = pools.get(database_name) {
@@ -116,8 +138,12 @@ impl MysqlConnection {
         }
 
         let options = self.database_options(database_name);
+        let session = SessionId::default();
         let pool = MySqlPoolOptions::new()
-            .max_connections(5)
+            // One connection, as a session: `SET @name`, temporary tables and
+            // a transaction carry from one run to the next, and the session
+            // id the last connection recorded is the one a run acquires.
+            .max_connections(1)
             // sqlx pings a pooled connection before handing it out, which
             // costs a full round trip on every query to a remote server. A
             // connection the server dropped fails its query instead, and
@@ -126,10 +152,21 @@ impl MysqlConnection {
             // Bound how long acquiring (and therefore establishing) a connection
             // may take so an unreachable host fails fast instead of hanging.
             .acquire_timeout(blanco_core::connect_timeout())
+            .after_connect({
+                let session = session.clone();
+                move |connection, _| {
+                    let session = session.clone();
+                    Box::pin(async move {
+                        session.set(read_session_id(connection).await);
+                        Ok(())
+                    })
+                }
+            })
             .connect_with(options)
             .await
             .map_err(blanco_core::tag_sqlx)?;
 
+        let pool = DatabasePool { pool, session };
         pools.insert(database_name.to_string(), pool.clone());
 
         Ok(pool)
@@ -404,6 +441,23 @@ impl MysqlConnection {
                 None
             }
             _ => None,
+        }
+    }
+}
+
+/// The id of the session `connection` is, which a run cancelled from another
+/// connection is found by. `None` leaves runs on it uncancellable, which is
+/// logged rather than failing the connection.
+async fn read_session_id(connection: &mut sqlx::MySqlConnection) -> Option<String> {
+    let query = DatabaseType::MySQL.dialect().own_session_id_query()?;
+    match sqlx::query_scalar::<_, String>(query)
+        .fetch_one(connection)
+        .await
+    {
+        Ok(id) => Some(id),
+        Err(error) => {
+            tracing::warn!("Could not read the session id, so runs cannot be cancelled: {error}");
+            None
         }
     }
 }

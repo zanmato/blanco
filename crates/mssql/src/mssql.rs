@@ -57,6 +57,65 @@ mod tests {
         }
     }
 
+    /// A run dropped before the server answers, as Stop and the query
+    /// timeout drop it, must stop on the server too and must not hold up or
+    /// break the next run on the database's client.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_dropped_run_is_cancelled_on_the_server() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let test_name = "test_dropped_run_is_cancelled_on_the_server";
+        let connection = match connect_or_skip(test_name).await {
+            ConnectOutcome::Connected(connection) => connection,
+            ConnectOutcome::Skip(result) => return result,
+        };
+        let observer = match connect_or_skip(test_name).await {
+            ConnectOutcome::Connected(connection) => connection,
+            ConnectOutcome::Skip(result) => return result,
+        };
+        let marker = format!(
+            "blanco_cancel_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        );
+        let running = format!(
+            "SELECT COUNT(*) FROM sys.dm_exec_requests r \
+             CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) t \
+             WHERE t.text LIKE '%{marker}%' AND t.text NOT LIKE '%dm_exec_requests%' \
+             AND r.session_id <> @@SPID"
+        );
+
+        let sleep = format!("WAITFOR DELAY '00:00:30'; SELECT 1 AS {marker}");
+        let run = connection.execute_script(&sleep, None);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), run)
+                .await
+                .is_err(),
+            "the delay should still run when it is dropped"
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let count = observer.execute_query(&running, None, None).await?;
+            if count.rows == vec![vec![Some("0".to_string())]] {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the dropped delay still runs on the server"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+
+        let next = connection.execute_query("SELECT 1", None, None);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), next)
+            .await
+            .map_err(|_| "the next run waited for the dropped one")??;
+        assert_eq!(result.rows, vec![vec![Some("1".to_string())]]);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_mssql_data_type_serialization() -> Result<(), Box<dyn std::error::Error>> {
         let conn = match connect_or_skip("test_mssql_data_type_serialization").await {

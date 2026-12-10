@@ -18,6 +18,8 @@ reqwest = { workspace = true, features = ["native-tls"] }
 tracing = { workspace = true }
 futures = { workspace = true }
 url = { workspace = true }
+# Names each query, so one whose run was dropped can be killed.
+uuid = { workspace = true }
 
 [dev-dependencies]
 smol = { workspace = true }

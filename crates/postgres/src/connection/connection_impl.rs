@@ -94,7 +94,7 @@ impl Connection for PostgresConnection {
             .write()
             .await
             .drain()
-            .map(|(_, pool)| pool)
+            .map(|(_, pool)| pool.pool)
             .collect();
         for pool in pools {
             pool.close().await;
@@ -112,7 +112,7 @@ impl Connection for PostgresConnection {
 
         // Get or create connection pool for the specific database
         let pool = self
-            .get_or_create_pool(database_name)
+            .get_or_create_database_pool(database_name)
             .await
             .with_context(|| t!("postgres.pool_failed", database = database_name))?;
 
@@ -143,7 +143,7 @@ impl Connection for PostgresConnection {
     ) -> Result<Vec<QueryResult>> {
         let database_name = database_name.ok_or(anyhow::anyhow!("missing database"))?;
         let pool = self
-            .get_or_create_pool(database_name)
+            .get_or_create_database_pool(database_name)
             .await
             .with_context(|| t!("postgres.pool_failed", database = database_name))?;
         self.execute_script_inner(&pool, query).await.map_err(|e| {
@@ -1704,7 +1704,7 @@ impl PostgresConnection {
             .as_deref()
             .ok_or(anyhow::anyhow!("missing database"))?;
         let pool = self
-            .get_or_create_pool(database_name)
+            .get_or_create_database_pool(database_name)
             .await
             .with_context(|| t!("postgres.pool_failed", database = database_name))?;
         self.execute_query_with_params(&pool, query, parameters)
