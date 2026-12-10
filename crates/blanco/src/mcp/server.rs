@@ -4,7 +4,7 @@
 //! database service directly.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -64,6 +64,8 @@ pub(crate) struct BlancoMcpServer {
     db_service: Arc<DatabaseService>,
     app_database: AppDatabase,
     allow_writes: Arc<AtomicBool>,
+    /// The query timeout setting in seconds, 0 for none, read by every run.
+    query_timeout_seconds: Arc<AtomicU32>,
     /// Fresh for every handler rmcp builds, which is one per MCP session; see
     /// `for_new_session`.
     session_grants: Arc<SessionGrants>,
@@ -238,14 +240,46 @@ impl BlancoMcpServer {
         db_service: Arc<DatabaseService>,
         app_database: AppDatabase,
         allow_writes: Arc<AtomicBool>,
+        query_timeout_seconds: Arc<AtomicU32>,
     ) -> Self {
         Self {
             bridge,
             db_service,
             app_database,
             allow_writes,
+            query_timeout_seconds,
             session_grants: Arc::default(),
             tool_router: Self::tool_router(),
+        }
+    }
+
+    /// Run a statement for a tool until it ends, the agent cancels the call,
+    /// or the query timeout setting passes, as the editor bounds its runs.
+    /// rmcp only cancels the token of a cancelled call and keeps running its
+    /// handler, and dropping the run is what stops the statement on the
+    /// server.
+    async fn bounded_run<T>(
+        &self,
+        request: &RequestContext<RoleServer>,
+        run: impl Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
+        let seconds = self.query_timeout_seconds.load(Ordering::Relaxed);
+        let limited = async {
+            if seconds == 0 {
+                Ok(run.await)
+            } else {
+                tokio::time::timeout(Duration::from_secs(u64::from(seconds)), run).await
+            }
+        };
+        tokio::select! {
+            outcome = limited => outcome.unwrap_or_else(|_| {
+                Err(anyhow::anyhow!(
+                    "stopped at the query timeout of {seconds} seconds (Settings, Database)"
+                ))
+            }),
+            () = request.ct.cancelled() => {
+                Err(anyhow::anyhow!("the request was cancelled, so the statement was stopped"))
+            }
         }
     }
 
@@ -713,7 +747,7 @@ impl BlancoMcpServer {
         let is_read = blanco_core::write_guard::classify(connection.config.db_type, &params.sql)
             == StatementAccess::Read;
         let auto_limit = is_read.then_some(max_rows);
-        match run_sql_json(
+        let run = run_sql_json(
             self.db_service.as_ref(),
             connection.config.id,
             Some(&connection.database),
@@ -721,9 +755,8 @@ impl BlancoMcpServer {
             &params.sql,
             auto_limit,
             max_rows,
-        )
-        .await
-        {
+        );
+        match self.bounded_run(&request, run).await {
             Ok(result) => json_result(&result),
             Err(error) => tool_error(format!("Query execution failed: {error:#}")),
         }
@@ -775,7 +808,7 @@ impl BlancoMcpServer {
                 connection.config.db_type.as_str()
             ));
         };
-        match run_sql_json(
+        let run = run_sql_json(
             self.db_service.as_ref(),
             connection.config.id,
             Some(&connection.database),
@@ -783,9 +816,8 @@ impl BlancoMcpServer {
             &wrapped,
             None,
             MAX_ROWS_LIMIT,
-        )
-        .await
-        {
+        );
+        match self.bounded_run(&request, run).await {
             Ok(result) => json_result(&result),
             Err(error) => tool_error(format!("EXPLAIN failed: {error:#}")),
         }

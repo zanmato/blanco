@@ -843,6 +843,9 @@ impl SettingsView {
                                                 .settings
                                                 .database
                                                 .query_timeout_seconds = val as u32;
+                                            crate::mcp::McpService::set_query_timeout(
+                                                cx, val as u32,
+                                            );
 
                                             let key = "database.query_timeout_seconds".to_string();
                                             let value = val.to_string();

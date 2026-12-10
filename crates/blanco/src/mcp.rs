@@ -16,7 +16,7 @@ mod bridge_test;
 mod server_test;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use app_database::AppDatabase;
 use database::DatabaseService;
@@ -50,6 +50,9 @@ pub(crate) struct McpService {
     /// the channel.
     receiver: Option<smol::channel::Receiver<McpRequest>>,
     allow_writes: Arc<AtomicBool>,
+    /// The query timeout setting in seconds, 0 for none, which bounds
+    /// `run_sql` and `explain_query` as it bounds the editor's runs.
+    query_timeout_seconds: Arc<AtomicU32>,
     /// The bearer token every request must carry. It stays the same across
     /// restarts, so an agent configured with it once keeps working, until the
     /// user regenerates it.
@@ -70,6 +73,7 @@ impl McpService {
             client,
             receiver: Some(receiver),
             allow_writes: Arc::new(AtomicBool::new(false)),
+            query_timeout_seconds: Arc::new(AtomicU32::new(0)),
             token,
             running: None,
             status: McpStatus::Stopped,
@@ -108,6 +112,19 @@ impl McpService {
         });
     }
 
+    /// Apply a new query timeout setting to the server's runs without
+    /// restarting it.
+    pub(crate) fn set_query_timeout(cx: &mut App, seconds: u32) {
+        if cx.try_global::<Self>().is_none() {
+            return;
+        }
+        cx.update_global::<Self, _>(|service, _| {
+            service
+                .query_timeout_seconds
+                .store(seconds, Ordering::Relaxed);
+        });
+    }
+
     /// Turn the server on or off as the `mcp.enabled` setting and save it.
     pub(crate) fn set_enabled(cx: &mut App, enabled: bool) {
         AppSettings::global_mut(cx).settings.mcp.enabled = enabled;
@@ -137,6 +154,11 @@ impl McpService {
         let port = settings.port;
         let allow_writes = settings.allow_writes;
         Self::set_allow_writes(cx, allow_writes);
+        let query_timeout = AppSettings::global(cx)
+            .settings
+            .database
+            .query_timeout_seconds;
+        Self::set_query_timeout(cx, query_timeout);
 
         let token = Self::global(cx).token.clone();
         let listener = match server::bind(port) {
@@ -166,6 +188,7 @@ impl McpService {
             Arc::new(DatabaseService::global(cx).clone()),
             AppDatabase::global(cx).clone(),
             Self::global(cx).allow_writes.clone(),
+            Self::global(cx).query_timeout_seconds.clone(),
         );
         let cancellation = CancellationToken::new();
         let serve_task = gpui_tokio::Tokio::spawn(

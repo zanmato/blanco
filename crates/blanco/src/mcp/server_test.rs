@@ -3,7 +3,7 @@
 //! answered by a test task.
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use app_database::AppDatabase;
@@ -32,6 +32,8 @@ struct TestServer {
     /// reply in `held_replies` without answering, as an open dialog does.
     confirm_answer: Arc<Mutex<Option<WriteAnswer>>>,
     held_replies: Arc<Mutex<Vec<smol::channel::Sender<WriteAnswer>>>>,
+    /// The query timeout setting the server reads, in seconds, 0 for none.
+    query_timeout_seconds: Arc<AtomicU32>,
     cancellation: CancellationToken,
     _bridge_task: tokio::task::JoinHandle<()>,
     _serve_task: tokio::task::JoinHandle<anyhow::Result<()>>,
@@ -137,11 +139,13 @@ async fn start_test_server() -> TestServer {
     let token = "test-token-0123456789".to_string();
     let listener = bind(0).expect("bind a free port");
     let port = listener.local_addr().expect("local addr").port();
+    let query_timeout_seconds = Arc::new(AtomicU32::new(0));
     let server = BlancoMcpServer::new(
         client,
         Arc::new(db_service),
         app_database,
         Arc::new(AtomicBool::new(false)),
+        query_timeout_seconds.clone(),
     );
     let cancellation = CancellationToken::new();
     let serve_task = tokio::spawn(serve(listener, token.clone(), server, cancellation.clone()));
@@ -153,6 +157,7 @@ async fn start_test_server() -> TestServer {
         requested_tabs,
         confirm_answer,
         held_replies,
+        query_timeout_seconds,
         cancellation,
         _bridge_task: bridge_task,
         _serve_task: serve_task,
@@ -379,6 +384,33 @@ fn run_sql_params(sql: &str) -> CallToolRequestParams {
         ("connection_id".to_string(), serde_json::json!(1)),
         ("sql".to_string(), serde_json::json!(sql)),
     ]))
+}
+
+/// A statement that outlasts the query timeout setting is stopped and the
+/// agent told why, rather than holding the call open until it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_sql_stops_at_the_query_timeout() {
+    let server = start_test_server().await;
+    server.query_timeout_seconds.store(1, Ordering::Relaxed);
+    let client = connect(&server).await;
+
+    let started = std::time::Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(20),
+        client.call_tool(run_sql_params(
+            "WITH RECURSIVE counter(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM counter \
+             WHERE x < 5000000000) SELECT count(*) FROM counter",
+        )),
+    )
+    .await
+    .expect("the call ends at the query timeout")
+    .expect("call run_sql");
+    assert_eq!(result.is_error, Some(true), "{result:?}");
+    let text = format!("{result:?}");
+    assert!(text.contains("query timeout of 1 seconds"), "{text}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+
+    client.cancel().await.expect("close client");
 }
 
 /// An agent that gives up on a write (its own tool timeout, usually) cancels
