@@ -754,6 +754,19 @@ as the keyring store, showing one dialog at a time. A connection without a passw
 or with a typed one, is pinged on open so a refusal surfaces while it can be asked
 for; PostgreSQL's pools otherwise only fail at the first query.
 
+SSH tunnels run on russh, built on ring with its default features restated
+in `crates/database/Cargo.toml` (its defaults would add aws-lc-rs), which
+includes the ML-KEM and sntrup key exchanges. `ssh_tunnel::authenticate`
+first sends `none` to learn the methods the host accepts and offers only
+those. A host that wants two methods (`AuthenticationMethods
+publickey,keyboard-interactive`) answers the first with a partial success,
+and the methods it names next are tried in another round. Keyboard-interactive
+answers a question about the password with the connection's SSH password and
+asks the user anything else, such as a one-time code, through
+`SecretPrompt::answer_ssh_challenge`, which the app's dialog shows as the host
+worded it. Each network step is bounded by the connect timeout on its own
+(`within`), rather than the whole connect, so the user's answer is not timed.
+
 A PostgreSQL connection without a password gets one from the password file
 (`database::pgpass`, libpq's rules: `PGPASSFILE`, else `~/.pgpass`) in
 `DatabaseService::apply_password_file`. That is the only lookup: the Postgres

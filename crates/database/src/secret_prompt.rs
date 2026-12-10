@@ -57,6 +57,32 @@ pub trait SecretPrompt: Send + Sync {
     fn is_interactive(&self) -> bool {
         true
     }
+
+    /// Answer a question an SSH host asks during keyboard-interactive
+    /// authentication, such as a one-time code. `Ok(None)` means the user
+    /// cancelled. A prompt that cannot ask a person declines.
+    async fn answer_ssh_challenge(
+        &self,
+        _challenge: SshChallengeRequest,
+    ) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+}
+
+/// A question an SSH host asks while it authenticates the tunnel. The texts
+/// come from the host, as it worded them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SshChallengeRequest {
+    pub connection_id: i64,
+    pub connection_name: String,
+    /// `user@host:port` of the hop asking.
+    pub account: String,
+    /// What the host calls the exchange, often empty.
+    pub name: String,
+    pub instructions: String,
+    pub prompt: String,
+    /// Whether the answer may be shown as it is typed.
+    pub echo: bool,
 }
 
 /// Prompt that always declines, used until the application installs one.
@@ -125,7 +151,8 @@ pub(crate) fn rejected_secret(
             | SshAuthenticationError::Closed { tried_password, .. } => {
                 *tried_password || config.asks_for(kind) || prompted.contains(&kind)
             }
-            SshAuthenticationError::KeyNotLoaded { .. } => false,
+            SshAuthenticationError::KeyNotLoaded { .. }
+            | SshAuthenticationError::ChallengeCancelled { .. } => false,
         };
         return (password_at_stake && promptable(kind)).then_some(kind);
     }

@@ -23,13 +23,15 @@ pub use connection_config::{
     ParamStyles, RedisTopology, SecretKind,
 };
 pub use factories::{MysqlConnectionFactory, PostgresConnectionFactory, SqliteConnectionFactory};
-pub use secret_prompt::{NoSecretPrompt, SecretPrompt, SecretPromptCancelled, SecretPromptRequest};
+pub use secret_prompt::{
+    NoSecretPrompt, SecretPrompt, SecretPromptCancelled, SecretPromptRequest, SshChallengeRequest,
+};
 pub use service::{
     ClientToolEndpoint, ConnectionId, DatabaseConfigId, DatabaseConnectedMessage,
     DatabaseDisconnectedMessage, DatabaseService, DatabaseServiceMessage, DedicatedConnection,
     ShortLivedConnection,
 };
-pub use ssh_tunnel::{SshTunnel, SshTunnelConfig, TunnelInfo};
+pub use ssh_tunnel::{SshChallengeResponder, SshTunnel, SshTunnelConfig, TunnelInfo};
 
 // Re-export blanco_core traits for convenience
 pub use blanco_core::{Connection, ConnectionFactory, DatabaseService as DatabaseServiceTrait};

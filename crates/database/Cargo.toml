@@ -9,7 +9,27 @@ rust-i18n = "4.2"
 # Core dependencies
 blanco-core = { path = "../blanco-core" }
 gpui = { workspace = true }
-russh = "0.45"
+# russh's defaults build aws-lc-rs, a second crypto provider beside the ring
+# the workspace already builds, so its default features are restated on ring.
+# The ML-KEM and sntrup key exchanges reach hosts that offer only
+# post-quantum ones.
+russh = { version = "0.66", default-features = false, features = [
+    "ring",
+    "flate2",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "kex-mlkem-nistp",
+    "kex-sntrup",
+    "key-ecdsa",
+    "key-mldsa",
+    "key-rsa",
+    "key-encryption",
+    "hash-sha1",
+] }
 async-trait = { workspace = true }
 
 # Database crates

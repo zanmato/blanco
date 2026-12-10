@@ -2,12 +2,16 @@
 //! This module provides SSH tunneling functionality that is internal to the database crate
 
 use anyhow::Result;
-use async_trait::async_trait;
 use russh::client as russh_client;
-use russh::client::{Config as SshConfig, Handle as SshHandle};
-use russh::keys::{check_known_hosts_path, load_secret_key};
+use russh::client::AuthResult;
+use russh::client::{Config as SshConfig, Handle as SshHandle, KeyboardInteractiveAuthResponse};
+use russh::keys::{check_known_hosts_path, load_secret_key, HashAlg, PrivateKeyWithHashAlg};
+use russh::{MethodKind, MethodSet};
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
+
+use crate::secret_prompt::{SecretPrompt, SshChallengeRequest};
 
 use crate::ssh_config::{parse_jump_hosts, SshConfig as SshConfigFile};
 use std::time::Instant;
@@ -30,6 +34,27 @@ pub struct SshTunnelConfig {
     pub remote_host: String,
     pub remote_port: u16,
     pub local_port: u16,
+    /// Who answers what an SSH host asks during keyboard-interactive
+    /// authentication beyond the password, such as a one-time code.
+    pub challenge: Option<SshChallengeResponder>,
+}
+
+/// The prompt that answers an SSH host's keyboard-interactive questions, and
+/// the connection it asks them for.
+#[derive(Clone)]
+pub struct SshChallengeResponder {
+    pub prompt: Arc<dyn SecretPrompt>,
+    pub connection_id: i64,
+    pub connection_name: String,
+}
+
+impl std::fmt::Debug for SshChallengeResponder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshChallengeResponder")
+            .field("connection_id", &self.connection_id)
+            .field("connection_name", &self.connection_name)
+            .finish_non_exhaustive()
+    }
 }
 
 /// One SSH server on the way to the database host: the jump hosts in order,
@@ -140,6 +165,8 @@ pub(crate) enum SshAuthenticationError {
         tried: Vec<String>,
         tried_password: bool,
     },
+    /// The user dismissed a question the SSH host asked.
+    ChallengeCancelled { hop: String, prompt: String },
 }
 
 impl std::fmt::Display for SshAuthenticationError {
@@ -160,6 +187,11 @@ impl std::fmt::Display for SshAuthenticationError {
                 error = error,
                 tried = tried.join(", ")
             ),
+            Self::ChallengeCancelled { hop, prompt } => t!(
+                "database.ssh_challenge_cancelled",
+                hop = hop,
+                prompt = prompt
+            ),
         };
         f.write_str(&message)
     }
@@ -167,75 +199,226 @@ impl std::fmt::Display for SshAuthenticationError {
 
 impl std::error::Error for SshAuthenticationError {}
 
+/// A network step of opening the tunnel, bounded by the connect timeout.
+/// Each step is bounded on its own so that a person answering a question the
+/// host asks is not hurried by it.
+async fn within<F: Future>(step: F) -> Result<F::Output> {
+    let timeout = blanco_core::connect_timeout();
+    tokio::time::timeout(timeout, step).await.map_err(|_| {
+        anyhow::anyhow!(t!(
+            "database.ssh_tunnel_timed_out",
+            seconds = timeout.as_secs()
+        ))
+    })
+}
+
+/// What one hop's authentication has tried and what the host still accepts.
+struct Authentication<'a> {
+    hop: &'a SshHop,
+    tried: Vec<String>,
+    tried_password: bool,
+    /// The methods the host named in its last refusal.
+    methods: MethodSet,
+    /// How many methods the host accepted while wanting more, as an
+    /// `AuthenticationMethods` list of two or more makes it.
+    partial_successes: usize,
+}
+
+impl Authentication<'_> {
+    fn allows(&self, method: MethodKind) -> bool {
+        self.methods.contains(&method)
+    }
+
+    /// Note the host's answer, true once it let the hop in.
+    fn accepted(&mut self, result: AuthResult) -> bool {
+        match result {
+            AuthResult::Success => true,
+            AuthResult::Failure {
+                remaining_methods,
+                partial_success,
+            } => {
+                self.methods = remaining_methods;
+                if partial_success {
+                    self.partial_successes += 1;
+                }
+                false
+            }
+        }
+    }
+
+    /// The host hangs up once its attempts are used up, which surfaces as a
+    /// send error on the next one.
+    fn closed(&self, error: impl std::fmt::Display) -> anyhow::Error {
+        anyhow::Error::new(SshAuthenticationError::Closed {
+            hop: self.hop.to_string(),
+            error: error.to_string(),
+            tried: self.tried.clone(),
+            tried_password: self.tried_password,
+        })
+    }
+}
+
 /// Authenticate `hop`, trying in turn what the connection itself names (the
 /// key chosen in the dialog, then the password, which is only offered to the
 /// SSH host itself), then the hop's `IdentityFile`s (or the default keys),
-/// and last the SSH agent's keys.
+/// the SSH agent's keys, and last keyboard-interactive questions for the user.
 ///
 /// The order matters because a server allows only a few attempts. An agent
 /// can hold more keys than that, so everything named for this host goes
 /// first, and among the agent's keys the ones that belong to an identity
-/// file lead, as in OpenSSH.
+/// file lead, as in OpenSSH. Only methods the host accepts are tried, which
+/// it says in answer to the `none` method and to every refusal. A host that
+/// wants a key and then a password or a code accepts the key as a partial
+/// success, and the methods it names next are tried after it.
 async fn authenticate(
     session: &mut SshHandle<SshClientHandler>,
     hop: &SshHop,
     config: &SshTunnelConfig,
     is_target: bool,
 ) -> Result<()> {
-    let mut tried: Vec<String> = Vec::new();
-    let mut tried_password = false;
     let user = hop.user.as_str();
-    // The server hangs up once its attempts are used up, which surfaces as
-    // a send error on the next one.
-    let closed = |tried: &[String], tried_password: bool, error: russh::Error| {
-        anyhow::Error::new(SshAuthenticationError::Closed {
-            hop: hop.to_string(),
-            error: error.to_string(),
-            tried: tried.to_vec(),
-            tried_password,
-        })
+    let mut auth = Authentication {
+        hop,
+        tried: Vec::new(),
+        tried_password: false,
+        methods: MethodSet::empty(),
+        partial_successes: 0,
+    };
+    match within(session.authenticate_none(user)).await? {
+        Ok(result) => {
+            if auth.accepted(result) {
+                return Ok(());
+            }
+        }
+        Err(error) => return Err(auth.closed(error)),
+    }
+    let password = config.ssh_password.as_deref().filter(|_| is_target);
+    // An RSA key signs with SHA-2 unless the host says it only takes SHA-1.
+    // A host that does not say is most likely a recent OpenSSH.
+    let rsa_hash = match session.best_supported_rsa_hash().await {
+        Ok(Some(hash)) => hash,
+        Ok(None) | Err(_) => Some(HashAlg::Sha512),
     };
 
-    if let Some(path) = &config.ssh_private_key_path {
-        match load_secret_key(path, config.ssh_private_key_password.as_deref()) {
-            Ok(key) => {
-                tried.push(path.clone());
-                match session.authenticate_publickey(user, Arc::new(key)).await {
-                    Ok(true) => return Ok(()),
-                    Ok(false) => {}
-                    Err(error) => return Err(closed(&tried, tried_password, error)),
+    let mut offered_keys = false;
+    // Each round tries what the host accepts. A partial success in it calls
+    // for another round with the methods the host names next.
+    for _round in 0..3 {
+        let partial_successes = auth.partial_successes;
+        let mut asked_keyboard_interactive = false;
+
+        if !offered_keys && auth.allows(MethodKind::PublicKey) {
+            if let Some(path) = &config.ssh_private_key_path {
+                match load_secret_key(path, config.ssh_private_key_password.as_deref()) {
+                    Ok(key) => {
+                        auth.tried.push(path.clone());
+                        let key = PrivateKeyWithHashAlg::new(Arc::new(key), rsa_hash);
+                        match within(session.authenticate_publickey(user, key)).await? {
+                            Ok(result) => {
+                                if auth.accepted(result) {
+                                    return Ok(());
+                                }
+                            }
+                            Err(error) => return Err(auth.closed(error)),
+                        }
+                    }
+                    Err(error) if is_target => {
+                        return Err(SshAuthenticationError::KeyNotLoaded {
+                            path: path.clone(),
+                            error: error.to_string(),
+                        }
+                        .into());
+                    }
+                    // The key may be meant for the SSH host alone, so a jump
+                    // host carries on without it, but says so if nothing else
+                    // works.
+                    Err(error) => auth.tried.push(
+                        t!("database.ssh_key_skipped", path = path, error = error).into_owned(),
+                    ),
                 }
             }
-            Err(error) if is_target => {
-                return Err(SshAuthenticationError::KeyNotLoaded {
-                    path: path.clone(),
-                    error: error.to_string(),
+        }
+
+        if let Some(password) = password {
+            if auth.allows(MethodKind::Password) {
+                auth.tried
+                    .push(t!("database.ssh_tried_password").into_owned());
+                auth.tried_password = true;
+                match within(session.authenticate_password(user, password)).await? {
+                    Ok(result) => {
+                        if auth.accepted(result) {
+                            return Ok(());
+                        }
+                    }
+                    Err(error) => return Err(auth.closed(error)),
                 }
-                .into());
+            } else if auth.allows(MethodKind::KeyboardInteractive) {
+                // A host that turned plain password authentication off often
+                // asks for the same password through keyboard-interactive.
+                asked_keyboard_interactive = true;
+                let result =
+                    keyboard_interactive(session, &mut auth, Some(password), config).await?;
+                if auth.accepted(result) {
+                    return Ok(());
+                }
             }
-            // The key may be meant for the SSH host alone, so a jump host
-            // carries on without it, but says so if nothing else works.
-            Err(error) => {
-                tried.push(t!("database.ssh_key_skipped", path = path, error = error).into_owned())
+        }
+
+        if !offered_keys && auth.allows(MethodKind::PublicKey) {
+            offered_keys = true;
+            if offer_other_keys(session, &mut auth, config, rsa_hash).await? {
+                return Ok(());
             }
+        }
+
+        let can_answer = config
+            .challenge
+            .as_ref()
+            .is_some_and(|challenge| challenge.prompt.is_interactive());
+        if !asked_keyboard_interactive
+            && is_target
+            && can_answer
+            && auth.allows(MethodKind::KeyboardInteractive)
+        {
+            let result = keyboard_interactive(session, &mut auth, password, config).await?;
+            if auth.accepted(result) {
+                return Ok(());
+            }
+        }
+
+        if auth.partial_successes == partial_successes {
+            break;
         }
     }
 
-    if let Some(password) = config.ssh_password.as_ref().filter(|_| is_target) {
-        tried.push(t!("database.ssh_tried_password").into_owned());
-        tried_password = true;
-        match session.authenticate_password(user, password).await {
-            Ok(true) => return Ok(()),
-            Ok(false) => {}
-            Err(error) => return Err(closed(&tried, tried_password, error)),
+    if auth.tried.is_empty() {
+        return Err(SshAuthenticationError::NothingToTry {
+            hop: hop.to_string(),
         }
+        .into());
     }
+    Err(SshAuthenticationError::Refused {
+        hop: hop.to_string(),
+        tried: auth.tried,
+        tried_password: auth.tried_password,
+    }
+    .into())
+}
 
+/// Offer the hop's `IdentityFile`s (or the default keys) and then the SSH
+/// agent's keys, true once one let the hop in.
+async fn offer_other_keys(
+    session: &mut SshHandle<SshClientHandler>,
+    auth: &mut Authentication<'_>,
+    config: &SshTunnelConfig,
+    rsa_hash: Option<HashAlg>,
+) -> Result<bool> {
+    let user = auth.hop.user.as_str();
     let explicit = config.ssh_private_key_path.as_deref().map(PathBuf::from);
-    let identity_files: Vec<PathBuf> = if hop.identity_files.is_empty() {
+    let identity_files: Vec<PathBuf> = if auth.hop.identity_files.is_empty() {
         default_identity_files()
     } else {
-        hop.identity_files.clone()
+        auth.hop.identity_files.clone()
     }
     .into_iter()
     .filter(|file| file.exists() && Some(file) != explicit.as_ref())
@@ -244,13 +427,20 @@ async fn authenticate(
     // the agent below; its public half says which agent key that is.
     let mut agent_first = Vec::new();
     for file in &identity_files {
+        if !auth.allows(MethodKind::PublicKey) {
+            return Ok(false);
+        }
         match load_secret_key(file, config.ssh_private_key_password.as_deref()) {
             Ok(key) => {
-                tried.push(file.display().to_string());
-                match session.authenticate_publickey(user, Arc::new(key)).await {
-                    Ok(true) => return Ok(()),
-                    Ok(false) => {}
-                    Err(error) => return Err(closed(&tried, tried_password, error)),
+                auth.tried.push(file.display().to_string());
+                let key = PrivateKeyWithHashAlg::new(Arc::new(key), rsa_hash);
+                match within(session.authenticate_publickey(user, key)).await? {
+                    Ok(result) => {
+                        if auth.accepted(result) {
+                            return Ok(true);
+                        }
+                    }
+                    Err(error) => return Err(auth.closed(error)),
                 }
             }
             Err(error) => {
@@ -258,7 +448,7 @@ async fn authenticate(
                 public_file.push(".pub");
                 match russh::keys::load_public_key(&public_file) {
                     Ok(public_key) => agent_first.push(public_key),
-                    Err(_) => tried.push(
+                    Err(_) => auth.tried.push(
                         t!(
                             "database.ssh_key_skipped",
                             path = file.display(),
@@ -271,41 +461,115 @@ async fn authenticate(
         }
     }
 
-    let agent = russh::keys::agent::client::AgentClient::connect_env().await;
-    if let Ok(mut agent) = agent {
-        let mut identities = agent.request_identities().await.unwrap_or_default();
-        identities.sort_by_key(|key| !agent_first.contains(key));
-        let count = identities.len();
-        if count > 0 {
-            tried.push(t!("database.ssh_agent_keys", count = count).into_owned());
+    let Ok(mut agent) = russh::keys::agent::client::AgentClient::connect_env().await else {
+        return Ok(false);
+    };
+    let mut identities = within(agent.request_identities())
+        .await?
+        .unwrap_or_default();
+    identities.sort_by_key(|identity| !agent_first.contains(&identity.public_key()));
+    let count = identities.len();
+    if count > 0 {
+        auth.tried
+            .push(t!("database.ssh_agent_keys", count = count).into_owned());
+    }
+    for identity in identities {
+        if !auth.allows(MethodKind::PublicKey) {
+            return Ok(false);
         }
-        for key in identities {
-            let (returned, result) = session.authenticate_future(user, key, agent).await;
-            agent = returned;
-            match result {
-                Ok(true) => return Ok(()),
-                Ok(false) => {}
-                // The agent could not sign with this key; the next may work.
-                Err(russh::AgentAuthError::Key(_)) => {}
-                Err(russh::AgentAuthError::Send(_)) => {
-                    return Err(closed(&tried, tried_password, russh::Error::SendError));
+        let key = identity.public_key().into_owned();
+        match within(session.authenticate_publickey_with(user, key, rsa_hash, &mut agent)).await? {
+            Ok(result) => {
+                if auth.accepted(result) {
+                    return Ok(true);
                 }
             }
+            // The agent could not sign with this key; the next may work.
+            Err(russh::AgentAuthError::Key(_)) => {}
+            Err(russh::AgentAuthError::Send(error)) => return Err(auth.closed(error)),
         }
     }
+    Ok(false)
+}
 
-    if tried.is_empty() {
-        return Err(SshAuthenticationError::NothingToTry {
-            hop: hop.to_string(),
+/// Answer the host's keyboard-interactive questions: a question about the
+/// password with the connection's password, once, and anything else, such
+/// as a one-time code, by asking the user.
+async fn keyboard_interactive(
+    session: &mut SshHandle<SshClientHandler>,
+    auth: &mut Authentication<'_>,
+    mut password: Option<&str>,
+    config: &SshTunnelConfig,
+) -> Result<AuthResult> {
+    auth.tried
+        .push(t!("database.ssh_tried_keyboard_interactive").into_owned());
+    let user = auth.hop.user.as_str();
+    let mut response =
+        match within(session.authenticate_keyboard_interactive_start(user, None)).await? {
+            Ok(response) => response,
+            Err(error) => return Err(auth.closed(error)),
+        };
+    loop {
+        let (name, instructions, prompts) = match response {
+            KeyboardInteractiveAuthResponse::Success => return Ok(AuthResult::Success),
+            KeyboardInteractiveAuthResponse::Failure {
+                remaining_methods,
+                partial_success,
+            } => {
+                return Ok(AuthResult::Failure {
+                    remaining_methods,
+                    partial_success,
+                })
+            }
+            KeyboardInteractiveAuthResponse::InfoRequest {
+                name,
+                instructions,
+                prompts,
+            } => (name, instructions, prompts),
+        };
+        let mut answers = Vec::with_capacity(prompts.len());
+        for prompt in prompts {
+            let asks_for_password =
+                !prompt.echo && prompt.prompt.to_lowercase().contains("password");
+            if let Some(known) = password.filter(|_| asks_for_password) {
+                password = None;
+                auth.tried_password = true;
+                answers.push(known.to_string());
+                continue;
+            }
+            let answer = match &config.challenge {
+                Some(challenge) if challenge.prompt.is_interactive() => {
+                    let request = SshChallengeRequest {
+                        connection_id: challenge.connection_id,
+                        connection_name: challenge.connection_name.clone(),
+                        account: auth.hop.to_string(),
+                        name: name.clone(),
+                        instructions: instructions.clone(),
+                        prompt: prompt.prompt.clone(),
+                        echo: prompt.echo,
+                    };
+                    match challenge.prompt.answer_ssh_challenge(request).await? {
+                        Some(answer) => answer,
+                        None => {
+                            return Err(SshAuthenticationError::ChallengeCancelled {
+                                hop: auth.hop.to_string(),
+                                prompt: prompt.prompt.trim().to_string(),
+                            }
+                            .into())
+                        }
+                    }
+                }
+                // Nobody can answer, so the empty answer ends the exchange
+                // with the host's refusal and the methods it still accepts.
+                _ => String::new(),
+            };
+            answers.push(answer);
         }
-        .into());
+        response = match within(session.authenticate_keyboard_interactive_respond(answers)).await? {
+            Ok(response) => response,
+            Err(error) => return Err(auth.closed(error)),
+        };
     }
-    Err(SshAuthenticationError::Refused {
-        hop: hop.to_string(),
-        tried,
-        tried_password,
-    }
-    .into())
 }
 
 /// SSH tunnel information
@@ -345,14 +609,22 @@ struct SshClientHandler {
     port: u16,
 }
 
-#[async_trait]
 impl russh_client::Handler for SshClientHandler {
     type Error = russh::Error;
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &russh::keys::key::PublicKey,
+        server_key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
+        // A host certificate is checked as the key it certifies, since
+        // known_hosts lines naming a certificate authority are not read.
+        let server_public_key = match server_key {
+            russh::keys::PublicKeyOrCertificate::PublicKey { key, .. } => key.clone(),
+            russh::keys::PublicKeyOrCertificate::Certificate(certificate) => {
+                russh::keys::PublicKey::new(certificate.public_key().clone(), "")
+            }
+        };
+        let server_public_key = &server_public_key;
         // The file OpenSSH keeps on every platform. russh's own default is
         // `~/ssh/known_hosts` on Windows, which nothing writes to.
         let trusted = match dirs::home_dir() {
@@ -368,7 +640,7 @@ impl russh_client::Handler for SshClientHandler {
             tracing::error!(
                 host = %self.host,
                 port = self.port,
-                fingerprint = %server_public_key.fingerprint(),
+                fingerprint = %server_public_key.fingerprint(HashAlg::Sha256),
                 "SSH server key is not present in known_hosts"
             );
         }
@@ -747,6 +1019,7 @@ mod tests {
             remote_host: "db".to_string(),
             remote_port: 5432,
             local_port: 0,
+            challenge: None,
         }
     }
 

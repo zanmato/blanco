@@ -56,6 +56,12 @@ database:
   ssh_agent_keys:
     en: "%{count} key(s) from the SSH agent"
     sv: "%{count} nyckel/nycklar från SSH-agenten"
+  ssh_tried_keyboard_interactive:
+    en: "keyboard-interactive"
+    sv: "tangentbordsinteraktiv inloggning"
+  ssh_challenge_cancelled:
+    en: "Connecting was cancelled when %{hop} asked: %{prompt}"
+    sv: "Anslutningen avbröts när %{hop} frågade: %{prompt}"
   jump_host_unreachable:
     en: "Jump host could not reach %{hop}: %{error}"
     sv: "Hoppvärden kunde inte nå %{hop}: %{error}"

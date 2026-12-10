@@ -24,10 +24,68 @@ use gpui_component::{
     v_flex,
 };
 
-use database::{SecretKind, SecretPrompt, SecretPromptRequest};
+use database::{SecretKind, SecretPrompt, SecretPromptRequest, SshChallengeRequest};
+
+/// What one dialog shows.
+#[derive(Clone)]
+struct PromptContent {
+    title: String,
+    description: String,
+    /// Text from the SSH host, shown as the host wrote it.
+    host_text: Option<String>,
+    placeholder: SharedString,
+    masked: bool,
+    retry_reason: Option<String>,
+    /// Whether the answer is a secret kept for the session.
+    kept_in_memory: bool,
+}
+
+impl PromptContent {
+    fn secret(request: &SecretPromptRequest) -> Self {
+        let (title, description) = prompt_text(request);
+        Self {
+            title,
+            description,
+            host_text: None,
+            placeholder: placeholder(request.kind),
+            masked: true,
+            retry_reason: request.retry_reason.clone(),
+            kept_in_memory: true,
+        }
+    }
+
+    fn challenge(challenge: &SshChallengeRequest) -> Self {
+        let host_text = [
+            challenge.name.trim(),
+            challenge.instructions.trim(),
+            challenge.prompt.trim(),
+        ]
+        .into_iter()
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+        Self {
+            title: t!(
+                "shell.secret_prompt.challenge_title",
+                name = challenge.connection_name
+            )
+            .into_owned(),
+            description: t!(
+                "shell.secret_prompt.challenge_description",
+                account = challenge.account
+            )
+            .into_owned(),
+            host_text: Some(host_text).filter(|text| !text.is_empty()),
+            placeholder: t!("shell.secret_prompt.challenge_placeholder").into(),
+            masked: !challenge.echo,
+            retry_reason: None,
+            kept_in_memory: false,
+        }
+    }
+}
 
 struct PendingPrompt {
-    request: SecretPromptRequest,
+    content: PromptContent,
     reply: smol::channel::Sender<Option<String>>,
 }
 
@@ -52,7 +110,7 @@ impl DialogSecretPrompt {
                 let shown = window.is_some_and(|window| {
                     window
                         .update(cx, |_, window, cx| {
-                            open_prompt(pending.request.clone(), answer_sender.clone(), window, cx)
+                            open_prompt(pending.content.clone(), answer_sender.clone(), window, cx)
                         })
                         .is_ok()
                 });
@@ -74,9 +132,19 @@ impl DialogSecretPrompt {
 #[async_trait]
 impl SecretPrompt for DialogSecretPrompt {
     async fn ask(&self, request: SecretPromptRequest) -> Result<Option<String>> {
+        self.show(PromptContent::secret(&request)).await
+    }
+
+    async fn answer_ssh_challenge(&self, challenge: SshChallengeRequest) -> Result<Option<String>> {
+        self.show(PromptContent::challenge(&challenge)).await
+    }
+}
+
+impl DialogSecretPrompt {
+    async fn show(&self, content: PromptContent) -> Result<Option<String>> {
         let (reply, receiver) = smol::channel::bounded(1);
         self.sender
-            .send(PendingPrompt { request, reply })
+            .send(PendingPrompt { content, reply })
             .await
             .map_err(|_| anyhow::anyhow!("Blanco's window is not running"))?;
         Ok(receiver.recv().await.ok().flatten())
@@ -116,18 +184,25 @@ pub(crate) fn prompt_text(request: &SecretPromptRequest) -> (String, String) {
 }
 
 fn open_prompt(
-    request: SecretPromptRequest,
+    content: PromptContent,
     answer: smol::channel::Sender<Option<String>>,
     window: &mut Window,
     cx: &mut App,
 ) {
     let input: Entity<InputState> = cx.new(|cx| {
         InputState::new(window, cx)
-            .masked(true)
-            .placeholder(placeholder(request.kind))
+            .masked(content.masked)
+            .placeholder(content.placeholder.clone())
     });
-    let (title, description) = prompt_text(&request);
-    let retry_reason = request.retry_reason.clone();
+    let PromptContent {
+        title,
+        description,
+        host_text,
+        masked,
+        retry_reason,
+        kept_in_memory,
+        ..
+    } = content;
     let submitted = Rc::new(Cell::new(false));
 
     // Enter in the field confirms, as the Connect button does.
@@ -161,6 +236,14 @@ fn open_prompt(
                     v_flex()
                         .gap_3()
                         .child(div().text_sm().child(description.clone()))
+                        .when_some(host_text.clone(), |this, host_text| {
+                            this.child(
+                                div()
+                                    .text_sm()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .child(host_text),
+                            )
+                        })
                         .when_some(retry_reason.clone(), |this, reason| {
                             this.child(div().text_xs().text_color(cx.theme().danger).child(
                                 SharedString::from(t!(
@@ -169,15 +252,17 @@ fn open_prompt(
                                 )),
                             ))
                         })
-                        .child(Input::new(&input).mask_toggle())
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(SharedString::from(t!(
-                                    "shell.secret_prompt.kept_in_memory"
-                                ))),
-                        ),
+                        .child(Input::new(&input).when(masked, |input| input.mask_toggle()))
+                        .when(kept_in_memory, |this| {
+                            this.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(SharedString::from(t!(
+                                        "shell.secret_prompt.kept_in_memory"
+                                    ))),
+                            )
+                        }),
                 )
                 .footer(
                     DialogFooter::new()
@@ -246,5 +331,32 @@ mod tests {
             placeholder(SecretKind::SshPrivateKeyPassword),
             "SSH key passphrase"
         );
+    }
+
+    #[test]
+    fn ssh_challenge_shows_the_host_question_and_masks_unless_it_echoes() {
+        let challenge = SshChallengeRequest {
+            connection_id: 1,
+            connection_name: "Billing (prod)".to_string(),
+            account: "alice@bastion:22".to_string(),
+            name: String::new(),
+            instructions: "Open your authenticator app.".to_string(),
+            prompt: "Verification code: ".to_string(),
+            echo: false,
+        };
+        let content = PromptContent::challenge(&challenge);
+        assert_eq!(content.title, "SSH Sign-in for Billing (prod)");
+        assert_eq!(
+            content.host_text.as_deref(),
+            Some("Open your authenticator app.\nVerification code:")
+        );
+        assert!(content.masked);
+        assert!(!content.kept_in_memory, "a one-time code is not kept");
+
+        let echoed = PromptContent::challenge(&SshChallengeRequest {
+            echo: true,
+            ..challenge
+        });
+        assert!(!echoed.masked);
     }
 }

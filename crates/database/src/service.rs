@@ -21,7 +21,7 @@ use crate::factories::{
 use crate::secret_prompt::{
     rejected_secret, NoSecretPrompt, SecretPrompt, SecretPromptCancelled, SecretPromptRequest,
 };
-use crate::ssh_tunnel::{SshTunnel, TunnelInfo};
+use crate::ssh_tunnel::{SshChallengeResponder, SshTunnel, SshTunnelConfig, TunnelInfo};
 use crate::tokio_connection::TokioConnection;
 
 // Message types for channel-based action dispatch
@@ -217,6 +217,21 @@ impl DatabaseService {
 
     pub fn set_secret_prompt(&mut self, prompt: Arc<dyn SecretPrompt>) {
         self.secret_prompt = prompt;
+    }
+
+    /// Let the tunnel ask the user what its SSH host asks beyond the
+    /// password, through the same prompt as the connection's secrets.
+    fn with_challenge_prompt(
+        &self,
+        config: &ConnectionConfig,
+        mut tunnel: SshTunnelConfig,
+    ) -> SshTunnelConfig {
+        tunnel.challenge = Some(SshChallengeResponder {
+            prompt: Arc::clone(&self.secret_prompt),
+            connection_id: config.id,
+            connection_name: config.name.clone(),
+        });
+        tunnel
     }
 
     /// Read PostgreSQL passwords from the file at `path` rather than the one
@@ -1035,27 +1050,22 @@ impl DatabaseService {
         tracing::info!("Creating SSH tunnel for connection config {}", config.id);
 
         let local_port = self.assign_local_port();
-        let ssh_config = config.ssh_tunnel_config(remote_host, remote_port, local_port)?;
+        let ssh_config = self.with_challenge_prompt(
+            config,
+            config.ssh_tunnel_config(remote_host, remote_port, local_port)?,
+        );
 
-        // Create tunnel using the tokio runtime handle
+        // Create tunnel using the tokio runtime handle. Each network step of
+        // the tunnel is bounded by the connect timeout, rather than the whole,
+        // which includes the user answering the host's questions.
         let runtime_handle = self.runtime_handle.clone();
         let runtime_handle_inner = runtime_handle.clone();
-        let connect_timeout = blanco_core::connect_timeout();
         let tunnel = runtime_handle
             .spawn(async move {
-                tokio::time::timeout(connect_timeout, async move {
-                    let mut tunnel =
-                        SshTunnel::create(ssh_config, runtime_handle_inner.clone()).await?;
-                    tunnel.connect().await?;
-                    Result::<SshTunnel, anyhow::Error>::Ok(tunnel)
-                })
-                .await
-                .map_err(|_| {
-                    anyhow::anyhow!(t!(
-                        "database.ssh_tunnel_timed_out",
-                        seconds = connect_timeout.as_secs()
-                    ))
-                })?
+                let mut tunnel =
+                    SshTunnel::create(ssh_config, runtime_handle_inner.clone()).await?;
+                tunnel.connect().await?;
+                Result::<SshTunnel, anyhow::Error>::Ok(tunnel)
             })
             .await
             .map_err(|e| anyhow::anyhow!("Failed to spawn SSH tunnel creation: {}", e))??;
@@ -1101,26 +1111,19 @@ impl DatabaseService {
             let remote_port = config.port;
             let local_port = self.assign_local_port();
 
-            let ssh_config = config.ssh_tunnel_config(remote_host, remote_port, local_port)?;
+            let ssh_config = self.with_challenge_prompt(
+                config,
+                config.ssh_tunnel_config(remote_host, remote_port, local_port)?,
+            );
 
             let runtime_handle = self.runtime_handle.clone();
             let runtime_handle_inner = runtime_handle.clone();
-            let connect_timeout = blanco_core::connect_timeout();
             let tunnel = runtime_handle
                 .spawn(async move {
-                    tokio::time::timeout(connect_timeout, async move {
-                        let mut tunnel =
-                            SshTunnel::create(ssh_config, runtime_handle_inner.clone()).await?;
-                        tunnel.connect().await?;
-                        Result::<SshTunnel, anyhow::Error>::Ok(tunnel)
-                    })
-                    .await
-                    .map_err(|_| {
-                        anyhow::anyhow!(t!(
-                            "database.ssh_tunnel_timed_out",
-                            seconds = connect_timeout.as_secs()
-                        ))
-                    })?
+                    let mut tunnel =
+                        SshTunnel::create(ssh_config, runtime_handle_inner.clone()).await?;
+                    tunnel.connect().await?;
+                    Result::<SshTunnel, anyhow::Error>::Ok(tunnel)
                 })
                 .await
                 .map_err(|e| anyhow::anyhow!("Failed to create SSH tunnel: {}", e))??;

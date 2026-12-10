@@ -217,6 +217,15 @@ shell:
     connect:
       en: "Connect"
       sv: "Anslut"
+    challenge_title:
+      en: "SSH Sign-in for %{name}"
+      sv: "SSH-inloggning för %{name}"
+    challenge_description:
+      en: "%{account} asks for more before it opens the tunnel:"
+      sv: "%{account} vill ha mer innan tunneln öppnas:"
+    challenge_placeholder:
+      en: "Answer"
+      sv: "Svar"
   update:
     dialog_title:
       en: "Update available"

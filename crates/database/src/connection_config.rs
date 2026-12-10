@@ -345,6 +345,7 @@ impl ConnectionConfig {
             remote_host: remote_host.to_string(),
             remote_port,
             local_port,
+            challenge: None,
         })
     }
 
