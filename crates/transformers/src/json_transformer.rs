@@ -1,5 +1,6 @@
 use crate::{BinaryEncoding, DataTransformer, SelectedTableData, TransformError};
 use blanco_core::ColumnType;
+use serde_json::value::RawValue;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -22,12 +23,12 @@ impl JsonTransformer {
         self
     }
 
-    fn json_value(&self, value: Option<&str>, column_type: &ColumnType) -> serde_json::Value {
+    fn json_value(&self, value: Option<&str>, column_type: &ColumnType) -> JsonCell {
         match (value, column_type) {
             // Bytes are a string in either encoding, never a number that
             // happens to read like their digits.
             (Some(value), ColumnType::Binary) => {
-                serde_json::Value::String(self.binary.apply(value, Some(column_type)).into_owned())
+                JsonCell::string(&self.binary.apply(value, Some(column_type)))
             }
             _ => convert_to_json_value(value, column_type),
         }
@@ -131,25 +132,40 @@ impl DataTransformer for JsonTransformer {
     }
 }
 
-/// Convert a database value to appropriate JSON Value based on column type
-fn convert_to_json_value(value: Option<&str>, column_type: &ColumnType) -> serde_json::Value {
+/// Convert a database value to JSON. Numbers and JSON documents are written
+/// as the text the server returned rather than through `serde_json::Value`,
+/// whose `f64` would change the digits of large integers and decimals.
+fn convert_to_json_value(value: Option<&str>, column_type: &ColumnType) -> JsonCell {
     let value = match value {
         Some(v) => v,
-        None => return serde_json::Value::Null,
+        None => return JsonCell::Value(serde_json::Value::Null),
     };
 
-    // Try to parse based on column type enum
     match column_type {
-        ColumnType::Boolean => parse_boolean(value),
+        ColumnType::Boolean => JsonCell::Value(parse_boolean(value)),
         ColumnType::Integer | ColumnType::Numeric => {
             parse_numeric(value).unwrap_or_else(|| infer_json_type(value))
         }
         ColumnType::Json => parse_json(value).unwrap_or_else(|| infer_json_type(value)),
         // Exported as the text the server returned.
-        ColumnType::KeyValue => serde_json::Value::String(value.to_string()),
+        ColumnType::KeyValue => JsonCell::string(value),
         // Hex EWKB can read like a number.
-        ColumnType::Geometry => serde_json::Value::String(value.to_string()),
+        ColumnType::Geometry => JsonCell::string(value),
         _ => infer_json_type(value),
+    }
+}
+
+/// One exported value: the server's own JSON text, or a value made from it.
+#[derive(Debug, serde::Serialize)]
+#[serde(untagged)]
+enum JsonCell {
+    Verbatim(Box<RawValue>),
+    Value(serde_json::Value),
+}
+
+impl JsonCell {
+    fn string(value: &str) -> Self {
+        Self::Value(serde_json::Value::String(value.to_string()))
     }
 }
 
@@ -163,55 +179,47 @@ fn parse_boolean(value: &str) -> serde_json::Value {
     }
 }
 
-/// Parse string as numeric value
-fn parse_numeric(value: &str) -> Option<serde_json::Value> {
-    // Try integer first
-    if let Ok(int_val) = value.parse::<i64>() {
-        return Some(serde_json::Value::Number(serde_json::Number::from(int_val)));
-    }
-
-    // Try float
-    if let Ok(float_val) = value.parse::<f64>()
-        && let Some(num) = serde_json::Number::from_f64(float_val)
-    {
-        return Some(serde_json::Value::Number(num));
-    }
-
-    None
+/// The value as a JSON number, digit for digit, when it is written as one.
+fn parse_numeric(value: &str) -> Option<JsonCell> {
+    let raw = RawValue::from_string(value.to_string()).ok()?;
+    raw.get()
+        .starts_with(|character: char| character == '-' || character.is_ascii_digit())
+        .then_some(JsonCell::Verbatim(raw))
 }
 
-/// Parse string as JSON (for JSON/JSONB columns)
-fn parse_json(value: &str) -> Option<serde_json::Value> {
-    serde_json::from_str(value).ok()
+/// The value as it is, when it is a JSON document.
+fn parse_json(value: &str) -> Option<JsonCell> {
+    RawValue::from_string(value.to_string())
+        .ok()
+        .map(JsonCell::Verbatim)
 }
 
 /// Infer JSON type from value content when column type hint is not available
-fn infer_json_type(value: &str) -> serde_json::Value {
-    // Try JSON parsing first (in case it's a JSON string)
-    if let Ok(parsed) = serde_json::from_str(value) {
+fn infer_json_type(value: &str) -> JsonCell {
+    if let Some(parsed) = parse_json(value) {
         return parsed;
     }
 
-    // Try numeric inference
-    if let Some(numeric) = parse_numeric(value) {
-        return numeric;
-    }
-
-    // Try boolean inference
     let lower_value = value.to_lowercase();
     match lower_value.as_str() {
-        "true" | "false" => return parse_boolean(value),
-        _ => {}
+        "true" | "false" => JsonCell::Value(parse_boolean(value)),
+        _ => JsonCell::string(value),
     }
-
-    // Default to string
-    serde_json::Value::String(value.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The JSON text a cell is written as.
+    fn text(cell: JsonCell) -> String {
+        serde_json::to_string(&cell).unwrap_or_default()
+    }
+
+    fn written<T: serde::Serialize>(expected: T) -> String {
+        serde_json::to_string(&expected).unwrap_or_default()
+    }
 
     #[test]
     fn test_parse_boolean() {
@@ -228,99 +236,160 @@ mod tests {
 
     #[test]
     fn test_parse_numeric() {
-        assert_eq!(parse_numeric("123"), Some(json!(123)));
-        assert_eq!(parse_numeric("-42"), Some(json!(-42)));
-        assert_eq!(parse_numeric("45.67"), Some(json!(45.67)));
-        assert_eq!(parse_numeric("-2.71"), Some(json!(-2.71_f64)));
-        assert_eq!(parse_numeric("not_a_number"), None);
-        assert_eq!(parse_numeric("inf"), None); // Special float values not supported by serde_json::Number
+        let numeric = |value: &str| parse_numeric(value).map(text);
+        assert_eq!(numeric("123").as_deref(), Some("123"));
+        assert_eq!(numeric("-42").as_deref(), Some("-42"));
+        assert_eq!(numeric("45.67").as_deref(), Some("45.67"));
+        assert_eq!(numeric("-2.71").as_deref(), Some("-2.71"));
+        assert_eq!(numeric("not_a_number"), None);
+        assert_eq!(numeric("inf"), None);
+        assert_eq!(numeric("NaN"), None);
+        assert_eq!(numeric("\"12\""), None, "a JSON string is not a number");
+        assert_eq!(numeric("007"), None, "JSON numbers have no leading zeros");
     }
 
     #[test]
     fn test_parse_json() {
+        let document = |value: &str| parse_json(value).map(text);
         assert_eq!(
-            parse_json(r#"{"key": "value"}"#),
-            Some(json!({"key": "value"}))
+            document(r#"{"key": "value"}"#).as_deref(),
+            Some(r#"{"key": "value"}"#)
         );
-        assert_eq!(parse_json(r#"[1, 2, 3]"#), Some(json!([1, 2, 3])));
-        assert_eq!(parse_json(r#"true"#), Some(json!(true)));
-        assert_eq!(parse_json("invalid json"), None);
+        assert_eq!(document("[1, 2, 3]").as_deref(), Some("[1, 2, 3]"));
+        assert_eq!(document("true").as_deref(), Some("true"));
+        assert_eq!(document("invalid json"), None);
     }
 
     #[test]
     fn test_infer_json_type() {
         // JSON strings
         assert_eq!(
-            infer_json_type(r#"{"key": "value"}"#),
-            json!({"key": "value"})
+            text(infer_json_type(r#"{"key": "value"}"#)),
+            r#"{"key": "value"}"#
         );
-        assert_eq!(infer_json_type(r#"[1, 2, 3]"#), json!([1, 2, 3]));
+        assert_eq!(text(infer_json_type(r#"[1, 2, 3]"#)), "[1, 2, 3]");
 
         // Numbers
-        assert_eq!(infer_json_type("123"), json!(123));
-        assert_eq!(infer_json_type("-45.67"), json!(-45.67));
+        assert_eq!(text(infer_json_type("123")), written(json!(123)));
+        assert_eq!(text(infer_json_type("-45.67")), written(json!(-45.67)));
 
         // Booleans
-        assert_eq!(infer_json_type("true"), json!(true));
-        assert_eq!(infer_json_type("false"), json!(false));
+        assert_eq!(text(infer_json_type("true")), written(json!(true)));
+        assert_eq!(text(infer_json_type("false")), written(json!(false)));
 
         // Strings (fallback)
-        assert_eq!(infer_json_type("hello world"), json!("hello world"));
-        assert_eq!(infer_json_type("123abc"), json!("123abc")); // Looks numeric but isn't
+        assert_eq!(
+            text(infer_json_type("hello world")),
+            written(json!("hello world"))
+        );
+        assert_eq!(text(infer_json_type("123abc")), written(json!("123abc"))); // Looks numeric but isn't
     }
 
     #[test]
     fn test_convert_to_json_value_with_column_types() {
         // NULL values
         assert_eq!(
-            convert_to_json_value(None, &ColumnType::Text),
-            serde_json::Value::Null
+            text(convert_to_json_value(None, &ColumnType::Text)),
+            written(serde_json::Value::Null)
         );
 
         // Typed numeric values
         assert_eq!(
-            convert_to_json_value(Some("123"), &ColumnType::Integer),
-            json!(123)
+            text(convert_to_json_value(Some("123"), &ColumnType::Integer)),
+            written(json!(123))
         );
         assert_eq!(
-            convert_to_json_value(Some("45.67"), &ColumnType::Numeric),
-            json!(45.67)
+            text(convert_to_json_value(Some("45.67"), &ColumnType::Numeric)),
+            written(json!(45.67))
         );
 
         // Typed boolean values
         assert_eq!(
-            convert_to_json_value(Some("true"), &ColumnType::Boolean),
-            json!(true)
+            text(convert_to_json_value(Some("true"), &ColumnType::Boolean)),
+            written(json!(true))
         );
         assert_eq!(
-            convert_to_json_value(Some("0"), &ColumnType::Boolean),
-            json!(false)
+            text(convert_to_json_value(Some("0"), &ColumnType::Boolean)),
+            written(json!(false))
         );
 
         // JSON columns
         assert_eq!(
-            convert_to_json_value(Some(r#"{"a": 1}"#), &ColumnType::Json),
-            json!({"a": 1})
+            text(convert_to_json_value(
+                Some(r#"{"a": 1}"#),
+                &ColumnType::Json
+            )),
+            r#"{"a": 1}"#
         );
         assert_eq!(
-            convert_to_json_value(Some(r#"[1,2,3]"#), &ColumnType::Json),
-            json!([1, 2, 3])
+            text(convert_to_json_value(Some(r#"[1,2,3]"#), &ColumnType::Json)),
+            "[1,2,3]"
         );
 
         // Text columns with type inference
         assert_eq!(
-            convert_to_json_value(Some("123"), &ColumnType::Text),
-            json!(123)
+            text(convert_to_json_value(Some("123"), &ColumnType::Text)),
+            written(json!(123))
         ); // Inferred as number
         assert_eq!(
-            convert_to_json_value(Some("hello"), &ColumnType::Text),
-            json!("hello")
+            text(convert_to_json_value(Some("hello"), &ColumnType::Text)),
+            written(json!("hello"))
         );
 
         // A literal text "NULL" should be treated as the string "NULL", not as null
         assert_eq!(
-            convert_to_json_value(Some("NULL"), &ColumnType::Text),
-            json!("NULL")
+            text(convert_to_json_value(Some("NULL"), &ColumnType::Text)),
+            written(json!("NULL"))
         );
+    }
+
+    #[test]
+    fn numbers_keep_every_digit() {
+        assert_eq!(
+            text(convert_to_json_value(
+                Some("123456789012345678901234567890"),
+                &ColumnType::Integer
+            )),
+            "123456789012345678901234567890"
+        );
+        assert_eq!(
+            text(convert_to_json_value(
+                Some("12345678901234567.0123456789"),
+                &ColumnType::Numeric
+            )),
+            "12345678901234567.0123456789"
+        );
+        assert_eq!(
+            text(convert_to_json_value(Some("1.50"), &ColumnType::Numeric)),
+            "1.50",
+            "the scale the server wrote stays"
+        );
+        assert_eq!(
+            text(convert_to_json_value(Some("NaN"), &ColumnType::Numeric)),
+            r#""NaN""#
+        );
+        assert_eq!(
+            text(convert_to_json_value(
+                Some(r#"{"id": 9007199254740993}"#),
+                &ColumnType::Json
+            )),
+            r#"{"id": 9007199254740993}"#
+        );
+    }
+
+    #[test]
+    fn exported_rows_keep_large_numbers() -> Result<(), TransformError> {
+        let transformer = JsonTransformer::new();
+        let columns = ["amount".to_string()];
+        let row = transformer.transform_stream_row(
+            &[Some("98765432109876543210.123456789".to_string())],
+            &columns,
+            &[ColumnType::Numeric],
+        )?;
+        assert!(
+            row.contains(r#""amount": 98765432109876543210.123456789"#),
+            "{row}"
+        );
+        Ok(())
     }
 }

@@ -12,7 +12,7 @@ path = "src/transformers.rs"
 rust-i18n = "4.2"
 blanco-core = { path = "../blanco-core" }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 
 [lints]
 workspace = true
