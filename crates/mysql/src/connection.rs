@@ -247,11 +247,13 @@ impl MysqlConnection {
         column_index: usize,
         raw_type: &str,
     ) -> Option<String> {
-        // DECIMAL, NUMERIC
+        // MySQL sends a DECIMAL as its digits in both protocols, so they are
+        // read as they come. `rust_decimal` holds 28 digits and a DECIMAL up
+        // to 65, and sqlx's type check would refuse reading it as text.
         if (raw_type.contains("DECIMAL") || raw_type.contains("NUMERIC"))
-            && let Ok(Some(v)) = row.try_get::<Option<rust_decimal::Decimal>, _>(column_index)
+            && let Ok(value) = row.try_get_unchecked::<Option<String>, _>(column_index)
         {
-            return Some(v.to_string());
+            return value;
         }
 
         // FLOAT

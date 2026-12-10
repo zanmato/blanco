@@ -44,6 +44,33 @@ mod tests {
         }
     }
 
+    /// A DECIMAL wider than 28 digits comes back digit for digit, through a
+    /// prepared statement and through a script, which use different protocols.
+    #[tokio::test]
+    async fn test_mysql_wide_decimals_keep_every_digit() -> Result<(), Box<dyn std::error::Error>> {
+        let connection_string = default_connection_string();
+        let mut conn = crate::MysqlConnection::from_connection_string(&connection_string)?;
+        if let Err(e) = conn.connect(&connection_string).await {
+            return handle_unreachable("test_mysql_wide_decimals_keep_every_digit", &e);
+        }
+        let query = "SELECT \
+            CAST('12345678901234567890123456789012345678901.123456789012345678901234' \
+                AS DECIMAL(65, 24)) AS wide, \
+            CAST(-0.05 AS DECIMAL(10, 4)) AS small_negative, \
+            CAST(NULL AS DECIMAL(5, 2)) AS missing";
+        let expected = vec![vec![
+            Some("12345678901234567890123456789012345678901.123456789012345678901234".to_string()),
+            Some("-0.0500".to_string()),
+            None,
+        ]];
+        let prepared = conn.execute_query(query, Some("blanco"), None).await?;
+        assert_eq!(prepared.rows, expected);
+        let script = conn.execute_script(query, Some("blanco")).await?;
+        let script = script.last().ok_or("the script returned no result")?;
+        assert_eq!(script.rows, expected);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_mysql_data_type_serialization() -> Result<(), Box<dyn std::error::Error>> {
         let connection_string = default_connection_string();

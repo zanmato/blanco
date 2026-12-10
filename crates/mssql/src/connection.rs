@@ -312,11 +312,13 @@ impl MssqlConnection {
                         .flatten()
                         .map(|v| v.to_string())
                 }),
+            // tiberius' own `Numeric` holds every DECIMAL(38). Its conversion
+            // to `rust_decimal` panics beyond 28 digits of scale.
             ColumnType::Numeric => row
-                .try_get::<rust_decimal::Decimal, _>(col_index)
+                .try_get::<tiberius::numeric::Numeric, _>(col_index)
                 .ok()
                 .flatten()
-                .map(|v| v.to_string())
+                .map(|v| numeric_text(v.value(), v.scale()))
                 .or_else(|| {
                     row.try_get::<f64, _>(col_index)
                         .ok()
@@ -1469,5 +1471,42 @@ impl Connection for MssqlConnection {
             Some(100),
         );
         self.execute_query(&sql, None, None).await
+    }
+}
+
+/// A DECIMAL's digits with the point placed by its scale, as SQL Server
+/// writes it: `-0.0500` for -500 at scale 4.
+fn numeric_text(value: i128, scale: u8) -> String {
+    let digits = value.unsigned_abs().to_string();
+    let scale = usize::from(scale);
+    let (integer, fraction) = if digits.len() > scale {
+        let (integer, fraction) = digits.split_at(digits.len() - scale);
+        (integer.to_string(), fraction.to_string())
+    } else {
+        ("0".to_string(), format!("{digits:0>scale$}"))
+    };
+    let sign = if value < 0 { "-" } else { "" };
+    if fraction.is_empty() {
+        format!("{sign}{integer}")
+    } else {
+        format!("{sign}{integer}.{fraction}")
+    }
+}
+
+#[cfg(test)]
+mod numeric_text_tests {
+    use super::numeric_text;
+
+    #[test]
+    fn places_the_point_by_the_scale() {
+        assert_eq!(numeric_text(1234567, 2), "12345.67");
+        assert_eq!(numeric_text(-500, 4), "-0.0500");
+        assert_eq!(numeric_text(5, 3), "0.005");
+        assert_eq!(numeric_text(42, 0), "42");
+        assert_eq!(numeric_text(0, 2), "0.00");
+        assert_eq!(
+            numeric_text(99_999_999_999_999_999_999_999_999_999_999_999_999, 37),
+            "9.9999999999999999999999999999999999999"
+        );
     }
 }

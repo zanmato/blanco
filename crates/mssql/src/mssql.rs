@@ -193,6 +193,37 @@ mod tests {
         Ok(())
     }
 
+    /// DECIMAL(38) values keep every digit, including a scale beyond the 28
+    /// digits `rust_decimal` holds, which used to fail the whole query.
+    #[tokio::test]
+    async fn test_mssql_wide_decimals_keep_every_digit() -> Result<(), Box<dyn std::error::Error>> {
+        let conn = match connect_or_skip("test_mssql_wide_decimals_keep_every_digit").await {
+            ConnectOutcome::Connected(c) => c,
+            ConnectOutcome::Skip(r) => return r,
+        };
+        let result = conn
+            .execute_query(
+                "SELECT \
+                    CAST('12345678901234567890.123456789012345678' AS DECIMAL(38, 18)) AS wide, \
+                    CAST(1 AS DECIMAL(38, 30)) AS high_scale, \
+                    CAST(-0.05 AS DECIMAL(10, 4)) AS small_negative, \
+                    CAST(NULL AS DECIMAL(5, 2)) AS missing",
+                None,
+                None,
+            )
+            .await?;
+        assert_eq!(
+            result.rows,
+            vec![vec![
+                Some("12345678901234567890.123456789012345678".to_string()),
+                Some("1.000000000000000000000000000000".to_string()),
+                Some("-0.0500".to_string()),
+                None,
+            ]]
+        );
+        Ok(())
+    }
+
     /// A script is sent batch by batch on its `GO` lines, `GO <count>` repeats
     /// a batch, and a failing batch does not stop the ones after it, so a
     /// script that switches SHOWPLAN on always switches it off again.
