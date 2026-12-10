@@ -933,6 +933,12 @@ impl Connection for PostgresConnection {
                 SELECT table_name, 'TABLE' as entity_type
                 FROM information_schema.tables
                 WHERE table_schema = $1 AND table_type = 'BASE TABLE'
+                AND table_name NOT IN (
+                    SELECT c.relname
+                    FROM pg_class c
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = $1 AND c.relispartition
+                )
                 UNION ALL
                 SELECT table_name, 'VIEW' as entity_type
                 FROM information_schema.views

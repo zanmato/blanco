@@ -1123,6 +1123,28 @@ mod tests {
             "partitioned tables and their partitions stay in the plain table listing"
         );
 
+        let entity_names = |entities: Vec<blanco_core::QueryableEntity>| {
+            let mut names: Vec<String> = entities.into_iter().map(|entity| entity.name).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(
+            entity_names(
+                connection
+                    .get_queryable_entities(Some("blanco_partitions"))
+                    .await?
+            ),
+            ["capitals", "cities", "measurements", "standalone"],
+            "completion offers a partitioned table but none of its partitions"
+        );
+        assert!(
+            connection
+                .get_queryable_entities(Some("blanco_partitions_archive"))
+                .await?
+                .is_empty(),
+            "a partition is left out even when its parent lives in another schema"
+        );
+
         let parents = connection
             .get_table_parents(Some("blanco_partitions"))
             .await?;
