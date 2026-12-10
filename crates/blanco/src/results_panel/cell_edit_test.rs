@@ -133,7 +133,10 @@ async fn test_closing_a_tab_with_result_edits_asks_first(cx: &mut TestAppContext
             "the tab stays open until answered"
         );
         assert_eq!(panel.unsaved_tab_names(cx), std::slice::from_ref(&title));
-        assert_eq!(panel.result_edit_tab_names(cx), std::slice::from_ref(&title));
+        assert_eq!(
+            panel.result_edit_tab_names(cx),
+            std::slice::from_ref(&title)
+        );
     });
 }
 
