@@ -5,8 +5,8 @@ use std::rc::Rc;
 
 use crate::mcp::McpService;
 use crate::mcp::bridge::{
-    ConfirmReply, McpRequest, Reply as McpReply, TabSelector, WriteAnswer, WriteConfirmation,
-    send_reply,
+    ConfirmReply, ConnectionAnswer, ConnectionConsent, McpRequest, Refusal, Reply as McpReply,
+    TabSelector, WriteAnswer, WriteConfirmation, send_reply,
 };
 use gpui::{
     Action, App, AppContext, Context, Entity, ExternalPaths, FocusHandle, Focusable,
@@ -384,6 +384,14 @@ pub struct OpenProcessList {
     pub context: ConnectionContext,
 }
 
+/// Open a terminal whose agents reach only one connection.
+#[derive(Action, Clone, PartialEq, Eq)]
+#[action(namespace = blanco_app, no_json)]
+pub struct OpenConnectionTerminal {
+    pub connection_id: i64,
+    pub connection_name: String,
+}
+
 /// Open `.sql` files in query tabs on a database.
 #[derive(Action, Clone, PartialEq, Eq)]
 #[action(namespace = blanco_app, no_json)]
@@ -502,8 +510,12 @@ impl SidebarTab {
     }
 }
 
-/// An MCP write waiting for the user, with the channel its tool call awaits.
-type QueuedConfirmation = (WriteConfirmation, channel::Sender<WriteAnswer>);
+/// An MCP request waiting for the user, with the channel its tool call
+/// awaits.
+pub(crate) enum QueuedConfirmation {
+    Write(WriteConfirmation, channel::Sender<WriteAnswer>),
+    Connection(ConnectionConsent, channel::Sender<ConnectionAnswer>),
+}
 
 /// One tag for every write confirmation, so a burst of requests keeps a single
 /// notification instead of stacking one per statement.
@@ -674,57 +686,43 @@ impl BlancoApp {
     ) -> (channel::Sender<QueuedConfirmation>, Task<()>) {
         let (sender, receiver) = channel::unbounded::<QueuedConfirmation>();
         let task = cx.spawn_in(window, async move |weak_app, cx| {
-            while let Ok((confirmation, reply)) = receiver.recv().await {
-                // The tool call timed out or its MCP session ended while queued.
-                if reply.is_closed() {
-                    continue;
-                }
-                let (answer_sender, answer_receiver) = channel::bounded(1);
-                let abandoned = Rc::new(Cell::new(false));
-                if weak_app
-                    .update_in(cx, |app, window, cx| {
-                        app.show_mcp_write_confirmation(
-                            confirmation,
-                            ConfirmReply::new(answer_sender),
-                            receiver.clone(),
-                            abandoned.clone(),
-                            window,
+            while let Ok(queued) = receiver.recv().await {
+                let waiting = receiver.clone();
+                let shown = match queued {
+                    QueuedConfirmation::Write(confirmation, reply) => {
+                        ask_user(
+                            &weak_app,
                             cx,
-                        );
-                    })
-                    .is_err()
-                {
+                            reply,
+                            move |app, answer, abandoned, window, cx| {
+                                app.show_mcp_write_confirmation(
+                                    confirmation,
+                                    answer,
+                                    waiting,
+                                    abandoned,
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )
+                        .await
+                    }
+                    QueuedConfirmation::Connection(consent, reply) => {
+                        ask_user(
+                            &weak_app,
+                            cx,
+                            reply,
+                            move |app, answer, abandoned, window, cx| {
+                                app.show_mcp_connection_consent(
+                                    consent, answer, abandoned, window, cx,
+                                );
+                            },
+                        )
+                        .await
+                    }
+                };
+                if !shown {
                     break;
-                }
-                let answer = smol::future::or(
-                    async { Some(answer_receiver.recv().await.unwrap_or(WriteAnswer::Refuse)) },
-                    async {
-                        reply.closed().await;
-                        None
-                    },
-                )
-                .await;
-                match answer {
-                    Some(answer) => {
-                        if reply.try_send(answer).is_err() {
-                            tracing::warn!(
-                                "MCP write confirmation arrived after the tool call gave up"
-                            );
-                        }
-                    }
-                    None => {
-                        // Closing it from here could pop a dialog the user
-                        // opened on top, so it stays up with Run disabled
-                        // until they dismiss it.
-                        abandoned.set(true);
-                        if weak_app
-                            .update_in(cx, |_, window, _| window.refresh())
-                            .is_err()
-                        {
-                            break;
-                        }
-                        answer_receiver.recv().await.ok();
-                    }
                 }
             }
         });
@@ -835,29 +833,196 @@ impl BlancoApp {
                 confirmation,
                 reply,
             } => {
-                // The dialog is easy to miss while Blanco sits behind the
-                // agent's window. The notification only brings Blanco forward:
-                // the write is answered in the dialog, where the whole
-                // statement is readable.
-                if !window.is_window_active() {
-                    cx.show_system_notification(gpui::SystemNotification {
-                        tag: MCP_CONFIRMATION_NOTIFICATION_TAG.into(),
-                        title: confirmation.title().into(),
-                        body: confirmation.target().into(),
-                        actions: Vec::new(),
-                    });
-                }
-                if self
-                    .mcp_confirmations
-                    .try_send((confirmation, reply))
-                    .is_err()
-                {
-                    error!("MCP confirmation queue is closed; the write was refused");
-                }
-                // Refresh the open dialog's count of waiting requests.
-                window.refresh();
+                let (title, body) = (confirmation.title(), confirmation.target());
+                self.queue_mcp_confirmation(
+                    QueuedConfirmation::Write(confirmation, reply),
+                    title,
+                    body,
+                    window,
+                    cx,
+                );
+            }
+            McpRequest::ConfirmConnection { consent, reply } => {
+                let (title, body) = (consent.title(), consent.connection_name.clone());
+                self.queue_mcp_confirmation(
+                    QueuedConfirmation::Connection(consent, reply),
+                    title,
+                    body,
+                    window,
+                    cx,
+                );
             }
         }
+    }
+
+    fn queue_mcp_confirmation(
+        &mut self,
+        queued: QueuedConfirmation,
+        title: String,
+        body: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The dialog is easy to miss while Blanco sits behind the agent's
+        // window. The notification only brings Blanco forward: the request is
+        // answered in the dialog, where the whole statement is readable.
+        if !window.is_window_active() {
+            cx.show_system_notification(gpui::SystemNotification {
+                tag: MCP_CONFIRMATION_NOTIFICATION_TAG.into(),
+                title: title.into(),
+                body: body.into(),
+                actions: Vec::new(),
+            });
+        }
+        if self.mcp_confirmations.try_send(queued).is_err() {
+            error!("MCP confirmation queue is closed; the request was refused");
+        }
+        // Refresh the open dialog's count of waiting requests.
+        window.refresh();
+    }
+
+    /// The dialog an agent waits on when it wants a connection its access key
+    /// does not reach. Closing it any way but a button denies.
+    fn show_mcp_connection_consent(
+        &mut self,
+        consent: ConnectionConsent,
+        reply: ConfirmReply<ConnectionAnswer>,
+        abandoned: Rc<Cell<bool>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let title = consent.title();
+        let reached = if consent.reached.is_empty() {
+            t!("shell.mcp_connection.reaches_nothing").into_owned()
+        } else {
+            t!(
+                "shell.mcp_connection.reaches",
+                connections = consent.reached.join(", ")
+            )
+            .into_owned()
+        };
+        let details = [
+            consent
+                .client
+                .clone()
+                .map(|client| t!("shell.mcp_connection.agent", agent = client).into_owned()),
+            consent.environment.map(|environment| {
+                t!(
+                    "shell.mcp_connection.environment",
+                    environment = environment.display_name()
+                )
+                .into_owned()
+            }),
+            Some(t!("shell.mcp_connection.tool", tool = consent.tool).into_owned()),
+            consent.read_only.then(|| {
+                t!(
+                    "shell.mcp_connection.stays_read_only",
+                    connection = consent.connection_name
+                )
+                .into_owned()
+            }),
+        ];
+        let sql_view = consent.sql.clone().map(|sql| {
+            cx.new(|cx| {
+                let mut view =
+                    SqlView::new(usize::MAX, consent.language, cx).show_copy_button(false);
+                view.append_text(&SqlViewMessage::SqlStatement(sql), cx);
+                view
+            })
+        });
+        let offer_session = consent.offer_session;
+        window.open_dialog(cx, move |dialog, window, cx| {
+            let abandoned = abandoned.get();
+            let answer = |answer: ConnectionAnswer| {
+                let reply = reply.clone();
+                move |_: &gpui::ClickEvent, _: &mut Window, _: &mut App| reply.answer(answer)
+            };
+            let reply_on_close = reply.clone();
+            let width = px(600.).min(window.viewport_size().width - px(48.));
+            dialog
+                .title(title.clone())
+                .w(width)
+                .overlay_closable(false)
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(SharedString::from(reached.clone())),
+                        )
+                        .children(
+                            details.iter().flatten().map(|line| {
+                                div().text_sm().child(SharedString::from(line.clone()))
+                            }),
+                        )
+                        .when_some(sql_view.clone(), |this, sql_view| {
+                            this.child(
+                                div()
+                                    .h(px(160.))
+                                    .min_h_0()
+                                    .overflow_hidden()
+                                    .rounded(cx.theme().radius)
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .child(sql_view),
+                            )
+                        })
+                        .when(abandoned, |this| {
+                            this.child(
+                                div()
+                                    .text_sm()
+                                    .text_color(cx.theme().danger)
+                                    .child(SharedString::from(t!("shell.mcp_write.abandoned"))),
+                            )
+                        }),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            DialogClose::new().child(
+                                Button::new("mcp-connection-deny")
+                                    .debug_selector(|| "mcp-connection-deny".to_string())
+                                    .label(t!("shell.mcp_connection.deny"))
+                                    .outline(),
+                            ),
+                        )
+                        .child(
+                            DialogAction::new().child(
+                                Button::new("mcp-connection-once")
+                                    .debug_selector(|| "mcp-connection-once".to_string())
+                                    .label(t!("shell.mcp_connection.once"))
+                                    .outline()
+                                    .disabled(abandoned)
+                                    .on_click(answer(ConnectionAnswer::Once)),
+                            ),
+                        )
+                        .when(offer_session, |footer| {
+                            footer.child(
+                                DialogAction::new().child(
+                                    Button::new("mcp-connection-session")
+                                        .debug_selector(|| "mcp-connection-session".to_string())
+                                        .label(t!("shell.mcp_connection.session"))
+                                        .outline()
+                                        .disabled(abandoned)
+                                        .on_click(answer(ConnectionAnswer::Session)),
+                                ),
+                            )
+                        })
+                        .child(
+                            DialogAction::new().child(
+                                Button::new("mcp-connection-always")
+                                    .debug_selector(|| "mcp-connection-always".to_string())
+                                    .primary()
+                                    .label(t!("shell.mcp_connection.always"))
+                                    .disabled(abandoned)
+                                    .on_click(answer(ConnectionAnswer::Always)),
+                            ),
+                        ),
+                )
+                .on_close(move |_, _, _| reply_on_close.answer(ConnectionAnswer::Deny))
+        });
     }
 
     /// Hand a finished run to the oldest `run_tab` caller waiting on that tab.
@@ -882,7 +1047,7 @@ impl BlancoApp {
     fn show_mcp_write_confirmation(
         &mut self,
         confirmation: WriteConfirmation,
-        reply: ConfirmReply,
+        reply: ConfirmReply<WriteAnswer>,
         waiting: channel::Receiver<QueuedConfirmation>,
         abandoned: Rc<Cell<bool>>,
         window: &mut Window,
@@ -2761,6 +2926,18 @@ impl BlancoApp {
         });
     }
 
+    fn on_open_connection_terminal(
+        &mut self,
+        action: &OpenConnectionTerminal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let connection = (action.connection_id, action.connection_name.clone());
+        self.terminal_panel.update(cx, |panel, cx| {
+            panel.open_terminal_for(Some(connection), window, cx)
+        });
+    }
+
     fn on_open_process_list(
         &mut self,
         action: &OpenProcessList,
@@ -3414,6 +3591,7 @@ impl Render for BlancoApp {
             .on_action(cx.listener(Self::on_open_schema_graph))
             .on_action(cx.listener(Self::on_new_table))
             .on_action(cx.listener(Self::on_open_process_list))
+            .on_action(cx.listener(Self::on_open_connection_terminal))
             .on_action(cx.listener(Self::on_new_dashboard))
             .on_action(cx.listener(Self::on_open_dashboard))
             .on_action(cx.listener(Self::on_add_to_dashboard))
@@ -3879,6 +4057,80 @@ fn build_menu() -> Vec<Menu> {
         },
     ]);
     menus
+}
+
+/// Show one queued MCP request with `show` and pass the user's answer to the
+/// waiting tool call. A caller that gave up while queued is skipped, and one
+/// that gives up while the dialog is open leaves it up, marked abandoned,
+/// until the user closes it. False once the window is gone.
+async fn ask_user<A: Refusal + 'static>(
+    weak_app: &gpui::WeakEntity<BlancoApp>,
+    cx: &mut gpui::AsyncWindowContext,
+    reply: channel::Sender<A>,
+    show: impl FnOnce(
+        &mut BlancoApp,
+        ConfirmReply<A>,
+        Rc<Cell<bool>>,
+        &mut Window,
+        &mut Context<BlancoApp>,
+    ),
+) -> bool {
+    if reply.is_closed() {
+        return true;
+    }
+    let (answer_sender, answer_receiver) = channel::bounded(1);
+    let abandoned = Rc::new(Cell::new(false));
+    if weak_app
+        .update_in(cx, |app, window, cx| {
+            show(
+                app,
+                ConfirmReply::new(answer_sender),
+                abandoned.clone(),
+                window,
+                cx,
+            );
+        })
+        .is_err()
+    {
+        return false;
+    }
+    let answer = smol::future::or(
+        async {
+            Some(
+                answer_receiver
+                    .recv()
+                    .await
+                    .unwrap_or_else(|_| A::refusal()),
+            )
+        },
+        async {
+            reply.closed().await;
+            None
+        },
+    )
+    .await;
+    match answer {
+        Some(answer) => {
+            if reply.try_send(answer).is_err() {
+                tracing::warn!("An MCP confirmation arrived after the tool call gave up");
+            }
+            true
+        }
+        None => {
+            // Closing it from here could pop a dialog the user opened on
+            // top, so it stays up with its buttons disabled until they
+            // dismiss it.
+            abandoned.set(true);
+            if weak_app
+                .update_in(cx, |_, window, _| window.refresh())
+                .is_err()
+            {
+                return false;
+            }
+            answer_receiver.recv().await.ok();
+            true
+        }
+    }
 }
 
 #[cfg(test)]

@@ -89,6 +89,40 @@ shell:
     edits_other:
       en: "The edits in the results of %{count} tabs are not committed and are lost when Blanco quits: %{names}."
       sv: "Ändringarna i resultaten i %{count} flikar är inte sparade till databasen och går förlorade när Blanco avslutas: %{names}."
+  mcp_connection:
+    title:
+      en: "%{agent} wants to use %{connection}"
+      sv: "%{agent} vill använda %{connection}"
+    reaches:
+      en: "Its access key reaches %{connections}. Nothing has run yet."
+      sv: "Dess åtkomstnyckel når %{connections}. Inget har körts än."
+    reaches_nothing:
+      en: "Its access key reaches no connections yet. Nothing has run yet."
+      sv: "Dess åtkomstnyckel når inga anslutningar än. Inget har körts än."
+    agent:
+      en: "Agent: %{agent}"
+      sv: "Agent: %{agent}"
+    environment:
+      en: "Environment: %{environment}"
+      sv: "Miljö: %{environment}"
+    tool:
+      en: "Tool: %{tool}"
+      sv: "Verktyg: %{tool}"
+    stays_read_only:
+      en: "The key stays read only on %{connection} too."
+      sv: "Nyckeln förblir skrivskyddad även på %{connection}."
+    deny:
+      en: "Deny"
+      sv: "Neka"
+    once:
+      en: "Allow once"
+      sv: "Tillåt en gång"
+    session:
+      en: "Allow for this session"
+      sv: "Tillåt under sessionen"
+    always:
+      en: "Always allow"
+      sv: "Tillåt alltid"
   mcp_write:
     title_environment:
       en: "An agent wants to write to %{environment}"

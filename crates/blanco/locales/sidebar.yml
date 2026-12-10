@@ -169,6 +169,9 @@ sidebar:
     disconnect:
       en: "Disconnect"
       sv: "Koppla från"
+    open_terminal:
+      en: "Open Terminal for %{connection}"
+      sv: "Öppna terminal för %{connection}"
     process_list:
       en: "Process List"
       sv: "Processlista"

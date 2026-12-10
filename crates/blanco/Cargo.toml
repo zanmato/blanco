@@ -38,6 +38,7 @@ database = { path = "../database" }
 
 # Additional dependencies
 smol = { workspace = true }
+sha2 = "0.10"
 # The same version gpui-component uses, so `rust_i18n::extend!` can give it
 # Blanco's translations and one `set_locale` switches both.
 rust-i18n = "4.2"

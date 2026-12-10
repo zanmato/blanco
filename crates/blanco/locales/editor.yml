@@ -91,6 +91,12 @@ editor:
     en: "Toggle SQL Log"
     sv: "Visa eller dölj SQL-logg"
   terminal:
+    scope:
+      en: "Agents in this terminal reach only %{connection}."
+      sv: "Agenter i den här terminalen når bara %{connection}."
+    scope_read_only:
+      en: "Agents in this terminal reach only %{connection}, read only."
+      sv: "Agenter i den här terminalen når bara %{connection}, skrivskyddat."
     title:
       en: "Terminal %{number}"
       sv: "Terminal %{number}"

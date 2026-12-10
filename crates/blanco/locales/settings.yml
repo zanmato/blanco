@@ -283,20 +283,14 @@ settings:
       en: "Enable MCP server"
       sv: "Aktivera MCP-servern"
     enable_description:
-      en: "Expose the open tabs, saved connections, SQL execution and schema browsing to external agents (Claude Code, OpenCode, ...) over a local MCP endpoint on 127.0.0.1. Requests must carry the server's bearer token, which stays the same across restarts until you regenerate it."
-      sv: "Ge externa agenter (Claude Code, OpenCode med flera) tillgång till öppna flikar, sparade anslutningar, körning av SQL och schemabläddring via en lokal MCP-ändpunkt på 127.0.0.1. Förfrågningar måste ha serverns bearer-token, som är densamma mellan omstarter tills du skapar en ny."
+      en: "Expose the open tabs, saved connections, SQL execution and schema browsing to agents (Claude Code, OpenCode, Codex and others) over a local MCP endpoint on 127.0.0.1. Every request carries an access key, which decides what the agent reaches."
+      sv: "Ge agenter (Claude Code, OpenCode, Codex med flera) tillgång till öppna flikar, sparade anslutningar, körning av SQL och schemabläddring via en lokal MCP-ändpunkt på 127.0.0.1. Varje förfrågan har en åtkomstnyckel, som avgör vad agenten når."
     port:
       en: "Port"
       sv: "Port"
     port_description:
       en: "Loopback port the server listens on. Changing it restarts a running server."
       sv: "Porten på loopback som servern lyssnar på. En ändring startar om en körande server."
-    allow_writes:
-      en: "Allow writes without confirmation"
-      sv: "Tillåt skrivningar utan bekräftelse"
-    allow_writes_description:
-      en: "Run INSERT, UPDATE, DELETE and DDL sent by an agent without asking. Writes on PROD connections and DROP/TRUNCATE always ask, and reads never do."
-      sv: "Kör INSERT, UPDATE, DELETE och DDL från en agent utan att fråga. Skrivningar på PROD-anslutningar och DROP/TRUNCATE frågar alltid, läsningar aldrig."
     status:
       en: "Status"
       sv: "Status"
@@ -310,26 +304,11 @@ settings:
       en: "Error: %{message}"
       sv: "Fel: %{message}"
     workspace:
-      en: "Agent workspace: %{path} (terminals open there; start claude, opencode or codex and .mcp.json / opencode.json point them at this server)"
-      sv: "Agentens arbetsyta: %{path} (terminaler öppnas där. Starta claude, opencode eller codex så pekar .mcp.json och opencode.json dem mot den här servern)"
+      en: "Agent workspace: %{path}. Terminals open there, and claude, opencode or codex started in one find this server with the terminal's key."
+      sv: "Agentens arbetsyta: %{path}. Terminaler öppnas där, och claude, opencode eller codex som startas i en hittar den här servern med terminalens nyckel."
     copy_url:
       en: "Copy URL"
       sv: "Kopiera URL"
-    copy_token:
-      en: "Copy token"
-      sv: "Kopiera token"
-    regenerate_token:
-      en: "Regenerate token"
-      sv: "Skapa ny token"
-    regenerate_token_title:
-      en: "Regenerate the MCP token?"
-      sv: "Skapa en ny MCP-token?"
-    regenerate_token_body:
-      en: "Agents set up with the current token stop working until they get the new one. The agent workspace is updated automatically, but agents added with `claude mcp add` or configured by hand must be set up again."
-      sv: "Agenter som använder den nuvarande token slutar fungera tills de får den nya. Agentens arbetsyta uppdateras automatiskt, men agenter som lagts till med `claude mcp add` eller konfigurerats för hand måste konfigureras om."
-    regenerate_token_cancel:
-      en: "Cancel"
-      sv: "Avbryt"
     copy_claude_command:
       en: "Copy `claude mcp add` command"
       sv: "Kopiera kommandot `claude mcp add`"
@@ -345,6 +324,183 @@ settings:
     footer_error:
       en: "MCP server failed"
       sv: "MCP-servern har slutat fungera"
+    connected_now:
+      en: "Connected now"
+      sv: "Anslutna nu"
+    no_sessions:
+      en: "No agent is connected."
+      sv: "Ingen agent är ansluten."
+    access_keys:
+      en: "Access keys"
+      sv: "Åtkomstnycklar"
+    access_keys_description:
+      en: "Each agent signs in with a key, which reaches only what you give it. The terminal key is built in and reaches every connection unless you narrow it."
+      sv: "Varje agent loggar in med en nyckel, som bara når det du ger den. Terminalnyckeln är inbyggd och når alla anslutningar om du inte begränsar den."
+    keys_summary_one:
+      en: "The terminal key and 1 other. Agents outside Blanco need a key of their own."
+      sv: "Terminalnyckeln och 1 till. Agenter utanför Blanco behöver en egen nyckel."
+    keys_summary_other:
+      en: "The terminal key and %{count} others. Agents outside Blanco need a key of their own."
+      sv: "Terminalnyckeln och %{count} till. Agenter utanför Blanco behöver en egen nyckel."
+    new_key:
+      en: "New key"
+      sv: "Ny nyckel"
+    manage_keys:
+      en: "Manage keys"
+      sv: "Hantera nycklar"
+    sessions:
+      en: "Sessions"
+      sv: "Sessioner"
+    sessions_description:
+      en: "Agents connected now. A connection allowed for one session ends with it."
+      sv: "Agenter som är anslutna nu. En anslutning som tillåts för en session upphör med den."
+    session_label:
+      en: "%{client}, %{key}"
+      sv: "%{client}, %{key}"
+    session_started:
+      en: "Started %{time}"
+      sv: "Startade %{time}"
+    session_extra:
+      en: "Also allowed %{count} connection(s) for this session"
+      sv: "Har även fått %{count} anslutning(ar) för sessionen"
+    end_session:
+      en: "End"
+      sv: "Avsluta"
+    terminal_key:
+      en: "Terminal"
+      sv: "Terminal"
+    terminal_key_description:
+      en: "Blanco's own terminals. Each gets its own copy, never stored on disk."
+      sv: "Blancos egna terminaler. Var och en får en egen kopia som aldrig sparas på disk."
+    terminal_key_explanation:
+      en: "Agents started in Blanco's terminals use this key. Each terminal gets its own copy when it opens, and it stops working when the terminal closes. Changes apply to open terminals too."
+      sv: "Agenter som startas i Blancos terminaler använder den här nyckeln. Varje terminal får en egen kopia när den öppnas, och den slutar fungera när terminalen stängs. Ändringar gäller även öppna terminaler."
+    earlier_key:
+      en: "Earlier token"
+      sv: "Tidigare token"
+    built_in:
+      en: "Built in"
+      sv: "Inbyggd"
+    revoked:
+      en: "Revoked"
+      sv: "Återkallad"
+    never_used:
+      en: "never"
+      sv: "aldrig"
+    last_used:
+      en: "Last used %{time}"
+      sv: "Senast använd %{time}"
+    edit:
+      en: "Edit"
+      sv: "Redigera"
+    revoke:
+      en: "Revoke"
+      sv: "Återkalla"
+    delete:
+      en: "Delete"
+      sv: "Ta bort"
+    revoke_title:
+      en: "Revoke this key?"
+      sv: "Återkalla nyckeln?"
+    revoke_body:
+      en: "Agents using it stop working at once, and their sessions end. A revoked key cannot be used again."
+      sv: "Agenter som använder den slutar fungera direkt, och deras sessioner avslutas. En återkallad nyckel kan inte användas igen."
+    key_change_failed:
+      en: "The access key could not be changed: %{error}"
+      sv: "Åtkomstnyckeln kunde inte ändras: %{error}"
+    writes_read_only:
+      en: "Read only"
+      sv: "Skrivskyddad"
+    writes_ask:
+      en: "Ask first"
+      sv: "Fråga först"
+    writes_allowed:
+      en: "Allowed"
+      sv: "Tillåtna"
+    tabs_all:
+      en: "All tabs"
+      sv: "Alla flikar"
+    tabs_own:
+      en: "Tabs on its connections"
+      sv: "Flikar på dess anslutningar"
+    tabs_none:
+      en: "No tabs"
+      sv: "Inga flikar"
+    all_connections:
+      en: "All connections"
+      sv: "Alla anslutningar"
+    connections_one:
+      en: "1 connection"
+      sv: "1 anslutning"
+    connections_other:
+      en: "%{count} connections"
+      sv: "%{count} anslutningar"
+    new_key_title:
+      en: "New access key"
+      sv: "Ny åtkomstnyckel"
+    edit_key_title:
+      en: "Edit %{name}"
+      sv: "Redigera %{name}"
+    create_key:
+      en: "Create key"
+      sv: "Skapa nyckel"
+    save_key:
+      en: "Save"
+      sv: "Spara"
+    key_name:
+      en: "Name"
+      sv: "Namn"
+    key_name_placeholder:
+      en: "Which agent or machine uses it"
+      sv: "Vilken agent eller dator som använder den"
+    unnamed_key:
+      en: "Agent key"
+      sv: "Agentnyckel"
+    connections:
+      en: "Connections"
+      sv: "Anslutningar"
+    all_connections_including_new:
+      en: "All connections, including ones added later"
+      sv: "Alla anslutningar, även de som läggs till senare"
+    selected_connections:
+      en: "Only the connections below"
+      sv: "Bara anslutningarna nedan"
+    no_connections:
+      en: "There are no saved connections."
+      sv: "Det finns inga sparade anslutningar."
+    ask_for_more:
+      en: "Ask me when an agent wants another connection"
+      sv: "Fråga mig när en agent vill använda en annan anslutning"
+    writes:
+      en: "Writes"
+      sv: "Skrivningar"
+    writes_description:
+      en: "Production connections, and DROP or TRUNCATE anywhere, always ask."
+      sv: "Produktionsanslutningar, och DROP eller TRUNCATE var som helst, frågar alltid."
+    tabs:
+      en: "Tabs"
+      sv: "Flikar"
+    key_created_title:
+      en: "Key created for %{name}"
+      sv: "Nyckel skapad för %{name}"
+    key_created_body:
+      en: "Copy it now. Blanco keeps only a fingerprint of it and cannot show it again."
+      sv: "Kopiera den nu. Blanco sparar bara ett fingeravtryck av den och kan inte visa den igen."
+    copy_key:
+      en: "Copy key"
+      sv: "Kopiera nyckel"
+    copy_codex_config:
+      en: "Copy Codex config"
+      sv: "Kopiera Codex-konfiguration"
+    copy_opencode_config:
+      en: "Copy OpenCode config"
+      sv: "Kopiera OpenCode-konfiguration"
+    terminals_need_no_key:
+      en: "Agents in Blanco's own terminals need no key: they get the terminal key by themselves."
+      sv: "Agenter i Blancos egna terminaler behöver ingen nyckel: de får terminalnyckeln av sig själva."
+    done:
+      en: "Done"
+      sv: "Klar"
     more_settings:
       en: "More settings"
       sv: "Fler inställningar"

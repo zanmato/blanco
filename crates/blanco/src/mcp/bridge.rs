@@ -192,6 +192,66 @@ pub(crate) enum WriteAnswer {
     RunAndRemember,
 }
 
+/// An agent asks for a connection its access key does not reach.
+#[derive(Debug, Clone)]
+pub(crate) struct ConnectionConsent {
+    /// The key's name, or the terminal's when it is a terminal's.
+    pub key_name: String,
+    /// The agent's name and version as it introduced itself.
+    pub client: Option<String>,
+    pub connection_name: String,
+    pub environment: Option<EnvironmentType>,
+    /// The connections the key reaches, by name.
+    pub reached: Vec<String>,
+    pub tool: &'static str,
+    /// The statement waiting to run, for tools that run one.
+    pub sql: Option<String>,
+    pub language: &'static str,
+    /// Whether allowing it for the session is offered: only a client that
+    /// keeps a session can be told apart from the next one.
+    pub offer_session: bool,
+    /// Whether the key is read only, so the user knows it stays so.
+    pub read_only: bool,
+}
+
+impl ConnectionConsent {
+    pub(crate) fn title(&self) -> String {
+        t!(
+            "shell.mcp_connection.title",
+            agent = self.key_name,
+            connection = self.connection_name
+        )
+        .into_owned()
+    }
+}
+
+/// The user's answer to a connection request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConnectionAnswer {
+    Deny,
+    Once,
+    Session,
+    /// Add the connection to the key.
+    Always,
+}
+
+/// What a dialog's reply counts as when the dialog goes away unanswered.
+pub(crate) trait Refusal {
+    fn refusal() -> Self;
+}
+
+impl Refusal for WriteAnswer {
+    fn refusal() -> Self {
+        Self::Refuse
+    }
+}
+
+impl Refusal for ConnectionAnswer {
+    fn refusal() -> Self {
+        Self::Deny
+    }
+}
+
 pub(crate) enum McpRequest {
     ListTabs {
         terminal: Option<Uuid>,
@@ -242,6 +302,12 @@ pub(crate) enum McpRequest {
         confirmation: WriteConfirmation,
         reply: smol::channel::Sender<WriteAnswer>,
     },
+    /// Ask the user whether an agent may use a connection its key does not
+    /// reach.
+    ConfirmConnection {
+        consent: ConnectionConsent,
+        reply: smol::channel::Sender<ConnectionAnswer>,
+    },
 }
 
 impl McpRequest {
@@ -255,7 +321,9 @@ impl McpRequest {
             | Self::TabConnection { tab, .. }
             | Self::PrepareRunTab { tab, .. } => tab.terminal,
             Self::ListTabs { terminal, .. } | Self::CreateQueryTab { terminal, .. } => *terminal,
-            Self::RunTab { .. } | Self::ConfirmWrite { .. } => None,
+            Self::RunTab { .. } | Self::ConfirmWrite { .. } | Self::ConfirmConnection { .. } => {
+                None
+            }
         }
     }
 
@@ -269,7 +337,10 @@ impl McpRequest {
             | Self::TabConnection { tab, .. }
             | Self::PrepareRunTab { tab, .. } => tab.id,
             Self::RunTab { run, .. } => Some(run.tab_id),
-            Self::ListTabs { .. } | Self::CreateQueryTab { .. } | Self::ConfirmWrite { .. } => None,
+            Self::ListTabs { .. }
+            | Self::CreateQueryTab { .. }
+            | Self::ConfirmWrite { .. }
+            | Self::ConfirmConnection { .. } => None,
         }
     }
 }
@@ -322,6 +393,22 @@ impl McpBridgeClient {
             .await
             .map_err(|_| "Blanco's window closed before answering".to_string())
     }
+
+    /// Ask the user whether an agent may use a connection, and wait.
+    pub(crate) async fn confirm_connection(
+        &self,
+        consent: ConnectionConsent,
+    ) -> Result<ConnectionAnswer, String> {
+        let (reply, receiver) = smol::channel::bounded(1);
+        self.sender
+            .send(McpRequest::ConfirmConnection { consent, reply })
+            .await
+            .map_err(|_| "Blanco's window is not running".to_string())?;
+        receiver
+            .recv()
+            .await
+            .map_err(|_| "Blanco's window closed before answering".to_string())
+    }
 }
 
 /// Deliver a reply, noting when nobody is listening any more (the tool call
@@ -333,31 +420,36 @@ pub(crate) fn send_reply<T>(reply: &Reply<T>, result: Result<T, String>) {
     }
 }
 
-/// The confirm dialog's answer, shared by its buttons and its close path.
+/// A confirm dialog's answer, shared by its buttons and its close path.
 /// Whichever fires first wins, and dropping the last handle without an answer
 /// (the dialog was dismissed some other way) counts as a refusal, so the
 /// waiting tool call always gets an answer.
-#[derive(Clone)]
-pub(crate) struct ConfirmReply(Rc<RefCell<Option<smol::channel::Sender<WriteAnswer>>>>);
+pub(crate) struct ConfirmReply<A: Refusal>(Rc<RefCell<Option<smol::channel::Sender<A>>>>);
 
-impl ConfirmReply {
-    pub(crate) fn new(sender: smol::channel::Sender<WriteAnswer>) -> Self {
+impl<A: Refusal> Clone for ConfirmReply<A> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<A: Refusal> ConfirmReply<A> {
+    pub(crate) fn new(sender: smol::channel::Sender<A>) -> Self {
         Self(Rc::new(RefCell::new(Some(sender))))
     }
 
-    pub(crate) fn answer(&self, answer: WriteAnswer) {
+    pub(crate) fn answer(&self, answer: A) {
         if let Some(sender) = self.0.borrow_mut().take()
             && sender.try_send(answer).is_err()
         {
-            tracing::warn!("MCP write confirmation arrived after the tool call gave up");
+            tracing::warn!("An MCP confirmation arrived after the tool call gave up");
         }
     }
 }
 
-impl Drop for ConfirmReply {
+impl<A: Refusal> Drop for ConfirmReply<A> {
     fn drop(&mut self) {
         if Rc::strong_count(&self.0) == 1 {
-            self.answer(WriteAnswer::Refuse);
+            self.answer(A::refusal());
         }
     }
 }

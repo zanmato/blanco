@@ -3,12 +3,12 @@
 //! window go through [`McpBridgeClient`]; the schema and SQL tools talk to the
 //! database service directly.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::Context as _;
-use app_database::AppDatabase;
+use app_database::{AccessKeyTabs, AccessKeyWrites, AppDatabase, ConnectionData};
 use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::Next;
@@ -28,8 +28,10 @@ use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use super::access::{AccessRegistry, Caller, Grant};
 use super::bridge::{
-    McpBridgeClient, McpRequest, TabEdit, TabSelector, WriteAnswer, WriteConfirmation,
+    ConnectionAnswer, ConnectionConsent, McpBridgeClient, McpRequest, TabEdit, TabSelector,
+    WriteAnswer, WriteConfirmation,
 };
 use super::tools::{
     ConnectionWrites, DEFAULT_MAX_ROWS, MAX_ROWS_LIMIT, SessionGrants, WritePolicy,
@@ -45,7 +47,9 @@ const CONFIRM_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long `run_tab` waits for a query the user can watch and abort.
 const RUN_TAB_TIMEOUT: Duration = Duration::from_secs(600);
 
-const INSTRUCTIONS: &str = "Blanco is a desktop SQL editor. Tabs are the user's open editors: query tabs hold \
+const INSTRUCTIONS: &str = "Blanco is a desktop SQL editor. Your access key decides which connections \
+and tabs you reach and how writes are handled: `list_connections` lists only what it reaches, \
+and a connection marked `\"access\": \"ask\"` makes Blanco ask the user before you may use it. Tabs are the user's open editors: query tabs hold \
 SQL (or Redis commands) and script tabs hold JavaScript. `list_tabs` shows them; `read_tab` and \
 `write_tab` edit their text; `run_tab` runs a query tab like its Run button so the user sees the \
 results in the app. `list_connections` lists the saved database connections; `run_sql`, \
@@ -63,13 +67,40 @@ pub(crate) struct BlancoMcpServer {
     bridge: McpBridgeClient,
     db_service: Arc<DatabaseService>,
     app_database: AppDatabase,
-    allow_writes: Arc<AtomicBool>,
+    /// The access keys, terminal keys and sessions every request is checked
+    /// against.
+    access: Arc<AccessRegistry>,
     /// The query timeout setting in seconds, 0 for none, read by every run.
     query_timeout_seconds: Arc<AtomicU32>,
     /// Fresh for every handler rmcp builds, which is one per MCP session; see
     /// `for_new_session`.
     session_grants: Arc<SessionGrants>,
+    session: Arc<SessionSlot>,
     tool_router: ToolRouter<Self>,
+}
+
+/// The MCP session a handler serves, learned from its first request, and
+/// taken off the list when rmcp drops the handler with the session.
+struct SessionSlot {
+    id: OnceLock<String>,
+    access: Arc<AccessRegistry>,
+}
+
+impl SessionSlot {
+    fn new(access: Arc<AccessRegistry>) -> Self {
+        Self {
+            id: OnceLock::new(),
+            access,
+        }
+    }
+}
+
+impl Drop for SessionSlot {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.get() {
+            self.access.remove_session(id);
+        }
+    }
 }
 
 /// A connection request resolved against the saved configuration.
@@ -239,14 +270,15 @@ impl BlancoMcpServer {
         bridge: McpBridgeClient,
         db_service: Arc<DatabaseService>,
         app_database: AppDatabase,
-        allow_writes: Arc<AtomicBool>,
+        access: Arc<AccessRegistry>,
         query_timeout_seconds: Arc<AtomicU32>,
     ) -> Self {
         Self {
             bridge,
             db_service,
             app_database,
-            allow_writes,
+            session: Arc::new(SessionSlot::new(access.clone())),
+            access,
             query_timeout_seconds,
             session_grants: Arc::default(),
             tool_router: Self::tool_router(),
@@ -287,7 +319,162 @@ impl BlancoMcpServer {
     fn for_new_session(&self) -> Self {
         Self {
             session_grants: Arc::default(),
+            session: Arc::new(SessionSlot::new(self.access.clone())),
             ..self.clone()
+        }
+    }
+
+    /// What the request's key allows now. Lists the session the first time
+    /// it is seen.
+    fn grant(&self, request: &RequestContext<RoleServer>) -> Result<Grant, String> {
+        let caller = request
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|parts| parts.extensions.get::<Caller>())
+            .copied()
+            .ok_or_else(|| "The request carried no access key.".to_string())?;
+        let grant = self.access.grant(&caller).ok_or_else(|| {
+            "This access key no longer works: it was revoked in Blanco, or its terminal closed."
+                .to_string()
+        })?;
+        if let Some(session) = session_id(request) {
+            let session = self.session.id.get_or_init(|| session).clone();
+            self.access.record_session(
+                &session,
+                &caller,
+                client_name(request).unwrap_or_default(),
+                chrono::Utc::now().timestamp(),
+            );
+        }
+        Ok(grant)
+    }
+
+    /// Whether the connection is the key's or was allowed for this session.
+    fn reaches(&self, grant: &Grant, connection_id: i64) -> bool {
+        grant.reaches(connection_id)
+            || self
+                .session
+                .id
+                .get()
+                .is_some_and(|session| self.access.session_reaches(session, connection_id))
+    }
+
+    /// Make sure the caller may use a connection, asking the user when the
+    /// key lets an agent ask for more.
+    async fn ensure_reach(
+        &self,
+        grant: &Grant,
+        connection_id: i64,
+        tool: &'static str,
+        sql: Option<&str>,
+        request: &RequestContext<RoleServer>,
+    ) -> Result<(), String> {
+        if self.reaches(grant, connection_id) {
+            return Ok(());
+        }
+        let connections = self
+            .app_database
+            .load_connections()
+            .await
+            .map_err(|error| format!("Failed to read connections: {error}"))?;
+        let Some(connection) = connections
+            .iter()
+            .find(|connection| connection.id == Some(connection_id))
+        else {
+            return Err(format!(
+                "No connection with id {connection_id}. Use list_connections to find one."
+            ));
+        };
+        if !grant.ask_for_more {
+            return Err(format!(
+                "Your access key does not reach the connection \"{}\". The user can add it to the key in Blanco (Settings, MCP server).",
+                connection.name
+            ));
+        }
+        let consent = ConnectionConsent {
+            key_name: grant.key_name.clone(),
+            client: client_name(request),
+            connection_name: connection.name.clone(),
+            environment: Some(connection.environment_type),
+            reached: connections
+                .iter()
+                .filter(|other| other.id.is_some_and(|id| self.reaches(grant, id)))
+                .map(|other| other.name.clone())
+                .collect(),
+            tool,
+            sql: sql.map(str::to_string),
+            language: crate::sql::highlight_language(connection.db_type),
+            offer_session: self.session.id.get().is_some(),
+            read_only: grant.writes == AccessKeyWrites::ReadOnly,
+        };
+        let answer = tokio::select! {
+            answer = tokio::time::timeout(CONFIRM_TIMEOUT, self.bridge.confirm_connection(consent)) => {
+                answer.map_err(|_| {
+                    "The user did not answer in time whether you may use this connection.".to_string()
+                })??
+            }
+            () = request.ct.cancelled() => {
+                return Err("The request was cancelled before the user answered.".to_string());
+            }
+        };
+        match answer {
+            ConnectionAnswer::Deny => Err(format!(
+                "The user did not allow you to use the connection \"{}\".",
+                connection.name
+            )),
+            ConnectionAnswer::Once => Ok(()),
+            ConnectionAnswer::Session => {
+                if let Some(session) = self.session.id.get() {
+                    self.access.allow_for_session(session, connection_id);
+                }
+                Ok(())
+            }
+            ConnectionAnswer::Always => self.add_to_key(grant.key_id, connection_id).await,
+        }
+    }
+
+    async fn add_to_key(&self, key_id: i64, connection_id: i64) -> Result<(), String> {
+        let Some(mut key) = self.access.keys().into_iter().find(|key| key.id == key_id) else {
+            return Err("The access key was deleted meanwhile.".to_string());
+        };
+        if !key.connection_ids.contains(&connection_id) {
+            key.connection_ids.push(connection_id);
+        }
+        self.app_database
+            .save_mcp_access_key(&key)
+            .await
+            .map_err(|error| format!("Failed to save the access key: {error}"))?;
+        let keys = self
+            .app_database
+            .load_mcp_access_keys()
+            .await
+            .map_err(|error| format!("Failed to read the access keys: {error}"))?;
+        self.access.set_keys(keys);
+        Ok(())
+    }
+
+    /// Make sure the caller may see or use a tab, by the key's tab setting.
+    async fn ensure_tab(
+        &self,
+        grant: &Grant,
+        tab: TabSelector,
+        tool: &'static str,
+        request: &RequestContext<RoleServer>,
+    ) -> Result<(), String> {
+        match grant.tabs {
+            AccessKeyTabs::All => Ok(()),
+            AccessKeyTabs::None => Err(NO_TABS.to_string()),
+            AccessKeyTabs::OwnConnections => {
+                let connection = self
+                    .bridge_request(
+                        |reply| McpRequest::TabConnection { tab, reply },
+                        TAB_REQUEST_TIMEOUT,
+                    )
+                    .await
+                    .map_err(|_| NO_CONNECTION_TAB.to_string())?;
+                self.ensure_reach(grant, connection.connection_id, tool, None, request)
+                    .await
+            }
         }
     }
 
@@ -296,29 +483,37 @@ impl BlancoMcpServer {
     /// it does next would land on another connection.
     fn named_tab(
         mut tab: TabSelector,
+        grant: &Grant,
         request: &RequestContext<RoleServer>,
     ) -> Result<TabSelector, String> {
         if tab.is_empty() {
             return Err(NAME_A_TAB.to_string());
         }
-        tab.terminal = agent_terminal(request);
+        tab.terminal = agent_terminal(grant, request);
         Ok(tab)
     }
 
     /// Pick the connection a tool works against: an explicit id, else the
     /// connection of the given tab. When no database was passed,
     /// the tab's database fills in as long as the tab is on that connection.
+    #[allow(clippy::too_many_arguments)]
     async fn resolve_connection(
         &self,
+        grant: &Grant,
         connection_id: Option<i64>,
         mut database: Option<String>,
         tab: Option<TabSelector>,
+        tool: &'static str,
+        sql: Option<&str>,
         request: &RequestContext<RoleServer>,
     ) -> Result<ResolvedConnection, String> {
         let tab = tab
             .filter(|tab| !tab.is_empty())
-            .map(|tab| Self::named_tab(tab, request))
+            .map(|tab| Self::named_tab(tab, grant, request))
             .transpose()?;
+        if tab.is_some() && grant.tabs == AccessKeyTabs::None {
+            return Err(NO_TABS.to_string());
+        }
         let tab_connection = match tab {
             Some(tab) => Some(
                 self.bridge_request(
@@ -332,6 +527,8 @@ impl BlancoMcpServer {
         let connection_id = connection_id
             .or_else(|| tab_connection.as_ref().map(|tab| tab.connection_id))
             .ok_or_else(|| NAME_A_TAB_OR_CONNECTION.to_string())?;
+        self.ensure_reach(grant, connection_id, tool, sql, request)
+            .await?;
         // On a multi database server the connection's configured database is
         // rarely the one the tab was opened on.
         if database.is_none() {
@@ -378,6 +575,7 @@ impl BlancoMcpServer {
     /// means the statement may run.
     async fn authorize(
         &self,
+        grant: &Grant,
         connection: &ResolvedConnection,
         sql: &str,
         request: &RequestContext<RoleServer>,
@@ -385,6 +583,12 @@ impl BlancoMcpServer {
         let access = blanco_core::write_guard::classify(connection.config.db_type, sql);
         if access == StatementAccess::Read {
             return Ok(());
+        }
+        if grant.writes == AccessKeyWrites::ReadOnly {
+            return Err(
+                "Your access key is read only, so the statement was not run. The user can change that in Blanco (Settings, MCP server)."
+                    .to_string(),
+            );
         }
         if connection.config.read_only {
             return Err(format!(
@@ -404,7 +608,7 @@ impl BlancoMcpServer {
             access,
             destructive,
             is_prod,
-            self.allow_writes.load(Ordering::Relaxed) || remembered,
+            grant.writes == AccessKeyWrites::Allowed || remembered,
         );
         if policy == WritePolicy::Run {
             return Ok(());
@@ -468,12 +672,65 @@ the user is in, list_tabs lists all of them.";
 const NAME_A_TAB_OR_CONNECTION: &str = "Pass tab or connection_id. read_tab without arguments \
 tells which tab the user is in, list_tabs and list_connections list all of them.";
 
-/// The terminal the calling agent runs in, if any. Outside a terminal the
-/// variable is unset and the header arrives empty or not at all.
-fn agent_terminal(request: &RequestContext<RoleServer>) -> Option<Uuid> {
+const NO_TABS: &str = "Your access key does not reach the user's tabs. Work on connections \
+directly with run_sql and the schema tools.";
+
+const NO_CONNECTION_TAB: &str = "Your access key reaches only tabs on its connections, and this \
+tab is not on one.";
+
+/// The terminal the calling agent runs in, if any: the one its key was given
+/// to, else the one the header names. Outside a terminal the variable behind
+/// the header is unset and it arrives empty or not at all.
+fn agent_terminal(grant: &Grant, request: &RequestContext<RoleServer>) -> Option<Uuid> {
+    if grant.terminal.is_some() {
+        return grant.terminal;
+    }
     let parts = request.extensions.get::<axum::http::request::Parts>()?;
     let value = parts.headers.get(AGENT_TERMINAL_HEADER)?;
     Uuid::try_parse_ascii(value.as_bytes().trim_ascii()).ok()
+}
+
+fn session_id(request: &RequestContext<RoleServer>) -> Option<String> {
+    let parts = request.extensions.get::<axum::http::request::Parts>()?;
+    let value = parts.headers.get(HEADER_SESSION_ID)?.to_str().ok()?;
+    Some(value.to_string())
+}
+
+/// The agent's name and version from its `initialize` request.
+fn client_name(request: &RequestContext<RoleServer>) -> Option<String> {
+    let info = request.peer.peer_info()?;
+    let client = &info.client_info;
+    Some(if client.version.is_empty() {
+        client.name.clone()
+    } else {
+        format!("{} {}", client.name, client.version)
+    })
+}
+
+/// The JSON `list_connections` gives for one connection.
+fn connection_entry(
+    connection: &ConnectionData,
+    access: &'static str,
+    writes: AccessKeyWrites,
+    connected: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "id": connection.id,
+        "name": connection.name,
+        "db_type": connection.db_type.as_str(),
+        "database": connection.database_name,
+        "host": connection.host,
+        "environment": connection.environment_type.display_name(),
+        "read_only": connection.read_only,
+        "writes": ConnectionWrites::new(
+            connection.read_only || writes == AccessKeyWrites::ReadOnly,
+            connection.environment_type.confirms_writes(),
+            writes == AccessKeyWrites::Allowed,
+        )
+        .as_str(),
+        "access": access,
+        "connected": connected,
+    })
 }
 
 /// rmcp builds one handler per session, but a client on the stateless protocol
@@ -490,41 +747,43 @@ fn is_session_request(request: &RequestContext<RoleServer>) -> bool {
 impl BlancoMcpServer {
     #[tool(
         name = "list_connections",
-        description = "List the database connections saved in Blanco: id, name, type, database, environment tag, whether Blanco is currently connected, and `writes`, how statements that modify data are handled by run_sql and run_tab: \"refused\" (the connection is read-only), \"confirm\" (every write waits for the user to accept a dialog) or \"run\" (writes run without asking, except DROP and TRUNCATE)."
+        description = "List the database connections saved in Blanco that your access key reaches: id, name, type, database, environment tag, whether Blanco is currently connected, `access`, \"granted\" or \"ask\" (using it makes Blanco ask the user first), and `writes`, how statements that modify data are handled by run_sql and run_tab: \"refused\" (the connection is read-only), \"confirm\" (every write waits for the user to accept a dialog) or \"run\" (writes run without asking, except DROP and TRUNCATE)."
     )]
-    async fn list_connections(&self) -> Result<CallToolResult, ErrorData> {
+    async fn list_connections(
+        &self,
+        request: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let grant = match self.grant(&request) {
+            Ok(grant) => grant,
+            Err(error) => return tool_error(error),
+        };
         let connections = match self.app_database.load_connections().await {
             Ok(connections) => connections,
             Err(error) => return tool_error(format!("Failed to read connections: {error}")),
         };
-        let allow_writes = self.allow_writes.load(Ordering::Relaxed);
         let statuses = self
             .db_service
             .get_active_connection_statuses()
             .await
             .unwrap_or_default();
         let entries: Vec<serde_json::Value> = connections
-            .into_iter()
-            .map(|connection| {
-                let connected = connection
-                    .id
-                    .is_some_and(|id| statuses.keys().any(|(config_id, _)| *config_id == id));
-                serde_json::json!({
-                    "id": connection.id,
-                    "name": connection.name,
-                    "db_type": connection.db_type.as_str(),
-                    "database": connection.database_name,
-                    "host": connection.host,
-                    "environment": connection.environment_type.display_name(),
-                    "read_only": connection.read_only,
-                    "writes": ConnectionWrites::new(
-                        connection.read_only,
-                        connection.environment_type.confirms_writes(),
-                        allow_writes,
-                    )
-                    .as_str(),
-                    "connected": connected,
-                })
+            .iter()
+            .filter_map(|connection| {
+                let id = connection.id?;
+                let access = if self.reaches(&grant, id) {
+                    "granted"
+                } else if grant.ask_for_more {
+                    "ask"
+                } else {
+                    return None;
+                };
+                let connected = statuses.keys().any(|(config_id, _)| *config_id == id);
+                Some(connection_entry(
+                    connection,
+                    access,
+                    grant.writes,
+                    connected,
+                ))
             })
             .collect();
         json_result(&entries)
@@ -538,7 +797,14 @@ impl BlancoMcpServer {
         &self,
         request: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let terminal = agent_terminal(&request);
+        let grant = match self.grant(&request) {
+            Ok(grant) => grant,
+            Err(error) => return tool_error(error),
+        };
+        if grant.tabs == AccessKeyTabs::None {
+            return tool_error(NO_TABS);
+        }
+        let terminal = agent_terminal(&grant, &request);
         match self
             .bridge_request(
                 |reply| McpRequest::ListTabs { terminal, reply },
@@ -546,7 +812,16 @@ impl BlancoMcpServer {
             )
             .await
         {
-            Ok(tabs) => json_result(&tabs),
+            Ok(mut tabs) => {
+                if grant.tabs == AccessKeyTabs::OwnConnections {
+                    tabs.retain(|tab| {
+                        tab.connection.as_ref().is_some_and(|connection| {
+                            self.reaches(&grant, connection.connection_id)
+                        })
+                    });
+                }
+                json_result(&tabs)
+            }
             Err(error) => tool_error(error),
         }
     }
@@ -560,12 +835,19 @@ impl BlancoMcpServer {
         Parameters(params): Parameters<ReadTabParams>,
         request: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
+        let grant = match self.grant(&request) {
+            Ok(grant) => grant,
+            Err(error) => return tool_error(error),
+        };
+        if grant.tabs == AccessKeyTabs::None {
+            return tool_error(NO_TABS);
+        }
         // Only looking may mean the tab the user is in.
         let tab = TabSelector {
-            terminal: agent_terminal(&request),
+            terminal: agent_terminal(&grant, &request),
             ..params.tab
         };
-        match self
+        let content = match self
             .bridge_request(
                 |reply| McpRequest::ReadTab {
                     tab,
@@ -577,9 +859,23 @@ impl BlancoMcpServer {
             )
             .await
         {
-            Ok(content) => json_result(&content),
-            Err(error) => tool_error(error),
+            Ok(content) => content,
+            Err(error) => return tool_error(error),
+        };
+        // Read first, since only the read says which tab the user is in,
+        // and handed over only once the key may see it.
+        if grant.tabs == AccessKeyTabs::OwnConnections {
+            let Some(connection) = &content.tab.connection else {
+                return tool_error(NO_CONNECTION_TAB);
+            };
+            if let Err(error) = self
+                .ensure_reach(&grant, connection.connection_id, "read_tab", None, &request)
+                .await
+            {
+                return tool_error(error);
+            }
         }
+        json_result(&content)
     }
 
     #[tool(
@@ -591,10 +887,17 @@ impl BlancoMcpServer {
         Parameters(params): Parameters<WriteTabParams>,
         request: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let tab = match Self::named_tab(params.tab, &request) {
+        let grant = match self.grant(&request) {
+            Ok(grant) => grant,
+            Err(error) => return tool_error(error),
+        };
+        let tab = match Self::named_tab(params.tab, &grant, &request) {
             Ok(tab) => tab,
             Err(error) => return tool_error(error),
         };
+        if let Err(error) = self.ensure_tab(&grant, tab, "write_tab", &request).await {
+            return tool_error(error);
+        }
         match self
             .bridge_request(
                 |reply| McpRequest::WriteTab {
@@ -625,9 +928,24 @@ impl BlancoMcpServer {
         Parameters(params): Parameters<CreateQueryTabParams>,
         request: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let terminal = agent_terminal(&request);
+        let grant = match self.grant(&request) {
+            Ok(grant) => grant,
+            Err(error) => return tool_error(error),
+        };
+        if grant.tabs == AccessKeyTabs::None {
+            return tool_error(NO_TABS);
+        }
+        let terminal = agent_terminal(&grant, &request);
         let connection = match self
-            .resolve_connection(params.connection_id, params.database, params.tab, &request)
+            .resolve_connection(
+                &grant,
+                params.connection_id,
+                params.database,
+                params.tab,
+                "create_query_tab",
+                None,
+                &request,
+            )
             .await
         {
             Ok(connection) => connection,
@@ -661,10 +979,20 @@ impl BlancoMcpServer {
         Parameters(params): Parameters<TabParams>,
         request: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let tab = match Self::named_tab(params.tab, &request) {
+        let grant = match self.grant(&request) {
+            Ok(grant) => grant,
+            Err(error) => return tool_error(error),
+        };
+        let tab = match Self::named_tab(params.tab, &grant, &request) {
             Ok(tab) => tab,
             Err(error) => return tool_error(error),
         };
+        if let Err(error) = self
+            .ensure_tab(&grant, tab, "set_active_tab", &request)
+            .await
+        {
+            return tool_error(error);
+        }
         match self
             .bridge_request(
                 |reply| McpRequest::SetActiveTab { tab, reply },
@@ -686,10 +1014,19 @@ impl BlancoMcpServer {
         Parameters(params): Parameters<TabParams>,
         request: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let tab = match Self::named_tab(params.tab, &request) {
+        let grant = match self.grant(&request) {
+            Ok(grant) => grant,
+            Err(error) => return tool_error(error),
+        };
+        let tab = match Self::named_tab(params.tab, &grant, &request) {
             Ok(tab) => tab,
             Err(error) => return tool_error(error),
         };
+        // The run's connection is the tab's, checked below with the statement
+        // the user would be asked about.
+        if grant.tabs == AccessKeyTabs::None {
+            return tool_error(NO_TABS);
+        }
         let run = match self
             .bridge_request(
                 |reply| McpRequest::PrepareRunTab { tab, reply },
@@ -702,9 +1039,12 @@ impl BlancoMcpServer {
         };
         let connection = match self
             .resolve_connection(
+                &grant,
                 Some(run.connection_id),
                 Some(run.database.clone()),
                 None,
+                "run_tab",
+                Some(&run.sql),
                 &request,
             )
             .await
@@ -712,7 +1052,10 @@ impl BlancoMcpServer {
             Ok(connection) => connection,
             Err(error) => return tool_error(error),
         };
-        if let Err(error) = self.authorize(&connection, &run.sql, &request).await {
+        if let Err(error) = self
+            .authorize(&grant, &connection, &run.sql, &request)
+            .await
+        {
             return tool_error(error);
         }
         match self
@@ -733,14 +1076,29 @@ impl BlancoMcpServer {
         Parameters(params): Parameters<RunSqlParams>,
         request: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
+        let grant = match self.grant(&request) {
+            Ok(grant) => grant,
+            Err(error) => return tool_error(error),
+        };
         let connection = match self
-            .resolve_connection(params.connection_id, params.database, params.tab, &request)
+            .resolve_connection(
+                &grant,
+                params.connection_id,
+                params.database,
+                params.tab,
+                "run_sql",
+                Some(&params.sql),
+                &request,
+            )
             .await
         {
             Ok(connection) => connection,
             Err(error) => return tool_error(error),
         };
-        if let Err(error) = self.authorize(&connection, &params.sql, &request).await {
+        if let Err(error) = self
+            .authorize(&grant, &connection, &params.sql, &request)
+            .await
+        {
             return tool_error(error);
         }
         let max_rows = clamp_max_rows(params.max_rows);
@@ -771,8 +1129,20 @@ impl BlancoMcpServer {
         Parameters(params): Parameters<ExplainParams>,
         request: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
+        let grant = match self.grant(&request) {
+            Ok(grant) => grant,
+            Err(error) => return tool_error(error),
+        };
         let connection = match self
-            .resolve_connection(params.connection_id, params.database, params.tab, &request)
+            .resolve_connection(
+                &grant,
+                params.connection_id,
+                params.database,
+                params.tab,
+                "explain_query",
+                Some(&params.sql),
+                &request,
+            )
             .await
         {
             Ok(connection) => connection,
@@ -780,7 +1150,10 @@ impl BlancoMcpServer {
         };
         // The plan is an estimate and nothing runs, but the inner SQL is
         // authorized like a run so the write policy sees what is explained.
-        if let Err(error) = self.authorize(&connection, &params.sql, &request).await {
+        if let Err(error) = self
+            .authorize(&grant, &connection, &params.sql, &request)
+            .await
+        {
             return tool_error(error);
         }
         let dialect = connection.config.db_type.dialect();
@@ -832,8 +1205,20 @@ impl BlancoMcpServer {
         Parameters(params): Parameters<ConnectionParams>,
         request: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
+        let grant = match self.grant(&request) {
+            Ok(grant) => grant,
+            Err(error) => return tool_error(error),
+        };
         let connection = match self
-            .resolve_connection(params.connection_id, params.database, params.tab, &request)
+            .resolve_connection(
+                &grant,
+                params.connection_id,
+                params.database,
+                params.tab,
+                "list_schemas",
+                None,
+                &request,
+            )
             .await
         {
             Ok(connection) => connection,
@@ -865,8 +1250,20 @@ impl BlancoMcpServer {
         Parameters(params): Parameters<SchemaScopedParams>,
         request: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
+        let grant = match self.grant(&request) {
+            Ok(grant) => grant,
+            Err(error) => return tool_error(error),
+        };
         let connection = match self
-            .resolve_connection(params.connection_id, params.database, params.tab, &request)
+            .resolve_connection(
+                &grant,
+                params.connection_id,
+                params.database,
+                params.tab,
+                "list_tables",
+                None,
+                &request,
+            )
             .await
         {
             Ok(connection) => connection,
@@ -906,8 +1303,20 @@ impl BlancoMcpServer {
         Parameters(params): Parameters<TableParams>,
         request: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
+        let grant = match self.grant(&request) {
+            Ok(grant) => grant,
+            Err(error) => return tool_error(error),
+        };
         let connection = match self
-            .resolve_connection(params.connection_id, params.database, params.tab, &request)
+            .resolve_connection(
+                &grant,
+                params.connection_id,
+                params.database,
+                params.tab,
+                "describe_table",
+                None,
+                &request,
+            )
             .await
         {
             Ok(connection) => connection,
@@ -947,8 +1356,20 @@ impl BlancoMcpServer {
         Parameters(params): Parameters<ExploreSchemaParams>,
         request: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
+        let grant = match self.grant(&request) {
+            Ok(grant) => grant,
+            Err(error) => return tool_error(error),
+        };
         let connection = match self
-            .resolve_connection(params.connection_id, params.database, params.tab, &request)
+            .resolve_connection(
+                &grant,
+                params.connection_id,
+                params.database,
+                params.tab,
+                "explore_schema",
+                None,
+                &request,
+            )
             .await
         {
             Ok(connection) => connection,
@@ -985,8 +1406,20 @@ impl BlancoMcpServer {
         Parameters(params): Parameters<TableParams>,
         request: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
+        let grant = match self.grant(&request) {
+            Ok(grant) => grant,
+            Err(error) => return tool_error(error),
+        };
         let connection = match self
-            .resolve_connection(params.connection_id, params.database, params.tab, &request)
+            .resolve_connection(
+                &grant,
+                params.connection_id,
+                params.database,
+                params.tab,
+                "get_table_ddl",
+                None,
+                &request,
+            )
             .await
         {
             Ok(connection) => connection,
@@ -1033,16 +1466,15 @@ pub(crate) fn bind(port: u16) -> anyhow::Result<std::net::TcpListener> {
 }
 
 /// Serve `server` on `listener` until `cancellation` fires. Every request must
-/// carry `Authorization: Bearer <token>`.
+/// carry `Authorization: Bearer <key>` with a key the server's registry knows.
 pub(crate) async fn serve(
     listener: std::net::TcpListener,
-    token: String,
     server: BlancoMcpServer,
     cancellation: CancellationToken,
 ) -> anyhow::Result<()> {
     let listener =
         tokio::net::TcpListener::from_std(listener).context("registering the MCP listener")?;
-    let router = router(token, server, cancellation.clone());
+    let router = router(server, cancellation.clone());
     axum::serve(listener, router)
         .with_graceful_shutdown(cancellation.cancelled_owned())
         .await
@@ -1050,78 +1482,64 @@ pub(crate) async fn serve(
     Ok(())
 }
 
-pub(crate) fn router(
-    token: String,
-    server: BlancoMcpServer,
-    cancellation: CancellationToken,
-) -> axum::Router {
+pub(crate) fn router(server: BlancoMcpServer, cancellation: CancellationToken) -> axum::Router {
     let config = StreamableHttpServerConfig::default().with_cancellation_token(cancellation);
-    let service = StreamableHttpService::new(
-        move || Ok(server.for_new_session()),
-        Arc::new(LocalSessionManager::default()),
-        config,
-    );
-    let expected: Arc<str> = Arc::from(token);
+    let sessions = Arc::new(LocalSessionManager::default());
+    server.access.set_session_manager(sessions.clone());
+    let state = AuthState {
+        access: server.access.clone(),
+        app_database: server.app_database.clone(),
+    };
+    let service =
+        StreamableHttpService::new(move || Ok(server.for_new_session()), sessions, config);
     axum::Router::new()
         .nest_service("/mcp", service)
-        .layer(axum::middleware::from_fn_with_state(
-            expected,
-            require_bearer,
-        ))
+        .layer(axum::middleware::from_fn_with_state(state, require_bearer))
 }
 
+#[derive(Clone)]
+struct AuthState {
+    access: Arc<AccessRegistry>,
+    app_database: AppDatabase,
+}
+
+/// Let in requests with a key the registry knows, telling the tools whose it
+/// is through the request's extensions.
 async fn require_bearer(
-    State(expected): State<Arc<str>>,
-    request: Request,
+    State(state): State<AuthState>,
+    mut request: Request,
     next: Next,
 ) -> Response {
-    let presented = request
+    let caller = request
         .headers()
         .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok());
-    if presented.is_some_and(|header| bearer_matches(header, &expected)) {
-        next.run(request).await
-    } else {
-        (
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .and_then(|key| state.access.authenticate(key.trim()));
+    let Some(caller) = caller else {
+        return (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Bearer")],
             "unauthorized",
         )
-            .into_response()
-    }
-}
-
-/// Compare without short-circuiting on the first differing byte, so response
-/// timing does not leak how much of the token was right.
-fn bearer_matches(header: &str, expected: &str) -> bool {
-    let Some(presented) = header.strip_prefix("Bearer ") else {
-        return false;
+            .into_response();
     };
-    let presented = presented.trim().as_bytes();
-    let expected = expected.as_bytes();
-    if presented.len() != expected.len() {
-        return false;
+    let now = chrono::Utc::now().timestamp();
+    if state.access.touch(caller.key_id, now) {
+        let app_database = state.app_database.clone();
+        tokio::spawn(async move {
+            if let Err(error) = app_database.touch_mcp_access_key(caller.key_id, now).await {
+                tracing::warn!("Failed to note the use of an MCP access key: {error}");
+            }
+        });
     }
-    presented
-        .iter()
-        .zip(expected)
-        .fold(0u8, |acc, (left, right)| acc | (left ^ right))
-        == 0
+    request.extensions_mut().insert(caller);
+    next.run(request).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn bearer_comparison() {
-        assert!(bearer_matches("Bearer abc123", "abc123"));
-        assert!(bearer_matches("Bearer abc123 ", "abc123"));
-        assert!(!bearer_matches("Bearer abc124", "abc123"));
-        assert!(!bearer_matches("Bearer abc12", "abc123"));
-        assert!(!bearer_matches("Basic abc123", "abc123"));
-        assert!(!bearer_matches("abc123", "abc123"));
-    }
 
     #[test]
     fn max_rows_is_clamped() {

@@ -38,8 +38,8 @@ pub(crate) fn server_url(port: u16) -> String {
     format!("http://127.0.0.1:{port}/mcp")
 }
 
-/// The one-liner that registers this instance with Claude Code by hand, for
-/// users who prefer that over the workspace folder.
+/// The one-liner that registers this instance with Claude Code by hand, with
+/// an access key made for it.
 pub(crate) fn claude_mcp_add_command(port: u16, token: &str) -> String {
     format!(
         "claude mcp add --transport http blanco {} --header \"Authorization: Bearer {token}\"",
@@ -47,17 +47,32 @@ pub(crate) fn claude_mcp_add_command(port: u16, token: &str) -> String {
     )
 }
 
-/// Write every generated file for a server listening on `port` with `token`.
-/// The directory is created `0700` and each file `0600`, since the token grants
-/// full access to the user's databases.
-pub(crate) fn write_workspace_config(dir: &Path, port: u16, token: &str) -> anyhow::Result<()> {
+/// The Codex config for a server on `port`, which reads the key from a
+/// terminal's environment.
+pub(crate) fn codex_config(port: u16) -> String {
+    format!(
+        "[mcp_servers.blanco]\n\
+url = \"{}\"\n\
+bearer_token_env_var = \"{KEY_VARIABLE}\"\n\
+env_http_headers = {{ \"{AGENT_TERMINAL_HEADER}\" = \"BLANCO_TERMINAL_ID\" }}\n",
+        server_url(port)
+    )
+}
+
+/// The variable a Blanco terminal holds its access key in.
+pub(crate) const KEY_VARIABLE: &str = "BLANCO_MCP_TOKEN";
+
+/// Write every generated file for a server listening on `port`. No file holds
+/// a key: the configs read it from the environment of Blanco's terminals, so
+/// an agent started elsewhere needs a key of its own. The directory is still
+/// created `0700` and each file `0600`, since it is the user's work.
+pub(crate) fn write_workspace_config(dir: &Path, port: u16) -> anyhow::Result<()> {
     create_private_dir(dir)?;
     let url = server_url(port);
-    let bearer = format!("Bearer {token}");
 
     let discovery = serde_json::json!({
         "url": url,
-        "token": token,
+        "key_variable": KEY_VARIABLE,
         "pid": std::process::id(),
     });
     write_private_file(&dir.join("mcp.json"), &pretty(&discovery)?)?;
@@ -68,7 +83,7 @@ pub(crate) fn write_workspace_config(dir: &Path, port: u16, token: &str) -> anyh
                 "type": "http",
                 "url": url,
                 "headers": {
-                    "Authorization": bearer,
+                    "Authorization": format!("Bearer ${{{KEY_VARIABLE}:-}}"),
                     AGENT_TERMINAL_HEADER: "${BLANCO_TERMINAL_ID:-}",
                 },
             }
@@ -83,7 +98,7 @@ pub(crate) fn write_workspace_config(dir: &Path, port: u16, token: &str) -> anyh
                 "type": "remote",
                 "url": url,
                 "headers": {
-                    "Authorization": bearer,
+                    "Authorization": format!("Bearer {{env:{KEY_VARIABLE}}}"),
                     AGENT_TERMINAL_HEADER: "{env:BLANCO_TERMINAL_ID}",
                 },
             }
@@ -91,7 +106,7 @@ pub(crate) fn write_workspace_config(dir: &Path, port: u16, token: &str) -> anyh
     });
     write_private_file(&dir.join("opencode.json"), &pretty(&opencode_config)?)?;
 
-    write_private_file(&dir.join("README.md"), &readme(port, token))?;
+    write_private_file(&dir.join("README.md"), &readme(port))?;
     write_private_file(&dir.join("AGENTS.md"), AGENT_INSTRUCTIONS)?;
     // Claude Code reads CLAUDE.md and supports `@file` imports, so the
     // instructions live in AGENTS.md once and every harness sees the same text.
@@ -120,6 +135,11 @@ nothing. Pass `tab` with the id `read_tab` or `list_tabs` gave, which brings its
 database along, or a `connection_id` from `list_connections`. Keep using the tab you read for the\n\
 whole task, whichever tab the user goes to. You can work in any tab and on any connection, but\n\
 do not move on to another environment than the one the user asked about.\n\n\
+## What you may reach\n\n\
+Your access key decides which connections and tabs you reach and whether writes run, ask the\n\
+user or are refused. `list_connections` lists only what it reaches. Using a connection it marks\n\
+`\"access\": \"ask\"` makes Blanco ask the user first. When a tool says your key does not reach\n\
+something, tell the user rather than looking for another way in.\n\n\
 ## How to work\n\n\
 - Start by reading the user's tab (`read_tab`) and, when the task needs schema knowledge, `list_tables`\n\
   or `describe_table` on that connection.\n\
@@ -159,32 +179,26 @@ fn pretty(value: &serde_json::Value) -> anyhow::Result<String> {
     Ok(text)
 }
 
-fn readme(port: u16, token: &str) -> String {
+fn readme(port: u16) -> String {
     let url = server_url(port);
-    let claude_command = claude_mcp_add_command(port, token);
+    let codex = codex_config(port);
     format!(
         "# Blanco agent workspace\n\n\
-This folder is managed by Blanco. Start a coding agent with this directory as its\n\
-working directory and it will find the Blanco MCP server (tabs, connections, SQL,\n\
-schema) at `{url}`.\n\n\
-Files rewritten every time the MCP server starts. The token stays the same until it is\n\
-regenerated in Blanco's MCP settings:\n\n\
+This folder is managed by Blanco. An agent started in one of Blanco's terminals runs here and\n\
+finds the Blanco MCP server (tabs, connections, SQL, schema) at `{url}`.\n\n\
+Files rewritten every time the MCP server starts:\n\n\
 - `.mcp.json`: project-scoped config for Claude Code (`claude`).\n\
 - `opencode.json`: project config for OpenCode (`opencode`).\n\
-- `mcp.json`: plain `{{url, token, pid}}` for scripts.\n\
+- `mcp.json`: plain `{{url, key_variable, pid}}` for scripts.\n\
 - `AGENTS.md` and `CLAUDE.md`: instructions telling the agent it is inside Blanco.\n\n\
-The shell Blanco opens here also exports `BLANCO_MCP_URL`, `BLANCO_MCP_TOKEN` and, per terminal,\n\
-`BLANCO_TERMINAL_ID`.\n\n\
-## Tools without project-scoped MCP config\n\n\
-Claude Code, registered globally instead of via `.mcp.json`:\n\n\
-```\n{claude_command}\n```\n\n\
-Codex reads `~/.codex/config.toml`:\n\n\
-```toml\n\
-[mcp_servers.blanco]\n\
-url = \"{url}\"\n\
-http_headers = {{ Authorization = \"Bearer {token}\" }}\n\
-env_http_headers = {{ \"{AGENT_TERMINAL_HEADER}\" = \"BLANCO_TERMINAL_ID\" }}\n\
-```\n"
+None of them holds an access key. Each terminal Blanco opens exports its own key as\n\
+`{KEY_VARIABLE}`, along with `BLANCO_MCP_URL` and `BLANCO_TERMINAL_ID`. The key stops working when\n\
+the terminal closes, and reaches what the terminal key in Blanco's MCP settings reaches.\n\n\
+An agent started anywhere else needs an access key of its own: make one in Blanco's MCP\n\
+settings, which shows the command or config to add it with.\n\n\
+## Codex\n\n\
+Codex reads `~/.codex/config.toml`, and this takes the key from the terminal:\n\n\
+```toml\n{codex}```\n"
     )
 }
 
@@ -233,7 +247,7 @@ mod tests {
     fn writes_and_removes_generated_files() {
         let temp = tempfile::tempdir().expect("tempdir");
         let dir = temp.path().join("workspace");
-        write_workspace_config(&dir, 7821, "secret-token").expect("write config");
+        write_workspace_config(&dir, 7821).expect("write config");
 
         let claude: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(dir.join(".mcp.json")).expect("read .mcp.json"),
@@ -246,7 +260,7 @@ mod tests {
         );
         assert_eq!(
             claude["mcpServers"]["blanco"]["headers"]["Authorization"],
-            "Bearer secret-token"
+            "Bearer ${BLANCO_MCP_TOKEN:-}"
         );
         assert_eq!(
             claude["mcpServers"]["blanco"]["headers"][AGENT_TERMINAL_HEADER],
@@ -259,6 +273,10 @@ mod tests {
         .expect("parse opencode.json");
         assert_eq!(opencode["mcp"]["blanco"]["type"], "remote");
         assert_eq!(
+            opencode["mcp"]["blanco"]["headers"]["Authorization"],
+            "Bearer {env:BLANCO_MCP_TOKEN}"
+        );
+        assert_eq!(
             opencode["mcp"]["blanco"]["headers"][AGENT_TERMINAL_HEADER],
             "{env:BLANCO_TERMINAL_ID}"
         );
@@ -267,14 +285,15 @@ mod tests {
             &std::fs::read_to_string(dir.join("mcp.json")).expect("read mcp.json"),
         )
         .expect("parse mcp.json");
-        assert_eq!(discovery["token"], "secret-token");
+        assert_eq!(discovery["key_variable"], "BLANCO_MCP_TOKEN");
+        assert!(discovery.get("token").is_none());
         assert_eq!(
             std::fs::read_to_string(dir.join("CLAUDE.md")).expect("read CLAUDE.md"),
             "@AGENTS.md\n"
         );
         let agents = std::fs::read_to_string(dir.join("AGENTS.md")).expect("read AGENTS.md");
         assert!(agents.contains("The tab the user is in"));
-        assert!(!agents.contains("secret-token"));
+        assert!(agents.contains("What you may reach"));
 
         #[cfg(unix)]
         {
@@ -297,12 +316,12 @@ mod tests {
 
         // A user file in the folder survives a rewrite and a removal.
         std::fs::write(dir.join("notes.md"), "mine").expect("write user file");
-        write_workspace_config(&dir, 7822, "rotated").expect("rewrite config");
-        let rotated: serde_json::Value = serde_json::from_str(
+        write_workspace_config(&dir, 7822).expect("rewrite config");
+        let moved: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(dir.join("mcp.json")).expect("read mcp.json"),
         )
         .expect("parse mcp.json");
-        assert_eq!(rotated["token"], "rotated");
+        assert_eq!(moved["url"], "http://127.0.0.1:7822/mcp");
 
         remove_workspace_config(&dir).expect("remove config");
         for name in GENERATED_FILES {
@@ -317,5 +336,12 @@ mod tests {
         let command = claude_mcp_add_command(7821, "abc");
         assert!(command.contains("http://127.0.0.1:7821/mcp"));
         assert!(command.contains("Bearer abc"));
+    }
+
+    #[test]
+    fn codex_reads_the_key_from_the_environment() {
+        let config = codex_config(7821);
+        assert!(config.contains("bearer_token_env_var = \"BLANCO_MCP_TOKEN\""));
+        assert!(config.contains("url = \"http://127.0.0.1:7821/mcp\""));
     }
 }

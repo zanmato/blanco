@@ -1591,17 +1591,6 @@ impl SettingsView {
                             .default_value(default_settings.mcp.port as f64),
                         )
                         .description(t!("settings.mcp.port_description").into_owned()),
-                        SettingItem::new(
-                            t!("settings.mcp.allow_writes"),
-                            SettingField::switch(
-                                move |cx: &App| AppSettings::global(cx).settings.mcp.allow_writes,
-                                |val: bool, cx: &mut App| {
-                                    McpService::set_allow_writes_setting(cx, val)
-                                },
-                            )
-                            .default_value(default_settings.mcp.allow_writes),
-                        )
-                        .description(t!("settings.mcp.allow_writes_description").into_owned()),
                         SettingItem::render(|_, _, cx| crate::mcp::controls::status_element(cx)),
                     ]),
             ])

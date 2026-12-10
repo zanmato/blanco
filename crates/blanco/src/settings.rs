@@ -313,9 +313,6 @@ impl Settings {
                 "mcp.port" => {
                     settings.mcp.port = value.parse().unwrap_or(McpSettings::DEFAULT_PORT);
                 }
-                "mcp.allow_writes" => {
-                    settings.mcp.allow_writes = value.parse().unwrap_or_default();
-                }
                 "formatter.indented_joins" => {
                     settings.formatter.indented_joins = value.parse().unwrap_or(false);
                 }
@@ -734,9 +731,6 @@ pub struct McpSettings {
     pub enabled: bool,
     /// Loopback port to listen on.
     pub port: u16,
-    /// Run data-modifying statements without the confirmation dialog. PROD
-    /// connections and DROP/TRUNCATE still confirm.
-    pub allow_writes: bool,
 }
 
 impl McpSettings {
@@ -748,7 +742,6 @@ impl Default for McpSettings {
         Self {
             enabled: false,
             port: Self::DEFAULT_PORT,
-            allow_writes: false,
         }
     }
 }

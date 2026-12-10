@@ -15,7 +15,7 @@ use gpui_component::{
 use crate::app::CreateNewQueryTab;
 use crate::app::OpenTableStructure;
 use crate::app::{BackupDatabase, OpenSqlFile, RestoreDatabase, RunSqlFile};
-use crate::app::{NewTable, OpenProcessList, OpenSchemaGraph};
+use crate::app::{NewTable, OpenConnectionTerminal, OpenProcessList, OpenSchemaGraph};
 use crate::connections::{
     ChildTables, ConnectionsPanel, CreateNewQueryTabParams, TreeItemIcon, TreeItemKind,
     TreeItemMetadata,
@@ -551,7 +551,24 @@ impl TreeDelegate for ConnectionsTreeDelegate {
                         window.listener_for(&self.parent, move |this, _event, _window, cx| {
                             this.disconnect_connection(connection_id, cx);
                         }),
-                    ));
+                    ))
+                    .separator()
+                    .item({
+                        let action = OpenConnectionTerminal {
+                            connection_id,
+                            connection_name: connection_name.clone(),
+                        };
+                        PopupMenuItem::new(t!(
+                            "sidebar.menu.open_terminal",
+                            connection = connection_name
+                        ))
+                        .on_click(window.listener_for(
+                            &self.parent,
+                            move |_this, _event, window, cx| {
+                                window.dispatch_action(Box::new(action.clone()), cx);
+                            },
+                        ))
+                    });
                 // A connection with no database level holds its tables.
                 let menu = match (!metadata.db_type.dialect().lists_server_databases())
                     .then(|| self.new_table_item(metadata, window))

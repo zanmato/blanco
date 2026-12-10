@@ -7,10 +7,20 @@ All notable changes to this project will be documented in this file.
 ### Features
 
 - The MCP server has a button in the status bar, beside the terminal toggle.
-  It opens a popover that turns the server and writes without confirmation
-  on and off, copies the server's URL, token and `claude mcp add` command,
-  and opens the agent workspace. A dot on the button shows whether the
-  server runs (green) or failed to start (red)
+  It opens a popover that turns the server on and off, lists the agents
+  connected now and makes or manages access keys. A dot on the button shows
+  whether the server runs (green) or failed to start (red)
+- Agents sign in to the MCP server with access keys, made in the MCP
+  settings. A key reaches every connection or the ones you pick, handles
+  writes as read only, ask first or allowed, and sees all tabs, the tabs on
+  its connections or none. A key can let an agent ask for another
+  connection, which you allow once, for its session, or always. Keys are
+  shown once, kept only as a fingerprint, and can be revoked
+- Blanco's terminals use the built in terminal key, which reaches every
+  connection until you narrow it. Each terminal gets its own copy, never
+  written to disk, which stops working when the terminal closes, and
+  narrowing the key narrows open terminals too. A connection's menu opens a
+  terminal whose agents reach that connection alone
 - The command palette finds tables and views across every connection and
   database by name (issue #58). Ctrl+P (Cmd+P on macOS) or the field in the
   title bar opens the search, and `shop.public.` in front of a name narrows
@@ -43,8 +53,9 @@ All notable changes to this project will be documented in this file.
   a trigger does, checks the word as it is typed and saves it at once. The
   snippets sidebar marks snippets with a trigger by its word, and the
   connection icons of the database types it is limited to
-- The MCP server keeps its token across restarts, so an agent set up once
-  keeps working. Regenerate token in the MCP popover makes a new one
+- An agent set up with the MCP server's earlier token keeps working: the
+  token becomes an access key named Earlier token, with the reach the server
+  had
 - Stop and the query timeout stop the statement on the server too, in every
   database, rather than leaving it running there
 - MySQL and MariaDB keep one session per database, as PostgreSQL does, so

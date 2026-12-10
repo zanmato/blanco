@@ -3,10 +3,10 @@
 //! answered by a test task.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use app_database::AppDatabase;
+use app_database::{AccessKeyTabs, AccessKeyWrites, AppDatabase, ConnectionData, McpAccessKey};
 use axum::http::{HeaderName, HeaderValue};
 use database::{ConnectionConfig, DatabaseService};
 use rmcp::ServiceExt as _;
@@ -17,12 +17,22 @@ use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-use super::bridge::{McpBridgeClient, McpRequest, TabSummary, WriteAnswer, send_reply};
+use super::access::{AccessRegistry, generate_key, hash_key, key_hint};
+use super::bridge::{
+    ConnectionAnswer, McpBridgeClient, McpRequest, TabSummary, WriteAnswer, send_reply,
+};
 use super::server::{AGENT_TERMINAL_HEADER, BlancoMcpServer, bind, serve};
 
 struct TestServer {
     port: u16,
+    /// A key that reaches every connection and asks before writes.
     token: String,
+    access: Arc<AccessRegistry>,
+    app_database: AppDatabase,
+    /// The connection names of every connection request the fake foreground
+    /// was asked about, in order, and how it answers them.
+    consents: Arc<Mutex<Vec<String>>>,
+    consent_answer: Arc<Mutex<ConnectionAnswer>>,
     /// `rememberable_kinds` of every write confirmation the fake foreground
     /// was asked for, in order. It answers each with `RunAndRemember`.
     confirmations: Arc<Mutex<Vec<Vec<String>>>>,
@@ -46,8 +56,11 @@ impl Drop for TestServer {
 }
 
 /// Start a server on a free port, backed by an in-memory app database holding
-/// one SQLite connection, with a fake foreground that answers `ListTabs`.
+/// two SQLite connections, `test` (1) and `other` (2), with a fake foreground
+/// that answers `ListTabs`.
 async fn start_test_server() -> TestServer {
+    let consents = Arc::new(Mutex::new(Vec::new()));
+    let consent_answer = Arc::new(Mutex::new(ConnectionAnswer::Deny));
     let confirmations = Arc::new(Mutex::new(Vec::new()));
     let requested_tabs = Arc::new(Mutex::new(Vec::new()));
     let confirm_answer = Arc::new(Mutex::new(Some(WriteAnswer::RunAndRemember)));
@@ -58,15 +71,25 @@ async fn start_test_server() -> TestServer {
         .expect("in-memory app database");
     let db_service = DatabaseService::new(runtime_handle);
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let db_path = temp_dir.path().join("test.db");
+    for (expected_id, name) in [(1, "test"), (2, "other")] {
+        let db_path = temp_dir
+            .path()
+            .join(format!("{name}.db"))
+            .to_string_lossy()
+            .to_string();
+        let id = app_database
+            .save_connection(&ConnectionData::new_sqlite(
+                name.to_string(),
+                db_path.clone(),
+            ))
+            .await
+            .expect("save connection");
+        assert_eq!(id, expected_id);
+        db_service
+            .add_connection_config(ConnectionConfig::new_sqlite(id, name.into(), db_path))
+            .await;
+    }
     std::mem::forget(temp_dir);
-    db_service
-        .add_connection_config(ConnectionConfig::new_sqlite(
-            1,
-            "test".into(),
-            db_path.to_string_lossy().to_string(),
-        ))
-        .await;
 
     let (client, receiver) = McpBridgeClient::channel();
     let bridge_task = tokio::spawn({
@@ -74,6 +97,8 @@ async fn start_test_server() -> TestServer {
         let requested_tabs = requested_tabs.clone();
         let confirm_answer = confirm_answer.clone();
         let held_replies = held_replies.clone();
+        let consents = consents.clone();
+        let consent_answer = consent_answer.clone();
         async move {
             while let Ok(request) = receiver.recv().await {
                 requested_tabs
@@ -130,29 +155,42 @@ async fn start_test_server() -> TestServer {
                             None => held_replies.lock().expect("held lock").push(reply),
                         }
                     }
+                    McpRequest::ConfirmConnection { consent, reply } => {
+                        consents
+                            .lock()
+                            .expect("consents lock")
+                            .push(consent.connection_name);
+                        let answer = *consent_answer.lock().expect("answer lock");
+                        reply.try_send(answer).expect("answer the request");
+                    }
                     _ => {}
                 }
             }
         }
     });
 
-    let token = "test-token-0123456789".to_string();
+    let (access, _changes) = AccessRegistry::new(Vec::new());
+    let token = add_key(&app_database, &access, test_key("everything", Vec::new())).await;
     let listener = bind(0).expect("bind a free port");
     let port = listener.local_addr().expect("local addr").port();
     let query_timeout_seconds = Arc::new(AtomicU32::new(0));
     let server = BlancoMcpServer::new(
         client,
         Arc::new(db_service),
-        app_database,
-        Arc::new(AtomicBool::new(false)),
+        app_database.clone(),
+        access.clone(),
         query_timeout_seconds.clone(),
     );
     let cancellation = CancellationToken::new();
-    let serve_task = tokio::spawn(serve(listener, token.clone(), server, cancellation.clone()));
+    let serve_task = tokio::spawn(serve(listener, server, cancellation.clone()));
 
     TestServer {
         port,
         token,
+        access,
+        app_database,
+        consents,
+        consent_answer,
         confirmations,
         requested_tabs,
         confirm_answer,
@@ -315,6 +353,48 @@ fn fake_tab_summary() -> TabSummary {
     }
 }
 
+/// A key that reaches `connections`, every one when empty, asking before
+/// writes and seeing every tab.
+fn test_key(name: &str, connections: Vec<i64>) -> McpAccessKey {
+    McpAccessKey {
+        id: 0,
+        name: name.to_string(),
+        built_in: false,
+        token_hash: None,
+        token_hint: None,
+        all_connections: connections.is_empty(),
+        connection_ids: connections,
+        ask_for_more: false,
+        writes: AccessKeyWrites::Ask,
+        tabs: AccessKeyTabs::All,
+        created_at: 0,
+        last_used_at: None,
+        revoked_at: None,
+    }
+}
+
+/// Save a key and hand back its secret.
+async fn add_key(
+    app_database: &AppDatabase,
+    access: &AccessRegistry,
+    mut key: McpAccessKey,
+) -> String {
+    let secret = generate_key();
+    key.token_hash = Some(hash_key(&secret));
+    key.token_hint = Some(key_hint(&secret));
+    app_database
+        .save_mcp_access_key(&key)
+        .await
+        .expect("save key");
+    access.set_keys(
+        app_database
+            .load_mcp_access_keys()
+            .await
+            .expect("load keys"),
+    );
+    secret
+}
+
 async fn connect(server: &TestServer) -> rmcp::service::RunningService<rmcp::RoleClient, ()> {
     connect_with_headers(server, HashMap::new()).await
 }
@@ -323,10 +403,18 @@ async fn connect_with_headers(
     server: &TestServer,
     headers: HashMap<HeaderName, HeaderValue>,
 ) -> rmcp::service::RunningService<rmcp::RoleClient, ()> {
+    connect_with_key(server, &server.token, headers).await
+}
+
+async fn connect_with_key(
+    server: &TestServer,
+    key: &str,
+    headers: HashMap<HeaderName, HeaderValue>,
+) -> rmcp::service::RunningService<rmcp::RoleClient, ()> {
     let url = format!("http://127.0.0.1:{}/mcp", server.port);
     let transport = StreamableHttpClientTransport::from_config(
         StreamableHttpClientTransportConfig::with_uri(url)
-            .auth_header(server.token.clone())
+            .auth_header(key.to_string())
             .custom_headers(headers),
     );
     ().serve(transport)
@@ -570,4 +658,231 @@ async fn run_tab_writes_go_through_the_write_policy() {
         [vec!["CREATE".to_string()]]
     );
     client.cancel().await.expect("close client");
+}
+
+type Client = rmcp::service::RunningService<rmcp::RoleClient, ()>;
+
+async fn call(client: &Client, name: &'static str, arguments: serde_json::Value) -> (bool, String) {
+    let arguments = match arguments {
+        serde_json::Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+    let result = client
+        .call_tool(CallToolRequestParams::new(name).with_arguments(arguments))
+        .await
+        .expect(name);
+    let text = result
+        .content
+        .iter()
+        .filter_map(|content| content.as_text().map(|text| text.text.clone()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    (result.is_error != Some(true), text)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_reaches_only_its_connections() {
+    let server = start_test_server().await;
+    let mut key = test_key("narrow", vec![1]);
+    key.writes = AccessKeyWrites::ReadOnly;
+    let secret = add_key(&server.app_database, &server.access, key).await;
+    let client = connect_with_key(&server, &secret, HashMap::new()).await;
+
+    let (ok, listed) = call(&client, "list_connections", serde_json::json!({})).await;
+    assert!(ok, "{listed}");
+    let listed: Vec<serde_json::Value> = serde_json::from_str(&listed).expect("json");
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0]["id"], 1);
+    assert_eq!(listed[0]["writes"], "refused");
+
+    let (ok, text) = call(
+        &client,
+        "run_sql",
+        serde_json::json!({ "connection_id": 2, "sql": "SELECT 1" }),
+    )
+    .await;
+    assert!(!ok);
+    assert!(text.contains("does not reach"), "{text}");
+    assert!(server.consents.lock().expect("lock").is_empty());
+
+    let (ok, text) = call(
+        &client,
+        "run_sql",
+        serde_json::json!({ "connection_id": 1, "sql": "CREATE TABLE t (id INTEGER)" }),
+    )
+    .await;
+    assert!(!ok);
+    assert!(text.contains("read only"), "{text}");
+    assert!(server.confirmations.lock().expect("lock").is_empty());
+
+    let (ok, text) = call(
+        &client,
+        "run_sql",
+        serde_json::json!({ "connection_id": 1, "sql": "SELECT 1" }),
+    )
+    .await;
+    assert!(ok, "{text}");
+    client.cancel().await.expect("close client");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_may_ask_for_another_connection() {
+    let server = start_test_server().await;
+    let mut key = test_key("asking", vec![1]);
+    key.ask_for_more = true;
+    let secret = add_key(&server.app_database, &server.access, key).await;
+    let run_on_other = serde_json::json!({ "connection_id": 2, "sql": "SELECT 1" });
+
+    let first = connect_with_key(&server, &secret, HashMap::new()).await;
+    let (_, listed) = call(&first, "list_connections", serde_json::json!({})).await;
+    let listed: Vec<serde_json::Value> = serde_json::from_str(&listed).expect("json");
+    let access_of = |id: i64| {
+        listed
+            .iter()
+            .find(|entry| entry["id"] == id)
+            .map(|entry| entry["access"].clone())
+    };
+    assert_eq!(access_of(1), Some(serde_json::json!("granted")));
+    assert_eq!(access_of(2), Some(serde_json::json!("ask")));
+
+    let (ok, text) = call(&first, "run_sql", run_on_other.clone()).await;
+    assert!(!ok);
+    assert!(text.contains("did not allow"), "{text}");
+
+    *server.consent_answer.lock().expect("lock") = ConnectionAnswer::Session;
+    let (ok, text) = call(&first, "run_sql", run_on_other.clone()).await;
+    assert!(ok, "{text}");
+    let (ok, _) = call(&first, "run_sql", run_on_other.clone()).await;
+    assert!(ok);
+    assert_eq!(
+        *server.consents.lock().expect("lock"),
+        ["other", "other"],
+        "the session does not ask twice"
+    );
+    assert_eq!(server.access.sessions()[0].connections.len(), 1);
+
+    *server.consent_answer.lock().expect("lock") = ConnectionAnswer::Always;
+    let second = connect_with_key(&server, &secret, HashMap::new()).await;
+    let (ok, _) = call(&second, "run_sql", run_on_other.clone()).await;
+    assert!(ok);
+    assert_eq!(server.consents.lock().expect("lock").len(), 3);
+    let keys = server
+        .app_database
+        .load_mcp_access_keys()
+        .await
+        .expect("load keys");
+    let asking = keys.iter().find(|key| key.name == "asking").expect("key");
+    assert_eq!(asking.connection_ids, [1, 2]);
+
+    let third = connect_with_key(&server, &secret, HashMap::new()).await;
+    let (ok, _) = call(&third, "run_sql", run_on_other).await;
+    assert!(ok);
+    assert_eq!(server.consents.lock().expect("lock").len(), 3);
+    for client in [first, second, third] {
+        client.cancel().await.expect("close client");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revoked_key_stops_at_once() {
+    let server = start_test_server().await;
+    let secret = add_key(
+        &server.app_database,
+        &server.access,
+        test_key("soon gone", Vec::new()),
+    )
+    .await;
+    let client = connect_with_key(&server, &secret, HashMap::new()).await;
+    let (ok, _) = call(&client, "list_connections", serde_json::json!({})).await;
+    assert!(ok);
+
+    let id = server
+        .access
+        .keys()
+        .iter()
+        .find(|key| key.name == "soon gone")
+        .expect("key")
+        .id;
+    server
+        .app_database
+        .revoke_mcp_access_key(id, 1)
+        .await
+        .expect("revoke");
+    server.access.set_keys(
+        server
+            .app_database
+            .load_mcp_access_keys()
+            .await
+            .expect("load"),
+    );
+
+    let refused = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}/mcp", server.port))
+        .header("Authorization", format!("Bearer {secret}"))
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .body("{}")
+        .send()
+        .await
+        .expect("request with a revoked key");
+    assert_eq!(refused.status(), reqwest::StatusCode::UNAUTHORIZED);
+    assert!(
+        client
+            .call_tool(CallToolRequestParams::new("list_connections"))
+            .await
+            .is_err(),
+        "a session already open stops too"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_terminal_opened_for_a_connection_reaches_only_it() {
+    let server = start_test_server().await;
+    let mut terminal_key = test_key("Terminal", Vec::new());
+    terminal_key.built_in = true;
+    server
+        .app_database
+        .save_mcp_access_key(&terminal_key)
+        .await
+        .expect("save terminal key");
+    server.access.set_keys(
+        server
+            .app_database
+            .load_mcp_access_keys()
+            .await
+            .expect("load"),
+    );
+    let terminal = uuid::Uuid::new_v4();
+    let secret = server.access.register_terminal(terminal, Some(2));
+    let client = connect_with_key(&server, &secret, HashMap::new()).await;
+
+    let (_, listed) = call(&client, "list_connections", serde_json::json!({})).await;
+    let listed: Vec<serde_json::Value> = serde_json::from_str(&listed).expect("json");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["id"], 2);
+
+    // The fake tab is on connection 1, so it is out of reach.
+    let (ok, tabs) = call(&client, "list_tabs", serde_json::json!({})).await;
+    assert!(ok);
+    assert_eq!(tabs.trim(), "[]");
+    let (ok, text) = call(
+        &client,
+        "set_active_tab",
+        serde_json::json!({ "tab": { "id": 42 } }),
+    )
+    .await;
+    assert!(!ok);
+    assert!(text.contains("does not reach"), "{text}");
+    assert!(server.consents.lock().expect("lock").is_empty());
+
+    assert_eq!(server.access.sessions().len(), 1);
+    assert_eq!(server.access.sessions()[0].terminal, Some(terminal));
+    server.access.forget_terminal(terminal);
+    assert!(
+        client
+            .call_tool(CallToolRequestParams::new("list_connections"))
+            .await
+            .is_err(),
+        "the key ends with its terminal"
+    );
 }

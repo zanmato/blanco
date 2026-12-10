@@ -492,18 +492,38 @@ exercises every backend against the compose servers.
 Each window has a panel of terminals under its editor (`terminal_panel.rs`),
 in tabs of their own and independent of the editor's. Hiding it keeps the
 shells. Beside the terminal toggle in the status bar, the MCP server's button
-(`mcp/controls.rs`) opens a popover that turns the server and its write policy
-on and off, copies its URL, token and `claude mcp add` command, and regenerates
-the token. The token is kept in the app database's `settings` table as the
-secret `mcp.token` (`load_secret_setting`, never in the bulk settings load) and
-stays the same across restarts, so an agent configured with it once keeps
-working. Regenerating saves a new one and restarts a running server. A dot on it
-shows a running (green) or failed (red) server. It and the settings page change
-the settings through `McpService::set_enabled` and `set_allow_writes_setting`,
-which apply and save them. The server starts after `windows::init`, since a
-failed start reports to the status bar. A shell carries `BLANCO_TERMINAL_ID`, which the workspace's MCP
-configs send as the `x-blanco-terminal` header. It only tells whose window the
-agent looks at, where another window may be in front.
+(`mcp/controls.rs`) opens a popover that turns the server on and off, lists the
+agents connected now and leads to the access keys. A dot on it shows a running
+(green) or failed (red) server. The server starts after `windows::init`, since
+a failed start reports to the status bar. A shell carries `BLANCO_TERMINAL_ID`,
+which the workspace's MCP configs send as the `x-blanco-terminal` header. It
+only tells whose window the agent looks at, where another window may be in
+front, and a terminal's key already says which terminal it is.
+
+Every request carries an access key (`mcp/access.rs`), checked by
+`require_bearer`, which puts the `Caller` in the request's extensions for the
+tools to read their `Grant` from. Keys live in the app database's
+`mcp_access_keys` (with `mcp_access_key_connections`, deleted with the
+connection) as a SHA-256 of the key, so a key is shown only when it is made.
+A key reaches all connections or a chosen list, handles writes as read only,
+ask first or allowed (production connections and DROP or TRUNCATE always
+ask), and sees all tabs, the tabs on its connections or none. With
+`ask_for_more`, a connection outside its reach makes Blanco ask the user
+(`McpRequest::ConfirmConnection`): once, for the MCP session, or always, which
+adds it to the key. The built in terminal key (`built_in`) cannot be revoked
+or deleted. Each terminal gets a key of its own from
+`AccessRegistry::register_terminal`, kept only in memory and passed in
+`BLANCO_MCP_TOKEN`, that follows the terminal key as it is at each request and
+ends when the terminal is dropped. A connection's menu opens a terminal whose
+key reaches that connection alone. The workspace configs read the key from
+the environment (`${BLANCO_MCP_TOKEN}`, `{env:BLANCO_MCP_TOKEN}`, Codex's
+`bearer_token_env_var`), so no file holds one. `AccessRegistry` is read on the
+tokio threads and changed on the foreground: after a change the keys are
+reloaded into it from the app database, and its change channel redraws the
+windows. It also lists the MCP sessions, taken off when rmcp drops a session's
+handler, and ends one through rmcp's session manager. The first start makes
+the terminal key from the old `mcp.allow_writes` switch and turns the old
+`mcp.token` setting into a key, then deletes both settings.
 
 Agents see the tab the user is in and name the tab they act on. `read_tab`
 without arguments follows the user: the active tab of that window, with its
