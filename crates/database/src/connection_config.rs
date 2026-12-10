@@ -483,27 +483,7 @@ impl ConnectionConfig {
                 url.to_string()
             }
             DatabaseType::MySQL => {
-                let mut conn_str = if let Some(password) = &self.password {
-                    if password.is_empty() {
-                        format!(
-                            "mysql://{}@{}:{}/{}",
-                            self.username, conn_host, conn_port, db_name
-                        )
-                    } else {
-                        format!(
-                            "mysql://{}:{}@{}:{}/{}",
-                            self.username, password, conn_host, conn_port, db_name
-                        )
-                    }
-                } else {
-                    format!(
-                        "mysql://{}@{}:{}/{}",
-                        self.username, conn_host, conn_port, db_name
-                    )
-                };
-
-                // Append SSL parameters for MySQL
-                let mut ssl_params = Vec::new();
+                let mut params = Vec::new();
                 if let Some(ssl_mode) = &self.ssl_mode {
                     // MySQL uses different ssl-mode parameter names
                     let mysql_mode = match ssl_mode.as_str() {
@@ -514,23 +494,18 @@ impl ConnectionConfig {
                         "verify-full" => "VERIFY_IDENTITY",
                         _ => ssl_mode.as_str(),
                     };
-                    ssl_params.push(format!("ssl-mode={}", mysql_mode));
+                    params.push(("ssl-mode", mysql_mode));
                 }
-                if let Some(ssl_key) = &self.ssl_key_path {
-                    ssl_params.push(format!("ssl-key={}", ssl_key));
+                for (key, path) in [
+                    ("ssl-key", &self.ssl_key_path),
+                    ("ssl-cert", &self.ssl_cert_path),
+                    ("ssl-ca", &self.ssl_ca_cert_path),
+                ] {
+                    if let Some(path) = path {
+                        params.push((key, path.as_str()));
+                    }
                 }
-                if let Some(ssl_cert) = &self.ssl_cert_path {
-                    ssl_params.push(format!("ssl-cert={}", ssl_cert));
-                }
-                if let Some(ssl_ca) = &self.ssl_ca_cert_path {
-                    ssl_params.push(format!("ssl-ca={}", ssl_ca));
-                }
-
-                if !ssl_params.is_empty() {
-                    conn_str = format!("{}?{}", conn_str, ssl_params.join("&"));
-                }
-
-                conn_str
+                self.server_url("mysql", conn_host, conn_port, db_name, &params)
             }
             DatabaseType::ClickHouse => {
                 // Allow the user to specify the scheme in the host field
@@ -606,44 +581,55 @@ impl ConnectionConfig {
                 }
             }
             DatabaseType::MsSql => {
-                let mut conn_str = if let Some(password) = &self.password {
-                    if password.is_empty() {
-                        format!(
-                            "mssql://{}@{}:{}/{}",
-                            self.username, conn_host, conn_port, db_name
-                        )
-                    } else {
-                        format!(
-                            "mssql://{}:{}@{}:{}/{}",
-                            self.username, password, conn_host, conn_port, db_name
-                        )
-                    }
-                } else {
-                    format!(
-                        "mssql://{}@{}:{}/{}",
-                        self.username, conn_host, conn_port, db_name
-                    )
-                };
-
                 let mut params = Vec::new();
                 if let Some(ssl_mode) = &self.ssl_mode {
                     // The UI exposes Off/On/Required, but the driver only treats
                     // true/yes/mandatory as "encrypt"; translate so the choice
                     // actually takes effect (anything but "Off" enables it).
                     let encrypt = !ssl_mode.eq_ignore_ascii_case("off");
-                    params.push(format!("encrypt={}", encrypt));
+                    params.push(("encrypt", if encrypt { "true" } else { "false" }));
                 }
                 if self.trust_server_certificate {
-                    params.push("trust_cert=true".to_string());
+                    params.push(("trust_cert", "true"));
                 }
-                if !params.is_empty() {
-                    conn_str = format!("{}?{}", conn_str, params.join("&"));
-                }
-
-                conn_str
+                self.server_url("mssql", conn_host, conn_port, db_name, &params)
             }
             DatabaseType::Redis => self.redis_connection_string(db_name, conn_host, conn_port),
         }
+    }
+
+    /// `scheme://user:password@host:port/database?params`, built through
+    /// `url::Url` so that a user name, password or database with `@`, `/`,
+    /// `#`, `?`, `%`, `\\` or spaces arrives as typed. The drivers decode them.
+    fn server_url(
+        &self,
+        scheme: &str,
+        host: &str,
+        port: u16,
+        database: &str,
+        params: &[(&str, &str)],
+    ) -> String {
+        let raw = format!("{scheme}://{host}:{port}");
+        let mut url = match url::Url::parse(&raw) {
+            Ok(url) => url,
+            Err(error) => {
+                tracing::warn!("Invalid {scheme} host {host:?}: {error}");
+                return raw;
+            }
+        };
+        if url.set_username(&self.username).is_err() {
+            tracing::warn!("{scheme} URL cannot carry a user name");
+        }
+        if let Some(password) = self.password.as_deref().filter(|p| !p.is_empty()) {
+            if url.set_password(Some(password)).is_err() {
+                tracing::warn!("{scheme} URL cannot carry a password");
+            }
+        }
+        url.set_path(&format!("/{}", encode_path_segment(database)));
+        if !params.is_empty() {
+            url.query_pairs_mut().extend_pairs(params);
+        }
+        url.to_string()
     }
 
     /// The URL the Redis driver reads (`redis::config`): fred's own scheme,
@@ -790,6 +776,19 @@ impl ConnectionConfig {
     pub fn ssh_port(&self) -> u16 {
         self.ssh_port.unwrap_or(22) as u16
     }
+}
+
+/// A database name as one path segment: `url::Url::set_path` leaves `/`,
+/// `?`, `#` and `%` alone, which would split the name or end the path.
+fn encode_path_segment(segment: &str) -> String {
+    const SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+        .add(b' ')
+        .add(b'/')
+        .add(b'?')
+        .add(b'#')
+        .add(b'%')
+        .add(b'\\');
+    percent_encoding::utf8_percent_encode(segment, SEGMENT).to_string()
 }
 
 #[cfg(test)]
@@ -1124,6 +1123,84 @@ mod tests {
                     .unwrap_or_else(|error| panic!("{mode}: {error}"));
             assert_eq!(ssl, encrypted, "{mode}");
         }
+    }
+
+    const AWKWARD_PASSWORD: &str = "p@ss/w:rd#1?%&+ \\";
+
+    fn decoded_password(conn_str: &str) -> String {
+        let url = url::Url::parse(conn_str).expect("url");
+        percent_encoding::percent_decode_str(url.password().expect("password"))
+            .decode_utf8_lossy()
+            .into_owned()
+    }
+
+    /// The MySQL URL carries the credentials, database and SSL settings so
+    /// that sqlx reads them back as typed.
+    #[test]
+    fn mysql_connection_string_encodes_its_parts() {
+        use sqlx::mysql::MySqlConnectOptions;
+        use std::str::FromStr as _;
+
+        let config = ConnectionConfig::new(
+            1,
+            "Test".to_string(),
+            DatabaseType::MySQL,
+            "db.example.com".to_string(),
+            3306,
+            "shop #1/eu".to_string(),
+            "app@eu".to_string(),
+            Some(AWKWARD_PASSWORD.to_string()),
+        )
+        .with_ssl_config(
+            Some("verify-full".to_string()),
+            None,
+            None,
+            Some("/home/me/certs & keys/ca+root.pem".to_string()),
+        );
+        let conn_str = config.connection_string(None, None, None);
+        let options = MySqlConnectOptions::from_str(&conn_str).expect("parses");
+        assert_eq!(options.get_host(), "db.example.com");
+        assert_eq!(options.get_username(), "app@eu");
+        assert_eq!(options.get_database(), Some("shop #1/eu"));
+        assert_eq!(decoded_password(&conn_str), AWKWARD_PASSWORD);
+        let url = url::Url::parse(&conn_str).expect("url");
+        let params: Vec<(String, String)> = url
+            .query_pairs()
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect();
+        assert_eq!(
+            params,
+            [
+                ("ssl-mode".to_string(), "VERIFY_IDENTITY".to_string()),
+                (
+                    "ssl-ca".to_string(),
+                    "/home/me/certs & keys/ca+root.pem".to_string()
+                ),
+            ]
+        );
+    }
+
+    /// A Windows style `DOMAIN\user` login and a password holding URL syntax
+    /// reach SQL Server as typed.
+    #[test]
+    fn mssql_connection_string_encodes_its_parts() {
+        let config = ConnectionConfig::new(
+            1,
+            "Test".to_string(),
+            DatabaseType::MsSql,
+            "db.example.com".to_string(),
+            1433,
+            "sales db".to_string(),
+            "CORP\\andreas".to_string(),
+            Some(AWKWARD_PASSWORD.to_string()),
+        );
+        let conn_str = config.connection_string(None, None, None);
+        assert_eq!(decoded_password(&conn_str), AWKWARD_PASSWORD);
+        let connection = mssql::MssqlConnection::from_connection_string(&conn_str).expect("parses");
+        assert_eq!(
+            blanco_core::Connection::get_display_name(&connection),
+            "CORP\\andreas@db.example.com:1433"
+        );
     }
 
     /// A password, user name, database and certificate path holding URL

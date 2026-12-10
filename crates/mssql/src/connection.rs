@@ -143,14 +143,21 @@ impl MssqlConnection {
 
         let host = parsed.host_str().unwrap_or("localhost").to_string();
         let port = parsed.port().unwrap_or(1433);
-        let username = parsed.username().to_string();
-        let password = parsed.password().unwrap_or("").to_string();
+        // `url` hands back the user name, password and database as they are
+        // written in the URL, percent encoded.
+        let decode = |text: &str| -> String {
+            percent_encoding::percent_decode_str(text)
+                .decode_utf8_lossy()
+                .into_owned()
+        };
+        let username = decode(parsed.username());
+        let password = decode(parsed.password().unwrap_or(""));
 
         if username.is_empty() {
             return Err(anyhow::anyhow!(t!("mssql.username_required")));
         }
 
-        let database = parsed.path().trim_start_matches('/').to_string();
+        let database = decode(parsed.path().trim_start_matches('/'));
         let initial_database = if database.is_empty() {
             None
         } else {

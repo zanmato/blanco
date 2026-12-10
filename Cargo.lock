@@ -5776,6 +5776,7 @@ dependencies = [
  "chrono",
  "env_logger",
  "futures",
+ "percent-encoding",
  "rust-i18n",
  "rust_decimal",
  "tiberius",

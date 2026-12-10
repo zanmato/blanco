@@ -13,7 +13,7 @@ pub mod connection;
 pub mod schema;
 
 // Re-export main types for convenience
-pub use connection::{MysqlConnection, MysqlConnectionKey};
+pub use connection::MysqlConnection;
 
 #[cfg(test)]
 #[allow(clippy::print_stdout, clippy::print_stderr)]

@@ -8,7 +8,7 @@ use blanco_core::{
 use futures::{Stream, StreamExt};
 use sqlx::{Column, Executor, Row};
 
-use super::{MysqlConnection, MysqlConnectionKey};
+use super::MysqlConnection;
 
 #[async_trait]
 impl Connection for MysqlConnection {
@@ -21,21 +21,14 @@ impl Connection for MysqlConnection {
     }
 
     async fn connect(&mut self, connection_string: &str) -> Result<(), anyhow::Error> {
-        // Parse and validate the connection string to extract server details
-        let key = MysqlConnectionKey::from_connection_string(connection_string)?;
-        self.host = key.host;
-        self.port = key.port;
-        self.username = key.username.clone();
-        self.password = key.password.clone();
-        self.server_connection_string = connection_string.to_string();
-
-        // Update display name
-        self.display_name =
-            Self::generate_server_display_name(&self.username, &self.host, self.port);
+        let options = super::connect_options(connection_string)?;
+        self.display_name = Self::generate_server_display_name(&options);
+        let database = options.get_database().map(str::to_string);
+        self.options = options;
 
         // Test connection by creating a pool for the initial database
-        if !key.database.is_empty() {
-            self.get_or_create_pool(&key.database).await?;
+        if let Some(database) = database {
+            self.get_or_create_pool(&database).await?;
         }
 
         Ok(())
@@ -50,14 +43,14 @@ impl Connection for MysqlConnection {
 
         // MySQL allows connecting without a default database.
         let database = self.initial_database.as_deref().unwrap_or("");
-        let connection_string = self.generate_database_connection_string(database);
+        let options = self.database_options(database);
         let timeout = blanco_core::connect_timeout();
 
         // Bound the connect so an unreachable host fails fast. `smol::Timer` is
         // driven by the global async-io reactor, so it works even though this
         // runs on the tokio runtime.
         let connect = async {
-            sqlx::mysql::MySqlConnection::connect(&connection_string)
+            sqlx::mysql::MySqlConnection::connect_with(&options)
                 .await
                 .map_err(|e| blanco_core::tag_sqlx(e).context(t!("mysql.connect_failed")))
         };

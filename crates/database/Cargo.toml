@@ -36,12 +36,12 @@ serde = { workspace = true }
 # UUID for generating unique IDs
 uuid = { workspace = true }
 url = { workspace = true }
+percent-encoding = "2"
 dirs = { workspace = true }
 
 [dev-dependencies]
 tokio-test = "0.4"
 tempfile = { workspace = true }
-percent-encoding = "2"
 sqlx = { workspace = true, features = ["postgres", "runtime-tokio"] }
 
 [lints]

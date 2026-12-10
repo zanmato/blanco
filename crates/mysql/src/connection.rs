@@ -4,7 +4,7 @@ use anyhow::Result;
 use blanco_core::connection_trait::ColumnType;
 use smol::lock::RwLock;
 use sqlx::Row;
-use sqlx::mysql::MySqlPoolOptions;
+use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -12,121 +12,32 @@ use std::sync::Arc;
 /// This uses SQLX directly to provide a unified interface with database-specific connection pools
 pub struct MysqlConnection {
     pools: Arc<RwLock<HashMap<String, sqlx::MySqlPool>>>, // database_name -> connection pool
-    host: String,
-    port: u16,
-    username: String,
-    password: Option<String>,
+    /// What the connection string names, credentials decoded and its SSL
+    /// parameters included. Each pool sets its own database on a copy.
+    options: MySqlConnectOptions,
     display_name: String,
-    server_connection_string: String, // Connection string without database
     initial_database: Option<String>, // Original database from connection string
     /// Whether the server is MySQL or MariaDB, asked once.
     server_variant: Arc<RwLock<Option<blanco_core::ServerVariant>>>,
 }
 
-/// Connection key for MySQL connections
-#[derive(Debug, Clone, Hash, PartialEq, Eq)]
-pub struct MysqlConnectionKey {
-    pub host: String,
-    pub port: u16,
-    pub database: String,
-    pub username: String,
-    pub password: Option<String>,
-}
-
-impl MysqlConnectionKey {
-    pub fn new(
-        host: String,
-        port: u16,
-        database: String,
-        username: String,
-        password: Option<String>,
-    ) -> Self {
-        Self {
-            host,
-            port,
-            database,
-            username,
-            password,
-        }
+/// The options a connection string names. sqlx decodes the user name,
+/// password and database and reads the SSL parameters, so they arrive as
+/// typed, including characters a URL has to encode.
+pub(crate) fn connect_options(connection_string: &str) -> Result<MySqlConnectOptions> {
+    let url = url::Url::parse(connection_string)?;
+    if url.scheme() != "mysql" {
+        return Err(anyhow::anyhow!(t!("mysql.invalid_scheme")));
     }
-
-    /// Parse connection string from URL format
-    pub fn from_connection_string(connection_string: &str) -> Result<Self> {
-        let url = url::Url::parse(connection_string)?;
-
-        if url.scheme() != "mysql" {
-            return Err(anyhow::anyhow!(t!("mysql.invalid_scheme")));
-        }
-
-        let host = url.host_str().unwrap_or("localhost").to_string();
-        let port = url.port().unwrap_or(3306);
-        let username = url.username().to_string();
-        let password = url.password().map(|p| p.to_string());
-
-        // Get database from path (remove leading /)
-        let database = if !url.path().is_empty() {
-            url.path().trim_start_matches('/').to_string()
-        } else {
-            return Err(anyhow::anyhow!(t!("mysql.database_required")));
-        };
-
-        if username.is_empty() {
-            return Err(anyhow::anyhow!(t!("mysql.username_required")));
-        }
-
-        if database.is_empty() {
-            return Err(anyhow::anyhow!(t!("mysql.database_required")));
-        }
-
-        Ok(MysqlConnectionKey {
-            host,
-            port,
-            database,
-            username,
-            password,
-        })
+    // sqlx would fall back to `root` for a URL without a user.
+    if url.username().is_empty() {
+        return Err(anyhow::anyhow!(t!("mysql.username_required")));
     }
-
-    pub fn to_connection_string(&self) -> String {
-        if let Some(password) = &self.password {
-            format!(
-                "mysql://{}:{}@{}:{}/{}",
-                self.username, password, self.host, self.port, self.database
-            )
-        } else {
-            format!(
-                "mysql://{}@{}:{}/{}",
-                self.username, self.host, self.port, self.database
-            )
-        }
+    let options: MySqlConnectOptions = connection_string.parse()?;
+    if options.get_database().is_none_or(str::is_empty) {
+        return Err(anyhow::anyhow!(t!("mysql.database_required")));
     }
-
-    /// Generate server connection string (without database)
-    pub fn to_server_connection_string(&self) -> String {
-        if let Some(password) = &self.password {
-            format!(
-                "mysql://{}:{}@{}:{}",
-                self.username, password, self.host, self.port
-            )
-        } else {
-            format!("mysql://{}@{}:{}", self.username, self.host, self.port)
-        }
-    }
-
-    /// Generate connection string for a specific database
-    pub fn to_database_connection_string(&self, database: &str) -> String {
-        if let Some(password) = &self.password {
-            format!(
-                "mysql://{}:{}@{}:{}/{}",
-                self.username, password, self.host, self.port, database
-            )
-        } else {
-            format!(
-                "mysql://{}@{}:{}/{}",
-                self.username, self.host, self.port, database
-            )
-        }
-    }
+    Ok(options)
 }
 
 impl MysqlConnection {
@@ -157,43 +68,32 @@ impl MysqlConnection {
 
     /// Create a new MySQL connection from a connection string
     pub fn from_connection_string(connection_string: &str) -> Result<Self> {
-        let connection_key = MysqlConnectionKey::from_connection_string(connection_string)?;
-        let display_name = Self::generate_server_display_name(
-            &connection_key.username,
-            &connection_key.host,
-            connection_key.port,
-        );
-        let server_connection_string = connection_key.to_server_connection_string();
-
+        let options = connect_options(connection_string)?;
         Ok(Self {
             pools: Arc::new(RwLock::new(HashMap::new())),
-            host: connection_key.host,
-            port: connection_key.port,
-            username: connection_key.username.clone(),
-            password: connection_key.password.clone(),
-            display_name,
-            server_connection_string,
-            initial_database: Some(connection_key.database),
+            display_name: Self::generate_server_display_name(&options),
+            initial_database: options.get_database().map(str::to_string),
+            options,
             server_variant: Arc::new(RwLock::new(None)),
         })
     }
 
-    fn generate_server_display_name(username: &str, host: &str, port: u16) -> String {
-        format!("MySQL - {}@{}:{}", username, host, port)
+    fn generate_server_display_name(options: &MySqlConnectOptions) -> String {
+        format!(
+            "MySQL - {}@{}:{}",
+            options.get_username(),
+            options.get_host(),
+            options.get_port()
+        )
     }
 
-    /// Generate connection string for a specific database
-    fn generate_database_connection_string(&self, database: &str) -> String {
-        if let Some(password) = &self.password {
-            format!(
-                "mysql://{}:{}@{}:{}/{}",
-                self.username, password, self.host, self.port, database
-            )
+    /// The connection's options for one database, or for none when it is
+    /// empty, which MySQL allows.
+    fn database_options(&self, database: &str) -> MySqlConnectOptions {
+        if database.is_empty() {
+            self.options.clone()
         } else {
-            format!(
-                "mysql://{}@{}:{}/{}",
-                self.username, self.host, self.port, database
-            )
+            self.options.clone().database(database)
         }
     }
 
@@ -215,7 +115,7 @@ impl MysqlConnection {
             return Ok(pool.clone());
         }
 
-        let connection_string = self.generate_database_connection_string(database_name);
+        let options = self.database_options(database_name);
         let pool = MySqlPoolOptions::new()
             .max_connections(5)
             // sqlx pings a pooled connection before handing it out, which
@@ -226,7 +126,7 @@ impl MysqlConnection {
             // Bound how long acquiring (and therefore establishing) a connection
             // may take so an unreachable host fails fast instead of hanging.
             .acquire_timeout(blanco_core::connect_timeout())
-            .connect(&connection_string)
+            .connect_with(options)
             .await
             .map_err(blanco_core::tag_sqlx)?;
 
@@ -237,22 +137,10 @@ impl MysqlConnection {
 
     /// Get MySQL database name from connection string
     pub fn get_database_name_from_connection_string(connection_string: &str) -> Result<String> {
-        let url = url::Url::parse(connection_string)?;
-
-        // Get database from path (remove leading /)
-        let database = if !url.path().is_empty() {
-            url.path().trim_start_matches('/').to_string()
-        } else {
-            return Err(anyhow::anyhow!(t!(
-                "mysql.no_database_in_connection_string"
-            )));
-        };
-
-        if database.is_empty() {
-            return Err(anyhow::anyhow!(t!("mysql.database_required")));
-        }
-
-        Ok(database)
+        connect_options(connection_string)?
+            .get_database()
+            .map(str::to_string)
+            .ok_or_else(|| anyhow::anyhow!(t!("mysql.no_database_in_connection_string")))
     }
 
     /// Handle MySQL integer types using the raw type name (already uppercased)

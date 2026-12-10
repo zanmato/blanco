@@ -17,6 +17,7 @@ tokio = { workspace = true }
 futures = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }
+percent-encoding = "2"
 chrono = { workspace = true }
 uuid = { workspace = true }
 
