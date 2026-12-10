@@ -27,6 +27,11 @@ All notable changes to this project will be documented in this file.
   use, such as socket connections or other drivers, are listed and skipped
 - A snippet's trigger can be limited to database types, so a PostgreSQL
   maintenance query is offered only in PostgreSQL and CockroachDB tabs
+- SSH tunnels reach hosts that ask for a password or a one time code by
+  keyboard interactive sign in, also after a key. Blanco answers a password
+  question with the connection's SSH password and asks you anything else, as
+  the host words it. Hosts that offer only post quantum key exchange connect
+  too
 
 ### Changes
 
@@ -38,12 +43,33 @@ All notable changes to this project will be documented in this file.
   a trigger does, checks the word as it is typed and saves it at once. The
   snippets sidebar marks snippets with a trigger by its word, and the
   connection icons of the database types it is limited to
+- The MCP server keeps its token across restarts, so an agent set up once
+  keeps working. Regenerate token in the MCP popover makes a new one
+- Stop and the query timeout stop the statement on the server too, in every
+  database, rather than leaving it running there
+- MySQL and MariaDB keep one session per database, as PostgreSQL does, so
+  `SET`, temporary tables and transactions carry over from one run to the
+  next. Runs on the same database take turns
+- An agent's `run_sql` and `explain_query` stop at the query timeout, and
+  when the agent cancels the call
 
 ### Fixes
 
 - Blanco no longer crashes at startup when the MCP server is enabled and its
   port is taken. The status bar reports the failure instead
 - The Update button in the title bar lines up with the command palette field
+- MySQL and SQL Server connections log in with passwords holding `@`, `/`,
+  `#`, `?` or `%`, and MySQL connections use their SSL settings
+- DECIMAL values wider than 28 digits show every digit. SQL Server failed
+  the query and MySQL showed NULL
+- Closing a tab, a window or Blanco asks first when a result grid holds edits
+  that are not committed, which used to be lost without a word
+- SQL Server `sql_variant` columns show their values, and `geography` and
+  `hierarchyid` columns their bytes, where the query used to fail
+- Table completion on PostgreSQL leaves out partitions, offering a
+  partitioned table once
+- JSON export keeps every digit of large and decimal numbers
+- A query with deeply nested function calls no longer freezes the window
 
 ## [0.1.7] - 2026-12-01
 
