@@ -1464,10 +1464,19 @@ impl BlancoApp {
 
     /// Whether the window may close now. Closing one of several windows
     /// discards its tabs, so unsaved changes to their files are asked about
-    /// first. The last window closing quits, which keeps the tabs.
+    /// first. The last window closing quits, which keeps the tabs but not
+    /// edits in their results that are not committed, which are asked about.
     pub(crate) fn may_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.close_confirmed || crate::windows::count(cx) <= 1 {
+        if self.close_confirmed {
             return true;
+        }
+        if crate::windows::count(cx) <= 1 {
+            let names = self.editor_panel.read(cx).result_edit_tab_names(cx);
+            if names.is_empty() {
+                return true;
+            }
+            Self::confirm_quit_discarding_edits(names, window, cx);
+            return false;
         }
         let unsaved = self.editor_panel.read(cx).unsaved_tab_names(cx);
         if unsaved.is_empty() {
@@ -1970,9 +1979,61 @@ impl BlancoApp {
         &self.open_tabs_panel
     }
 
-    fn on_quit(&mut self, _: &Quit, _window: &mut Window, cx: &mut Context<Self>) {
-        McpService::stop(cx);
-        cx.quit();
+    fn on_quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
+        let names: Vec<String> = crate::windows::apps(cx)
+            .iter()
+            .flat_map(|app| {
+                app.read(cx)
+                    .editor_panel()
+                    .read(cx)
+                    .result_edit_tab_names(cx)
+            })
+            .collect();
+        if names.is_empty() {
+            McpService::stop(cx);
+            cx.quit();
+        } else {
+            Self::confirm_quit_discarding_edits(names, window, cx);
+        }
+    }
+
+    /// Ask before quitting while the results of the tabs `names` hold edits
+    /// not yet committed, which quitting loses.
+    fn confirm_quit_discarding_edits(names: Vec<String>, window: &mut Window, cx: &mut App) {
+        let message = match names.as_slice() {
+            [name] => t!("shell.quit_with_edits.edits_one", name = name).into_owned(),
+            names => t!(
+                "shell.quit_with_edits.edits_other",
+                count = names.len(),
+                names = names.join(", ")
+            )
+            .into_owned(),
+        };
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog
+                .title(SharedString::from(t!("shell.quit_with_edits.title")))
+                .child(message.clone())
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            DialogClose::new().child(
+                                Button::new("quit-with-edits-cancel")
+                                    .label(t!("shell.common.cancel"))
+                                    .outline(),
+                            ),
+                        )
+                        .child(
+                            Button::new("quit-with-edits-quit")
+                                .danger()
+                                .label(t!("shell.quit_with_edits.quit"))
+                                .on_click(|_, window, cx| {
+                                    window.close_dialog(cx);
+                                    McpService::stop(cx);
+                                    cx.quit();
+                                }),
+                        ),
+                )
+        });
     }
 
     fn toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {

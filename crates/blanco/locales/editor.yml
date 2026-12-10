@@ -338,6 +338,15 @@ editor:
     structure_stays_open:
       en: "Tables with structure changes not yet applied stay open when you save."
       sv: "Tabeller med strukturändringar som inte har körts än förblir öppna när du sparar."
+    result_edits_stay_open:
+      en: "Tabs with edits in their results not yet committed stay open when you save."
+      sv: "Flikar med ändringar i resultaten som inte har sparats till databasen förblir öppna när du sparar."
+    discard_result_edits_title:
+      en: "Discard edits in %{name}?"
+      sv: "Släng ändringarna i %{name}?"
+    discard_result_edits_message:
+      en: "The edits in the results that you have not committed are lost if you close the tab."
+      sv: "Ändringarna i resultaten som du inte har sparat till databasen går förlorade om du stänger fliken."
     save:
       en: "Save"
       sv: "Spara"

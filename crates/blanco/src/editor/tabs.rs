@@ -186,20 +186,35 @@ impl TabType {
         }
     }
 
-    /// What closing the tab loses, by name: a file with unsaved changes, or
-    /// a table with structure changes not yet applied.
+    /// What closing the tab loses, by name: a file with unsaved changes, a
+    /// tab whose results hold edits not yet committed, or a table with
+    /// structure changes not yet applied.
     pub fn unsaved_name(&self, cx: &App) -> Option<String> {
         match self {
             TabType::TableStructure(tab) => {
                 let tab = tab.read(cx);
                 tab.has_pending_changes(cx).then(|| tab.title.clone())
             }
-            _ => self
-                .connection_tab()
-                .and_then(|tab| tab.file.as_ref())
-                .filter(|file| file.dirty)
-                .map(TabFile::name),
+            _ => {
+                let tab = self.connection_tab()?;
+                tab.file
+                    .as_ref()
+                    .filter(|file| file.dirty)
+                    .map(TabFile::name)
+                    .or_else(|| {
+                        tab.results_panel
+                            .read(cx)
+                            .has_pending_changes(cx)
+                            .then(|| tab.title.clone())
+                    })
+            }
         }
+    }
+
+    /// Whether the tab's results hold edits not yet committed.
+    pub fn has_result_edits(&self, cx: &App) -> bool {
+        self.connection_tab()
+            .is_some_and(|tab| tab.results_panel.read(cx).has_pending_changes(cx))
     }
 
     /// The connection this tab works against, `None` for connection-less tabs

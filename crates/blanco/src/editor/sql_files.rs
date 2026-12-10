@@ -19,6 +19,7 @@ use super::table_structure::TableStructureTab;
 use super::tabs::{TabFile, TabType, file_name};
 use super::{EditorPanel, TabCreationParams};
 use crate::result_ext::ResultExt as _;
+use crate::results_panel::ResultsPanel;
 use blanco_core::ConnectionContext;
 
 /// Files larger than this open with a pointer to Run SQL File instead, which
@@ -331,8 +332,9 @@ impl EditorPanel {
         }
     }
 
-    /// Close the tab, asking first when it has unsaved changes to its file
-    /// or structure changes not yet applied.
+    /// Close the tab, asking first when it has unsaved changes to its file,
+    /// edits in its results not yet committed, or structure changes not yet
+    /// applied.
     pub fn request_close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(TabType::TableStructure(structure)) = self.tabs.get(ix)
             && structure.read(cx).has_pending_changes(cx)
@@ -341,6 +343,25 @@ impl EditorPanel {
             self.confirm_discard_structure_changes(structure, window, cx);
             return;
         }
+        if let Some(tab) = self.tabs.get(ix).and_then(TabType::connection_tab)
+            && tab.results_panel.read(cx).has_pending_changes(cx)
+        {
+            let results = tab.results_panel.clone();
+            let title = tab.title.clone();
+            self.confirm_discard_result_edits(results, title, window, cx);
+            return;
+        }
+        self.close_tab_asking_about_file(ix, window, cx);
+    }
+
+    /// Close the tab, asking first whether to save its file when it has
+    /// unsaved changes.
+    fn close_tab_asking_about_file(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let unsaved = self
             .tabs
             .get(ix)
@@ -406,6 +427,59 @@ impl EditorPanel {
 }
 
 impl EditorPanel {
+    /// Ask before closing a tab whose results hold edits not yet committed.
+    /// Discarding them goes on to close the tab, which still asks about an
+    /// unsaved file.
+    fn confirm_discard_result_edits(
+        &mut self,
+        results: Entity<ResultsPanel>,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let weak = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let weak = weak.clone();
+            let results = results.clone();
+            dialog
+                .title(t!(
+                    "editor.unsaved.discard_result_edits_title",
+                    name = title
+                ))
+                .child(t!("editor.unsaved.discard_result_edits_message"))
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            DialogClose::new().child(
+                                Button::new("close-result-edits-cancel")
+                                    .label(t!("editor.cancel"))
+                                    .outline(),
+                            ),
+                        )
+                        .child(
+                            Button::new("close-result-edits-discard")
+                                .danger()
+                                .label(t!("editor.unsaved.discard_and_close"))
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    // Found again by its results: other tabs
+                                    // may have moved while the dialog was open.
+                                    weak.update(cx, |this, cx| {
+                                        let ix = this.tabs.iter().position(|tab| {
+                                            tab.connection_tab()
+                                                .is_some_and(|tab| tab.results_panel == results)
+                                        });
+                                        if let Some(ix) = ix {
+                                            this.close_tab_asking_about_file(ix, window, cx);
+                                        }
+                                    })
+                                    .log_err();
+                                }),
+                        ),
+                )
+        });
+    }
+
     fn confirm_discard_structure_changes(
         &mut self,
         structure: Entity<TableStructureTab>,

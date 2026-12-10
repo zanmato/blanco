@@ -76,6 +76,19 @@ shell:
     unsaved_other:
       en: "Your changes in %{count} tabs are lost if you close the window: %{names}."
       sv: "Dina ändringar i %{count} flikar går förlorade om du stänger fönstret: %{names}."
+  quit_with_edits:
+    title:
+      en: "Quit and discard edits?"
+      sv: "Avsluta och släng ändringar?"
+    quit:
+      en: "Quit"
+      sv: "Avsluta"
+    edits_one:
+      en: "The edits in the results of %{name} are not committed and are lost when Blanco quits."
+      sv: "Ändringarna i resultaten i %{name} är inte sparade till databasen och går förlorade när Blanco avslutas."
+    edits_other:
+      en: "The edits in the results of %{count} tabs are not committed and are lost when Blanco quits: %{names}."
+      sv: "Ändringarna i resultaten i %{count} flikar är inte sparade till databasen och går förlorade när Blanco avslutas: %{names}."
   mcp_write:
     title_environment:
       en: "An agent wants to write to %{environment}"

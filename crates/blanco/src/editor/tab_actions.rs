@@ -174,6 +174,16 @@ impl EditorPanel {
             .collect()
     }
 
+    /// The titles of the tabs whose results hold edits not yet committed.
+    /// Quitting keeps the tabs and their files but not these edits.
+    pub(crate) fn result_edit_tab_names(&self, cx: &App) -> Vec<String> {
+        self.tabs
+            .iter()
+            .filter(|tab| tab.has_result_edits(cx))
+            .map(|tab| tab.title(cx))
+            .collect()
+    }
+
     #[cfg(test)]
     pub(crate) fn tab_db_id(&self, ix: usize) -> Option<i64> {
         self.tabs.get(ix).and_then(TabType::db_id)
@@ -333,6 +343,11 @@ impl EditorPanel {
                 .iter()
                 .any(|tab| matches!(tab, TabType::TableStructure(_)) && tab.view_id() == *id)
         });
+        let has_result_edits = unsaved.iter().any(|(id, _)| {
+            self.tabs
+                .iter()
+                .any(|tab| tab.view_id() == *id && tab.has_result_edits(cx))
+        });
 
         let unsaved_ids: Vec<EntityId> = unsaved.iter().map(|(id, _)| *id).collect();
         let weak = cx.entity().downgrade();
@@ -363,6 +378,9 @@ impl EditorPanel {
                         .child(t!("editor.unsaved.tabs_message"))
                         .when(has_structure, |this| {
                             this.child(t!("editor.unsaved.structure_stays_open"))
+                        })
+                        .when(has_result_edits, |this| {
+                            this.child(t!("editor.unsaved.result_edits_stay_open"))
                         }),
                 )
                 .footer(
@@ -393,7 +411,8 @@ impl EditorPanel {
     }
 
     /// Close the tabs after the save prompt was answered. With `save` the
-    /// unsaved tabs are written first, and those that could not be stay open.
+    /// unsaved tabs are written first, and those that could not be stay open,
+    /// as do tabs whose results hold edits, which saving cannot keep.
     fn answer_close(
         &mut self,
         ids: &[EntityId],
@@ -406,7 +425,11 @@ impl EditorPanel {
         let mut ids = ids.to_vec();
         if save {
             for id in unsaved {
-                if !self.save_tab_file(*id, window, cx) {
+                let has_result_edits = self
+                    .tabs
+                    .iter()
+                    .any(|tab| tab.view_id() == *id && tab.has_result_edits(cx));
+                if !self.save_tab_file(*id, window, cx) || has_result_edits {
                     ids.retain(|other| other != id);
                 }
             }

@@ -85,6 +85,58 @@ async fn test_inline_edit_commits_via_finalize(cx: &mut TestAppContext) {
     );
 }
 
+/// Edits in a tab's results that are not committed count as unsaved:
+/// closing the tab asks first, and quitting names the tab.
+#[gpui::test]
+async fn test_closing_a_tab_with_result_edits_asks_first(cx: &mut TestAppContext) {
+    let harness = TestHarness::new(cx);
+    let mut cx = VisualTestContext::from_window(harness.window_handle.into(), cx);
+
+    let results_panel = setup_editable_table(&harness, &mut cx).await;
+    let table_state = results_panel.read_with(&cx, |panel, _| panel.table_state().clone());
+    results_panel.update_in(&mut cx, |panel, window, cx| {
+        panel.start_cell_edit(0, 1, window, cx);
+    });
+    cx.run_until_parked();
+    let input = table_state.read_with(&cx, |state, _| {
+        match state
+            .delegate()
+            .edit_state
+            .get_editing_input()
+            .expect("editing input should exist")
+        {
+            CellInput::Inline(input) => input,
+            CellInput::Expanded(_) => panic!("a fresh cell edit is inline"),
+        }
+    });
+    input.update_in(&mut cx, |input, window, cx| {
+        input.replace_all("not committed", window, cx);
+    });
+    cx.run_until_parked();
+    results_panel.update(&mut cx, |panel, cx| panel.finalize_active_cell_edit(cx));
+    cx.run_until_parked();
+
+    let (tab_count, title) = harness
+        .editor_panel
+        .update_in(&mut cx, |panel, window, cx| {
+            let titles = panel.tab_titles(cx);
+            let ix = panel.active_tab_index();
+            let title = titles[ix].clone();
+            panel.request_close_tab(ix, window, cx);
+            (titles.len(), title)
+        });
+    cx.run_until_parked();
+    harness.editor_panel.read_with(&cx, |panel, cx| {
+        assert_eq!(
+            panel.tab_titles(cx).len(),
+            tab_count,
+            "the tab stays open until answered"
+        );
+        assert_eq!(panel.unsaved_tab_names(cx), std::slice::from_ref(&title));
+        assert_eq!(panel.result_edit_tab_names(cx), std::slice::from_ref(&title));
+    });
+}
+
 /// A new row in a table with column defaults must omit untouched default
 /// columns from the INSERT (so the server default applies), and a successful
 /// commit must re-run the original query so server-generated values replace
