@@ -332,13 +332,15 @@ impl MysqlConnection {
             return Some(v.format("%Y-%m-%d").to_string());
         }
 
-        // TIME
+        // TIME is a duration, from -838:59:59 to 838:59:59, which
+        // `NaiveTime` cannot hold.
         if raw_type.contains("TIME")
             && !raw_type.contains("DATETIME")
             && !raw_type.contains("TIMESTAMP")
-            && let Ok(Some(v)) = row.try_get::<Option<chrono::NaiveTime>, _>(column_index)
+            && let Ok(Some(v)) =
+                row.try_get::<Option<sqlx::mysql::types::MySqlTime>, _>(column_index)
         {
-            return Some(v.format("%H:%M:%S").to_string());
+            return Some(format_mysql_time(&v));
         }
 
         // DATETIME, TIMESTAMP — sqlx decodes TIMESTAMP as DateTime<Utc>
@@ -347,12 +349,12 @@ impl MysqlConnection {
             && let Ok(Some(v)) =
                 row.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>(column_index)
         {
-            return Some(v.format("%Y-%m-%d %H:%M:%S").to_string());
+            return Some(v.format("%Y-%m-%d %H:%M:%S%.f").to_string());
         }
         if raw_type.contains("DATETIME")
             && let Ok(Some(v)) = row.try_get::<Option<chrono::NaiveDateTime>, _>(column_index)
         {
-            return Some(v.format("%Y-%m-%d %H:%M:%S").to_string());
+            return Some(v.format("%Y-%m-%d %H:%M:%S%.f").to_string());
         }
 
         // YEAR — sqlx may decode as u16, i16, i32, or u32 depending on driver version.
@@ -393,7 +395,7 @@ impl MysqlConnection {
             .map(|s| s.to_uppercase())
             .unwrap_or_default();
 
-        match column_type {
+        let decoded = match column_type {
             ColumnType::Integer => self.handle_integer_type(row, column_index, &raw_type),
             ColumnType::UnsignedInteger => {
                 self.handle_unsigned_integer_type(row, column_index, &raw_type)
@@ -424,6 +426,13 @@ impl MysqlConnection {
                 }
                 None
             }
+            // BIT(n) holds n bits, which sqlx's bool decoding reduces to
+            // whether any is set.
+            ColumnType::Unknown if raw_type.starts_with("BIT") => row
+                .try_get_unchecked::<Option<u64>, _>(column_index)
+                .ok()
+                .flatten()
+                .map(|v| v.to_string()),
             ColumnType::Unknown => {
                 // Fallback for unknown types
                 if let Ok(Some(v)) = row.try_get::<Option<bool>, _>(column_index) {
@@ -441,8 +450,90 @@ impl MysqlConnection {
                 None
             }
             _ => None,
+        };
+        if decoded.is_some() {
+            return decoded;
+        }
+        // A value no decoder above takes (zero dates, GEOMETRY, a type sqlx
+        // does not know) is shown as the server sent it, never as NULL.
+        raw_value_text(row, column_index, column_type, &raw_type)
+    }
+}
+
+/// The bytes of a value as text: the server's own text on the text protocol,
+/// `0x` hex when they are not UTF-8. `None` only for SQL NULL.
+fn raw_value_text(
+    row: &sqlx::mysql::MySqlRow,
+    column_index: usize,
+    column_type: ColumnType,
+    raw_type: &str,
+) -> Option<String> {
+    // Read without `Option`, since sqlx takes a zero date in the binary
+    // protocol (a length byte of 0) for NULL. Only a value without bytes
+    // fails to decode as them.
+    match row.try_get_unchecked::<Vec<u8>, _>(column_index) {
+        Ok(bytes)
+            if column_type == ColumnType::DateTime
+                && let Some(text) = binary_date_text(
+                    &bytes,
+                    raw_type.contains("DATETIME") || raw_type.contains("TIMESTAMP"),
+                ) =>
+        {
+            Some(text)
+        }
+        Ok(bytes) => Some(match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(error) => blanco_core::binary::encode(error.as_bytes()),
+        }),
+        Err(_)
+            if row
+                .try_get_raw(column_index)
+                .is_ok_and(|value| sqlx::ValueRef::is_null(&value)) =>
+        {
+            None
+        }
+        Err(error) => Some(format!("[!{raw_type}: cannot read raw value: {error}]")),
+    }
+}
+
+/// A DATE, DATETIME or TIMESTAMP in the binary protocol's layout, which
+/// chrono cannot hold when a part is zero (`2024-00-00`), written as the text
+/// protocol writes it. The layout is a length byte (0, 4, 7 or 11), then as
+/// many bytes of year (two, little endian), month, day, hour, minute, second
+/// and microseconds (four), the parts left out being zero. Text starts with
+/// a digit, so it is never taken for one.
+fn binary_date_text(bytes: &[u8], with_time: bool) -> Option<String> {
+    let (&length, parts) = bytes.split_first()?;
+    if usize::from(length) != parts.len() || !matches!(length, 0 | 4 | 7 | 11) {
+        return None;
+    }
+    let part = |index: usize| parts.get(index).copied().unwrap_or_default();
+    let year = u16::from_le_bytes([part(0), part(1)]);
+    let mut text = format!("{year:04}-{:02}-{:02}", part(2), part(3));
+    if with_time {
+        text.push_str(&format!(" {:02}:{:02}:{:02}", part(4), part(5), part(6)));
+        let microseconds = u32::from_le_bytes([part(7), part(8), part(9), part(10)]);
+        if microseconds != 0 {
+            text.push_str(&format!(".{microseconds:06}"));
         }
     }
+    Some(text)
+}
+
+/// A TIME value as MySQL writes it: at least two hour digits, a sign when
+/// negative and microseconds when there are any.
+fn format_mysql_time(time: &sqlx::mysql::types::MySqlTime) -> String {
+    let sign = if time.is_negative() { "-" } else { "" };
+    let mut text = format!(
+        "{sign}{:02}:{:02}:{:02}",
+        time.hours(),
+        time.minutes(),
+        time.seconds()
+    );
+    if time.microseconds() != 0 {
+        text.push_str(&format!(".{:06}", time.microseconds()));
+    }
+    text
 }
 
 /// The id of the session `connection` is, which a run cancelled from another

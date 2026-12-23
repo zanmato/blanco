@@ -389,6 +389,44 @@ mod tests {
         Ok(())
     }
 
+    /// A column holds whatever was stored in it, and dates stay as stored.
+    #[tokio::test]
+    async fn test_values_of_another_type_than_their_column_show()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_file = NamedTempFile::new()?;
+        let path = temp_file.path().to_string_lossy().to_string();
+        let connection_string = format!("sqlite:{}", path);
+
+        let mut connection = crate::SqliteConnection::new(connection_string.clone())?;
+        connection.connect(&connection_string).await?;
+
+        let results = connection
+            .execute_script(
+                "CREATE TABLE t (qty INTEGER, name TEXT, at DATETIME);
+                 INSERT INTO t VALUES
+                   (2.5, x'ff00', '2024-01-01T10:00:00+02:00'),
+                   ('n/a', 'x', 1704103200),
+                   (NULL, NULL, NULL);
+                 SELECT qty, name, at FROM t;",
+                None,
+            )
+            .await?;
+        let rows = &results.last().ok_or("no result")?.rows;
+        let text = |value: &str| Some(value.to_string());
+        assert_eq!(
+            rows[0],
+            vec![
+                text("2.5"),
+                text("0xff00"),
+                text("2024-01-01T10:00:00+02:00")
+            ]
+        );
+        assert_eq!(rows[1], vec![text("n/a"), text("x"), text("1704103200")]);
+        assert_eq!(rows[2], vec![None, None, None]);
+
+        Ok(())
+    }
+
     /// Every statement of a script is timed on its own, and only one that
     /// returned rows reports a fetch time.
     #[tokio::test]

@@ -144,133 +144,91 @@ impl PostgresConnection {
             .column_type(type_name)
     }
 
-    /// Handle array types with proper base type detection
+    /// Handle array types with proper base type detection. Text results
+    /// carry the array as the server writes it, quoting and NULL elements
+    /// included, and are kept as they are. Binary results (parameterised
+    /// runs) are decoded by element type and written in the same form.
     fn handle_array_type(
         &self,
         row: &sqlx::postgres::PgRow,
         column_index: usize,
         column_type: &str,
     ) -> Option<String> {
-        let base_type = Self::extract_base_array_type(column_type);
+        if let Ok(raw_value) = row.try_get_raw(column_index) {
+            if raw_value.is_null() {
+                return None;
+            }
+            if raw_value.format() == sqlx::postgres::PgValueFormat::Text
+                && let Ok(text) = raw_value.as_str()
+            {
+                return Some(text.to_string());
+            }
+        }
 
-        match base_type {
+        let base_type = Self::extract_base_array_type(column_type);
+        let decoded = match base_type {
             Some("text") | Some("varchar") | Some("char") | Some("BPCHAR") | Some("TEXT")
             | Some("VARCHAR") | Some("CHAR") | Some("NAME") => {
-                if let Ok(array_val) = row.try_get::<Option<Vec<String>>, _>(column_index) {
-                    return array_val.map(|v| {
-                        format!(
-                            "{{{}}}",
-                            v.iter()
-                                .map(|x| format!("\"{}\"", x))
-                                .collect::<Vec<_>>()
-                                .join(",")
-                        )
-                    });
-                }
+                Self::array_text::<String>(row, column_index, |text| quote_array_element(text))
             }
             Some("int4") | Some("integer") | Some("int") | Some("INT4") => {
-                if let Ok(array_val) = row.try_get::<Option<Vec<i32>>, _>(column_index) {
-                    return array_val.map(|v| {
-                        format!(
-                            "{{{}}}",
-                            v.iter()
-                                .map(|x| x.to_string())
-                                .collect::<Vec<_>>()
-                                .join(",")
-                        )
-                    });
-                }
+                Self::array_text::<i32>(row, column_index, i32::to_string)
             }
             Some("int8") | Some("bigint") | Some("INT8") => {
-                if let Ok(array_val) = row.try_get::<Option<Vec<i64>>, _>(column_index) {
-                    return array_val.map(|v| {
-                        format!(
-                            "{{{}}}",
-                            v.iter()
-                                .map(|x| x.to_string())
-                                .collect::<Vec<_>>()
-                                .join(",")
-                        )
-                    });
-                }
+                Self::array_text::<i64>(row, column_index, i64::to_string)
             }
             Some("int2") | Some("smallint") | Some("INT2") => {
-                if let Ok(array_val) = row.try_get::<Option<Vec<i16>>, _>(column_index) {
-                    return array_val.map(|v| {
-                        format!(
-                            "{{{}}}",
-                            v.iter()
-                                .map(|x| x.to_string())
-                                .collect::<Vec<_>>()
-                                .join(",")
-                        )
-                    });
-                }
+                Self::array_text::<i16>(row, column_index, i16::to_string)
             }
             Some("float4") | Some("real") | Some("FLOAT4") => {
-                if let Ok(array_val) = row.try_get::<Option<Vec<f32>>, _>(column_index) {
-                    return array_val.map(|v| {
-                        format!(
-                            "{{{}}}",
-                            v.iter()
-                                .map(|x| x.to_string())
-                                .collect::<Vec<_>>()
-                                .join(",")
-                        )
-                    });
-                }
+                Self::array_text::<f32>(row, column_index, f32::to_string)
             }
             Some("float8") | Some("double precision") | Some("FLOAT8") => {
-                if let Ok(array_val) = row.try_get::<Option<Vec<f64>>, _>(column_index) {
-                    return array_val.map(|v| {
-                        format!(
-                            "{{{}}}",
-                            v.iter()
-                                .map(|x| x.to_string())
-                                .collect::<Vec<_>>()
-                                .join(",")
-                        )
-                    });
-                }
+                Self::array_text::<f64>(row, column_index, f64::to_string)
             }
             Some("bool") | Some("boolean") | Some("BOOL") => {
-                if let Ok(array_val) = row.try_get::<Option<Vec<bool>>, _>(column_index) {
-                    return array_val.map(|v| {
-                        format!(
-                            "{{{}}}",
-                            v.iter()
-                                .map(|x| x.to_string())
-                                .collect::<Vec<_>>()
-                                .join(",")
-                        )
-                    });
-                }
+                Self::array_text::<bool>(row, column_index, bool::to_string)
             }
             Some("uuid") | Some("UUID") => {
-                if let Ok(array_val) = row.try_get::<Option<Vec<uuid::Uuid>>, _>(column_index) {
-                    return array_val.map(|v| {
-                        format!(
-                            "{{{}}}",
-                            v.iter()
-                                .map(|x| x.to_string())
-                                .collect::<Vec<_>>()
-                                .join(",")
-                        )
-                    });
-                }
+                Self::array_text::<uuid::Uuid>(row, column_index, uuid::Uuid::to_string)
             }
-            _ => {
-                if let Ok(array_val) = row.try_get::<Option<String>, _>(column_index) {
-                    return array_val;
-                }
-            }
+            _ => None,
+        };
+        if let Some(text) = decoded {
+            return text;
         }
 
         tracing::warn!(
             "Array column type '{}' couldn't be converted to any supported array type",
             column_type
         );
-        None
+        Self::as_text_or_marker(row, column_index, column_type)
+    }
+
+    /// A one dimensional array of `T` in PostgreSQL's text form, `None` when
+    /// the column does not decode as one.
+    fn array_text<T>(
+        row: &sqlx::postgres::PgRow,
+        column_index: usize,
+        element_text: impl Fn(&T) -> String,
+    ) -> Option<Option<String>>
+    where
+        for<'r> Vec<Option<T>>: sqlx::Decode<'r, sqlx::Postgres> + sqlx::Type<sqlx::Postgres>,
+    {
+        let elements = row
+            .try_get::<Option<Vec<Option<T>>>, _>(column_index)
+            .ok()?;
+        Some(elements.map(|elements| {
+            let elements: Vec<String> = elements
+                .iter()
+                .map(|element| {
+                    element
+                        .as_ref()
+                        .map_or_else(|| "NULL".to_string(), &element_text)
+                })
+                .collect();
+            format!("{{{}}}", elements.join(","))
+        }))
     }
 
     fn handle_uuid_type(
@@ -401,7 +359,7 @@ impl PostgresConnection {
             }
             "timestamp" => {
                 if let Ok(val) = row.try_get::<Option<chrono::NaiveDateTime>, _>(column_index) {
-                    return val.map(|v| v.format("%Y-%m-%d %H:%M:%S").to_string());
+                    return val.map(|v| v.format("%Y-%m-%d %H:%M:%S%.f").to_string());
                 }
             }
             "date" => {
@@ -411,12 +369,15 @@ impl PostgresConnection {
             }
             "time" => {
                 if let Ok(val) = row.try_get::<Option<chrono::NaiveTime>, _>(column_index) {
-                    return val.map(|v| v.format("%H:%M:%S").to_string());
+                    return val.map(|v| v.format("%H:%M:%S%.f").to_string());
                 }
             }
             "timetz" => {
-                if let Ok(val) = row.try_get::<Option<chrono::NaiveTime>, _>(column_index) {
-                    return val.map(|v| v.format("%H:%M:%S").to_string());
+                if let Ok(val) = row.try_get::<Option<
+                    sqlx::postgres::types::PgTimeTz<chrono::NaiveTime, chrono::FixedOffset>,
+                >, _>(column_index)
+                {
+                    return val.map(|v| format!("{}{}", v.time.format("%H:%M:%S%.f"), v.offset));
                 }
             }
             "interval" => {
@@ -439,7 +400,9 @@ impl PostgresConnection {
             }
             _ => {}
         }
-        None
+        // `infinity`, years beyond chrono's range and types not named above
+        // show as the server wrote them rather than as NULL.
+        Self::as_text_or_marker(row, column_index, raw_type)
     }
 
     fn handle_json_type(
@@ -584,5 +547,22 @@ impl PostgresConnection {
         // decoder returned None it means the typed decode failed — fall back
         // to raw text so we never conflate decode failure with SQL NULL.
         decoded.or_else(|| Self::as_text_or_marker(row, column_index, raw_type))
+    }
+}
+
+/// A text array element as PostgreSQL writes it: in double quotes, with
+/// backslashes and double quotes escaped.
+fn quote_array_element(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+#[cfg(test)]
+mod array_element_tests {
+    use super::quote_array_element;
+
+    #[test]
+    fn text_elements_escape_quotes_and_backslashes() {
+        assert_eq!(quote_array_element(r#"say "hi""#), r#""say \"hi\"""#);
+        assert_eq!(quote_array_element(r"a\b"), r#""a\\b""#);
     }
 }

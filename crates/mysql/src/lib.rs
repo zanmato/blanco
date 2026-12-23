@@ -142,6 +142,74 @@ mod tests {
         Ok(())
     }
 
+    /// Values sqlx's typed decoders refuse are shown, never as NULL: TIME
+    /// beyond a day or negative, zero dates, BIT(n), GEOMETRY, and fractions
+    /// of a second, over both protocols.
+    #[tokio::test]
+    async fn test_mysql_values_outside_typed_decoders_show()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let connection_string = default_connection_string();
+        let mut conn = crate::MysqlConnection::from_connection_string(&connection_string)?;
+        if let Err(e) = conn.connect(&connection_string).await {
+            return handle_unreachable("test_mysql_values_outside_typed_decoders_show", &e);
+        }
+        conn.execute_script(
+            "DROP TABLE IF EXISTS decode_edges;
+             CREATE TABLE decode_edges (
+               neg TIME, big TIME, frac TIME(6), dt DATETIME(6),
+               bits BIT(8), flag BIT(1), zero DATETIME, zero_date DATE, geo GEOMETRY,
+               part_zero DATE, part_zero_time DATETIME(6));
+             SET SESSION sql_mode = '';
+             INSERT INTO decode_edges VALUES (
+               '-01:00:00', '838:59:59', '12:00:00.25', '2024-01-01 12:00:00.123456',
+               b'101', b'1', '0000-00-00 00:00:00', '0000-00-00', ST_GeomFromText('POINT(1 2)'),
+               '2024-00-00', '2024-01-00 10:20:30.5');
+             SET SESSION sql_mode = DEFAULT;",
+            Some("blanco"),
+        )
+        .await?;
+        let query = "SELECT neg, big, frac, dt, bits, flag, zero, zero_date, geo IS NOT NULL, \
+                     geo, part_zero, part_zero_time FROM decode_edges";
+        let text_protocol = conn.execute_query(query, Some("blanco"), None).await?;
+        // A bound parameter sends the statement prepared, whose rows come in
+        // the binary protocol.
+        let binary_protocol = conn
+            .execute_query(
+                &format!("{query} WHERE ? = ?"),
+                Some("blanco"),
+                Some(&["1".to_string(), "1".to_string()]),
+            )
+            .await?;
+        let script = conn.execute_script(query, Some("blanco")).await?;
+        let script = script.last().ok_or("the script returned no result")?;
+        conn.execute_script("DROP TABLE decode_edges", Some("blanco"))
+            .await?;
+        for rows in [&text_protocol.rows, &binary_protocol.rows, &script.rows] {
+            let row = rows.first().ok_or("no row")?;
+            let text = |value: &str| Some(value.to_string());
+            assert_eq!(
+                row[..9],
+                [
+                    text("-01:00:00"),
+                    text("838:59:59"),
+                    text("12:00:00.250000"),
+                    text("2024-01-01 12:00:00.123456"),
+                    text("5"),
+                    text("1"),
+                    text("0000-00-00 00:00:00"),
+                    text("0000-00-00"),
+                    text("1"),
+                ]
+            );
+            assert!(row[9].is_some(), "GEOMETRY is not NULL: {row:?}");
+            assert_eq!(
+                row[10..],
+                [text("2024-00-00"), text("2024-01-00 10:20:30.500000")]
+            );
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_mysql_data_type_serialization() -> Result<(), Box<dyn std::error::Error>> {
         let connection_string = default_connection_string();

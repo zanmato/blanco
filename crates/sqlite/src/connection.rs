@@ -424,40 +424,6 @@ fn handle_numeric_type(
     None
 }
 
-/// Handle SQLite datetime types using the raw type name (already lowercased)
-fn handle_datetime_type(
-    row: &sqlx::sqlite::SqliteRow,
-    column_index: usize,
-    raw_type: &str,
-) -> Option<String> {
-    // DATE
-    if raw_type == "date"
-        && let Ok(Some(v)) = row.try_get::<Option<chrono::NaiveDate>, _>(column_index)
-    {
-        return Some(v.format("%Y-%m-%d").to_string());
-    }
-
-    // TIME
-    if raw_type == "time"
-        && let Ok(Some(v)) = row.try_get::<Option<chrono::NaiveTime>, _>(column_index)
-    {
-        return Some(v.format("%H:%M:%S").to_string());
-    }
-
-    // DATETIME, TIMESTAMP
-    if (raw_type.contains("datetime") || raw_type.contains("timestamp"))
-        && let Ok(Some(v)) = row.try_get::<Option<chrono::NaiveDateTime>, _>(column_index)
-    {
-        return Some(v.format("%Y-%m-%d %H:%M:%S").to_string());
-    }
-
-    // Fallback: try string conversion (SQLite often stores dates as strings)
-    if let Ok(Some(v)) = row.try_get::<Option<String>, _>(column_index) {
-        return Some(v);
-    }
-    None
-}
-
 /// The type each column of a result is read as, with SQLite's own name for
 /// it: the declared type of a table column. An expression has none, so it is
 /// read as what its value in `row`, the first of the result, is.
@@ -507,7 +473,7 @@ fn convert_sqlite_row_value_to_string(
     }
 
     // Route based on SQLite type affinity
-    match column_type {
+    let decoded = match column_type {
         ColumnType::Integer => handle_integer_type(row, column_index, &raw_type),
         ColumnType::Numeric => handle_numeric_type(row, column_index, &raw_type),
         ColumnType::Text => {
@@ -522,7 +488,9 @@ fn convert_sqlite_row_value_to_string(
             }
             None
         }
-        ColumnType::DateTime => handle_datetime_type(row, column_index, &raw_type),
+        // SQLite keeps dates as text or numbers, whichever was stored. The
+        // value shown is that one, so an offset or an epoch is not rewritten.
+        ColumnType::DateTime => stored_value_text(row, column_index),
         ColumnType::Json => {
             if let Ok(val) = row.try_get::<Option<String>, _>(column_index) {
                 return val;
@@ -535,27 +503,39 @@ fn convert_sqlite_row_value_to_string(
             }
             None
         }
-        ColumnType::Unknown => {
-            // An untyped column takes each value as it is stored. Bytes are
-            // read as bytes: as text they are lost unless they are UTF-8.
-            if value_type_name(row, column_index).is_some_and(|name| name == "BLOB")
-                && let Ok(Some(v)) = row.try_get::<Option<Vec<u8>>, _>(column_index)
-            {
-                return Some(blanco_core::binary::encode(&v));
-            }
-            // SQLite's dynamic typing: try common types in order
-            if let Ok(Some(v)) = row.try_get::<Option<i64>, _>(column_index) {
-                return Some(v.to_string());
-            }
-            if let Ok(Some(v)) = row.try_get::<Option<f64>, _>(column_index) {
-                return Some(v.to_string());
-            }
-            if let Ok(val) = row.try_get::<Option<String>, _>(column_index) {
-                return val;
-            }
-            None
-        }
+        ColumnType::Unknown => stored_value_text(row, column_index),
         _ => None,
+    };
+    // SQLite's dynamic typing lets any column hold any value (`2.5` or
+    // `'n/a'` in an INTEGER column), which the declared type's decoder
+    // refuses: such a value is read as what it is stored as.
+    decoded.or_else(|| stored_value_text(row, column_index))
+}
+
+/// A value read as what it is stored as: an integer, a real, text, or bytes
+/// as `0x` hex, since as text they are lost unless they are UTF-8.
+fn stored_value_text(row: &sqlx::sqlite::SqliteRow, column_index: usize) -> Option<String> {
+    match value_type_name(row, column_index).as_deref() {
+        Some("INTEGER") => row
+            .try_get::<Option<i64>, _>(column_index)
+            .ok()
+            .flatten()
+            .map(|v| v.to_string()),
+        Some("REAL") => row
+            .try_get::<Option<f64>, _>(column_index)
+            .ok()
+            .flatten()
+            .map(|v| v.to_string()),
+        Some("BLOB") => row
+            .try_get::<Option<Vec<u8>>, _>(column_index)
+            .ok()
+            .flatten()
+            .map(|v| blanco_core::binary::encode(&v)),
+        Some("NULL") => None,
+        _ => row
+            .try_get::<Option<String>, _>(column_index)
+            .ok()
+            .flatten(),
     }
 }
 
