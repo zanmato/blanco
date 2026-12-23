@@ -362,6 +362,12 @@ impl RevealLoad {
 
     fn start(self, panel: &mut ConnectionsPanel, cx: &mut Context<ConnectionsPanel>) {
         panel.set_item_loading(&self.key(), true, cx);
+        if matches!(self, RevealLoad::Schema { .. }) {
+            // The reveal has opened the schema's database already: show it
+            // now, so the schema's spinner has a row while its objects load.
+            panel.rebuild_tree(cx);
+            cx.notify();
+        }
         match self {
             RevealLoad::Database {
                 connection_id,

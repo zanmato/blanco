@@ -89,6 +89,7 @@ mod tests {
             let mut connection = crate::PostgresConnection::from_connection_string(&connection_string)?;
             connection.connect(&connection_string).await?;
             assert!(connection.get_hypertables(None).await?.is_empty());
+            assert!(connection.read_schema_objects(None).await?.hypertables.is_empty());
             if install_extension {
                 for statement in [
                     "CREATE EXTENSION timescaledb",
@@ -108,6 +109,11 @@ mod tests {
                     std::collections::HashSet::from(["readings".to_string()])
                 );
                 assert!(connection.get_hypertables(Some("archive")).await?.is_empty());
+                assert_eq!(
+                    connection.read_schema_objects(Some("metrics")).await?.hypertables,
+                    std::collections::HashSet::from(["readings".to_string()]),
+                    "the one query finds the extension and reads the hypertables"
+                );
                 assert_eq!(
                     connection.get_hypertables(None).await?,
                     std::collections::HashSet::from(["events".to_string()])
@@ -430,7 +436,7 @@ mod tests {
 
             // Test array types
             assert_eq!(get_val("int_array_col"), "{1,2,3,4,5}");
-            assert_eq!(get_val("text_array_col"), "{\"hello\",\"world\",\"test\"}");
+            assert_eq!(get_val("text_array_col"), "{hello,world,test}");
             assert_eq!(
                 get_val("uuid_array_col"),
                 "{550e8400-e29b-41d4-a716-446655440000,660e8400-e29b-41d4-a716-446655440001}"
@@ -438,6 +444,32 @@ mod tests {
 
             assert_eq!(get_val("regclass_col"), "comprehensive_test");
             assert_eq!(get_val("custom_enum"), "a");
+
+            // Arrays keep the server's quoting and NULL elements, and times
+            // their fractions, offsets and infinities.
+            let result = postgres_connection
+                .execute_query(
+                    r#"SELECT ARRAY['say "hi"', 'a\b', NULL] AS texts,
+                              '12:00:00.123456'::time AS t,
+                              '2024-01-01 12:00:00.5'::timestamp AS ts,
+                              '10:00:00+02'::timetz AS tz,
+                              'infinity'::timestamp AS inf"#,
+                    Some(&database_name),
+                    None,
+                )
+                .await?;
+            let row = result.rows.first().ok_or("no row")?;
+            let text = |value: &str| Some(value.to_string());
+            assert_eq!(
+                row,
+                &vec![
+                    text(r#"{"say \"hi\"","a\\b",NULL}"#),
+                    text("12:00:00.123456"),
+                    text("2024-01-01 12:00:00.500"),
+                    text("10:00:00+02:00"),
+                    text("infinity"),
+                ]
+            );
 
             Ok(())
         }
@@ -800,6 +832,106 @@ mod tests {
             "ping should fail fast, took {elapsed:?}"
         );
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_schema_objects_in_one_query_match_the_per_kind_queries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::PostgresConnection;
+        use blanco_core::SchemaObjects;
+
+        let test_name = "test_schema_objects_in_one_query_match_the_per_kind_queries";
+        let pool = match PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&default_connection_string())
+            .await
+        {
+            Ok(pool) => pool,
+            Err(e) => return handle_unreachable(test_name, &e),
+        };
+        let schema = "blanco_schema_objects_test";
+        for statement in [
+            "DROP SCHEMA IF EXISTS blanco_schema_objects_test CASCADE",
+            "CREATE SCHEMA blanco_schema_objects_test",
+            "SET search_path TO blanco_schema_objects_test",
+            "CREATE TABLE plain (id serial PRIMARY KEY, label text)",
+            "COMMENT ON TABLE plain IS 'A plain table'",
+            "CREATE TABLE events (at date NOT NULL, payload text) PARTITION BY RANGE (at)",
+            "CREATE TABLE events_2026 PARTITION OF events \
+             FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')",
+            "INSERT INTO events VALUES ('2026-06-01', repeat('x', 5000))",
+            "CREATE TABLE inherited (extra int) INHERITS (plain)",
+            "CREATE VIEW plain_labels AS SELECT label FROM plain",
+            "COMMENT ON VIEW plain_labels IS 'Only the labels'",
+            "CREATE MATERIALIZED VIEW plain_count AS SELECT count(*) FROM plain",
+            "CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql \
+             AS 'BEGIN RETURN NEW; END'",
+            "CREATE FUNCTION touch(integer) RETURNS integer LANGUAGE sql AS 'SELECT $1'",
+            "COMMENT ON FUNCTION touch() IS 'Touches a row'",
+            "CREATE PROCEDURE tidy() LANGUAGE sql AS 'SELECT 1'",
+            "CREATE TRIGGER plain_touch BEFORE UPDATE ON plain \
+             FOR EACH ROW EXECUTE FUNCTION touch()",
+            "CREATE TRIGGER inherited_touch BEFORE UPDATE ON inherited \
+             FOR EACH ROW EXECUTE FUNCTION touch()",
+            "CREATE TYPE mood AS ENUM ('sad', 'happy')",
+            "CREATE TYPE pair AS (a int, b int)",
+            "CREATE DOMAIN score AS int CHECK (VALUE >= 0)",
+            "CREATE SEQUENCE tickets",
+        ] {
+            sqlx::query(statement).execute(&pool).await?;
+        }
+
+        let mut conn = PostgresConnection::from_connection_string(&default_connection_string())?;
+        conn.connect(&default_connection_string()).await?;
+
+        fn sorted(mut objects: SchemaObjects) -> SchemaObjects {
+            for names in [
+                &mut objects.tables,
+                &mut objects.views,
+                &mut objects.materialized_views,
+                &mut objects.procedures,
+                &mut objects.functions,
+                &mut objects.triggers,
+                &mut objects.sequences,
+            ] {
+                names.sort();
+            }
+            objects.types.sort_by(|a, b| a.0.cmp(&b.0));
+            objects
+        }
+        let merged = sorted(conn.read_schema_objects(Some(schema)).await?);
+        let one_by_one =
+            sorted(blanco_core::list_schema_objects_one_by_one(&conn, Some(schema)).await);
+
+        sqlx::query("DROP SCHEMA blanco_schema_objects_test CASCADE")
+            .execute(&pool)
+            .await?;
+
+        assert_eq!(merged, one_by_one);
+        assert!(merged.relations_complete);
+        assert_eq!(
+            merged.tables,
+            ["events", "events_2026", "inherited", "plain"]
+        );
+        assert_eq!(
+            merged.functions,
+            ["touch", "touch"],
+            "one entry per overload"
+        );
+        assert_eq!(merged.triggers, ["inherited_touch", "plain_touch"]);
+        assert!(
+            merged.sizes["events"] >= merged.sizes["events_2026"],
+            "a partitioned table is as large as its partitions"
+        );
+        assert_eq!(
+            merged
+                .comments
+                .relations
+                .get("plain_labels")
+                .map(String::as_str),
+            Some("Only the labels")
+        );
         Ok(())
     }
 

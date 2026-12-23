@@ -9,7 +9,7 @@ use blanco_core::sqlx_cancel::SessionId;
 use execute::DatabasePool;
 
 use anyhow::Result;
-use blanco_core::{Connection, DatabaseType};
+use blanco_core::{Connection, DatabaseType, SchemaObjects};
 use smol::lock::RwLock;
 use sqlx::postgres::PgPoolOptions;
 use std::collections::HashMap;
@@ -288,6 +288,31 @@ impl PostgresConnection {
 
     /// The names `query` lists for the schema bound as `$1`, `public` when
     /// none is given.
+    /// Every object of `schema` in one query, see [`connection_impl::SCHEMA_OBJECTS_QUERY`].
+    /// Hypertables take one more query, only where TimescaleDB is installed.
+    pub(crate) async fn read_schema_objects(&self, schema: Option<&str>) -> Result<SchemaObjects> {
+        let result = self
+            .execute_query(
+                connection_impl::SCHEMA_OBJECTS_QUERY,
+                self.initial_database.as_deref(),
+                Some(&[schema.unwrap_or("public").to_string()]),
+            )
+            .await?;
+        let (mut objects, timescaledb) = connection_impl::schema_objects_from_rows(result.rows);
+        if timescaledb {
+            objects.hypertables = self
+                .list_schema_names(
+                    "SELECT hypertable_name FROM timescaledb_information.hypertables \
+                     WHERE hypertable_schema = $1",
+                    schema,
+                )
+                .await?
+                .into_iter()
+                .collect();
+        }
+        Ok(objects)
+    }
+
     pub(crate) async fn list_schema_names(
         &self,
         query: &str,

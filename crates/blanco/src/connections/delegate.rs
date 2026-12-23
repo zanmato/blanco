@@ -378,7 +378,8 @@ impl TreeDelegate for ConnectionsTreeDelegate {
                     .when(
                         (entry.is_folder()
                             || metadata.kind == TreeItemKind::Connection
-                            || metadata.kind == TreeItemKind::Database)
+                            || metadata.kind == TreeItemKind::Database
+                            || metadata.kind == TreeItemKind::Schema)
                             && metadata.loading,
                         |this| {
                             this.child(

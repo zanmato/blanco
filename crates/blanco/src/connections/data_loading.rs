@@ -796,44 +796,33 @@ impl ConnectionsPanel {
                 Ok(connection) => {
                     tracing::debug!("Loading tables, views for schema: {} in database: {} on connection {}", schema_name, database_name, connection_id);
 
-                    // Load tables, views, materialized views, and routines.
-                    let tables_result = connection.get_tables(Some(&schema_name)).await;
-                    let views_result = connection.get_views(Some(&schema_name)).await;
-                    let matviews_result = connection.get_materialized_views(Some(&schema_name)).await;
-                    let procs_result = connection.list_procedures(Some(&schema_name)).await;
-                    let funcs_result = connection.list_functions(Some(&schema_name)).await;
-                    let triggers_result = connection.list_triggers(Some(&schema_name)).await;
-                    let types_result = connection.list_types(Some(&schema_name)).await;
-                    let sequences_result = connection.list_sequences(Some(&schema_name)).await;
+                    // Every object of the schema, in one round trip where
+                    // the backend can.
+                    let objects = connection
+                        .list_schema_objects(Some(&schema_name))
+                        .await
+                        .inspect_err(|error| {
+                            tracing::error!("Could not list the objects of {schema_name}: {error:#}")
+                        })
+                        .unwrap_or_default();
+                    let blanco_core::SchemaObjects {
+                        tables,
+                        views,
+                        materialized_views,
+                        procedures,
+                        functions,
+                        triggers,
+                        types,
+                        sequences,
+                        sizes,
+                        comments,
+                        hypertables,
+                        parents,
+                        relations_complete,
+                    } = objects;
 
-                    let sizes = connection
-                        .get_object_sizes(Some(&schema_name))
-                        .await
-                        .unwrap_or_default();
-                    let comments = connection
-                        .get_object_comments(Some(&schema_name))
-                        .await
-                        .unwrap_or_default();
-
-                    let hypertables = connection
-                        .get_hypertables(Some(&schema_name))
-                        .await
-                        .log_err()
-                        .unwrap_or_default();
-                    let parents = connection
-                        .get_table_parents(Some(&schema_name))
-                        .await
-                        .log_err()
-                        .unwrap_or_default();
-
-                    let listing = match (&tables_result, &views_result, &matviews_result) {
-                        (Ok(tables), Ok(views), Ok(matviews))
-                            if connection.database_type().supports_sql() =>
-                        {
-                            Some(indexed_objects(tables, views, matviews))
-                        }
-                        _ => None,
-                    };
+                    let listing = (relations_complete && connection.database_type().supports_sql())
+                        .then(|| indexed_objects(&tables, &views, &materialized_views));
 
                     let mut all_items: Vec<DatabaseTable> = Vec::new();
                     let push_named = |items: &mut Vec<DatabaseTable>,
@@ -867,44 +856,27 @@ impl ConnectionsPanel {
                             });
                         }
                     };
-                    if let Ok(v) = tables_result {
-                        push_named(&mut all_items, v, DatabaseItemType::Table, &sizes);
+                    push_named(&mut all_items, tables, DatabaseItemType::Table, &sizes);
+                    push_named(&mut all_items, views, DatabaseItemType::View, &sizes);
+                    push_named(
+                        &mut all_items,
+                        materialized_views,
+                        DatabaseItemType::MaterializedView,
+                        &sizes,
+                    );
+                    push_named(&mut all_items, procedures, DatabaseItemType::Procedure, &sizes);
+                    push_named(&mut all_items, functions, DatabaseItemType::Function, &sizes);
+                    push_named(&mut all_items, triggers, DatabaseItemType::Trigger, &sizes);
+                    for (name, kind) in types {
+                        let item_type = match kind {
+                            blanco_core::ObjectKind::Enum => DatabaseItemType::Enum,
+                            blanco_core::ObjectKind::CompositeType => DatabaseItemType::CompositeType,
+                            blanco_core::ObjectKind::Domain => DatabaseItemType::Domain,
+                            _ => continue,
+                        };
+                        push_named(&mut all_items, vec![name], item_type, &sizes);
                     }
-                    if let Ok(v) = views_result {
-                        push_named(&mut all_items, v, DatabaseItemType::View, &sizes);
-                    }
-                    if let Ok(v) = matviews_result {
-                        push_named(&mut all_items, v, DatabaseItemType::MaterializedView, &sizes);
-                    }
-                    if let Ok(v) = procs_result {
-                        push_named(&mut all_items, v, DatabaseItemType::Procedure, &sizes);
-                    }
-                    if let Ok(v) = funcs_result {
-                        push_named(&mut all_items, v, DatabaseItemType::Function, &sizes);
-                    }
-                    if let Ok(v) = triggers_result {
-                        push_named(&mut all_items, v, DatabaseItemType::Trigger, &sizes);
-                    }
-                    match types_result {
-                        Ok(types) => {
-                            for (name, kind) in types {
-                                let item_type = match kind {
-                                    blanco_core::ObjectKind::Enum => DatabaseItemType::Enum,
-                                    blanco_core::ObjectKind::CompositeType => {
-                                        DatabaseItemType::CompositeType
-                                    }
-                                    blanco_core::ObjectKind::Domain => DatabaseItemType::Domain,
-                                    _ => continue,
-                                };
-                                push_named(&mut all_items, vec![name], item_type, &sizes);
-                            }
-                        }
-                        Err(error) => tracing::warn!("Could not list the types of {schema_name}: {error:#}"),
-                    }
-                    match sequences_result {
-                        Ok(v) => push_named(&mut all_items, v, DatabaseItemType::Sequence, &sizes),
-                        Err(error) => tracing::warn!("Could not list the sequences of {schema_name}: {error:#}"),
-                    }
+                    push_named(&mut all_items, sequences, DatabaseItemType::Sequence, &sizes);
 
                     // Sort all items alphabetically by name
                     all_items.sort_by(|a, b| a.name.cmp(&b.name));
@@ -922,9 +894,10 @@ impl ConnectionsPanel {
                                 cx,
                             );
                         }
-                        this.note_reveal_load_landed(&format!(
-                            "schema:{connection_id}:{database_name}:{schema_name}"
-                        ));
+                        let item_id =
+                            format!("schema:{connection_id}:{database_name}:{schema_name}");
+                        this.set_item_loading(&item_id, false, cx);
+                        this.note_reveal_load_landed(&item_id);
                         if let Some(metadata) = this.database_metadata.get_mut(&connection_id) {
                             // Find the database and schema, then update its tables
                             if let Some(database) = metadata.databases.iter_mut().find(|db| db.name == database_name)
@@ -943,9 +916,10 @@ impl ConnectionsPanel {
                     tracing::error!("Failed to get connection for schema {} in database {} on connection {}: {}", schema_name, database_name, connection_id, e);
                     this_handle
                         .update(cx, |this, cx| {
-                            this.note_reveal_load_landed(&format!(
-                                "schema:{connection_id}:{database_name}:{schema_name}"
-                            ));
+                            let item_id =
+                                format!("schema:{connection_id}:{database_name}:{schema_name}");
+                            this.set_item_loading(&item_id, false, cx);
+                            this.note_reveal_load_landed(&item_id);
                             this.advance_reveal(cx);
                         })
                         .log_err();

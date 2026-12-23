@@ -162,7 +162,14 @@ pub struct ConnectionsPanel {
     initial_load_completed: bool,
     /// Show only connections with this environment tag.
     tag_filter: Option<EnvironmentType>,
+    /// Tree items whose children are loading, keyed by tree item id, with
+    /// when the load started. A spinner shows once [`LOADING_SPINNER_DELAY`]
+    /// has passed, so a quick load does not flash one.
+    loading_items: std::collections::HashMap<String, std::time::Instant>,
 }
+
+/// How long a load runs before its tree item shows a spinner.
+const LOADING_SPINNER_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// Type of tree item in the metadata context
 #[derive(Clone, Debug, PartialEq)]
@@ -360,6 +367,7 @@ impl ConnectionsPanel {
             reopen_after_refresh: std::collections::HashMap::new(),
             initial_load_completed: false,
             tag_filter: None,
+            loading_items: std::collections::HashMap::new(),
         };
 
         panel.reload_connections(cx);
@@ -615,6 +623,10 @@ impl ConnectionsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A click while the item loads would start the same load again.
+        if self.is_item_loading(item_id) {
+            return;
+        }
         // Find the item in the tree and get its metadata directly
         if let Some(metadata) = self.find_tree_item_metadata(item_id, cx) {
             let connection_id = metadata.connection_id;
@@ -668,6 +680,7 @@ impl ConnectionsPanel {
                                 schema_name,
                                 database_name
                             );
+                            self.set_item_loading(item_id, true, cx);
                             self.load_schema_children(
                                 connection_id,
                                 database_name.clone(),
@@ -1583,12 +1596,54 @@ impl ConnectionsPanel {
         crate::import::modal::open_import_dialog(modal_content, window, cx);
     }
 
-    /// Set loading state for a tree item by updating the tree entry directly
+    /// Mark a tree item as loading its children, or as done. The spinner
+    /// shows only once the load has run for [`LOADING_SPINNER_DELAY`], and
+    /// the mark outlives tree rebuilds until the load clears it.
     pub fn set_item_loading(&mut self, item_id: &str, loading: bool, cx: &mut Context<Self>) {
+        if !loading {
+            if self.loading_items.remove(item_id).is_some() {
+                self.show_item_loading(item_id, false, cx);
+            }
+            return;
+        }
+        if self.loading_items.contains_key(item_id) {
+            return;
+        }
+        let started = std::time::Instant::now();
+        self.loading_items.insert(item_id.to_string(), started);
+        let item_id = item_id.to_string();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(LOADING_SPINNER_DELAY).await;
+            this.update(cx, |this, cx| {
+                // Only the load this timer was started for, not a later one.
+                if this.loading_items.get(&item_id) == Some(&started) {
+                    this.show_item_loading(&item_id, true, cx);
+                }
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
+    /// Whether the tree item `item_id` shows its loading spinner.
+    pub(super) fn shows_item_loading(&self, item_id: &str) -> bool {
+        self.loading_items
+            .get(item_id)
+            .is_some_and(|started| started.elapsed() >= LOADING_SPINNER_DELAY)
+    }
+
+    /// Whether the tree item `item_id` is loading its children, spinner or not.
+    fn is_item_loading(&self, item_id: &str) -> bool {
+        self.loading_items.contains_key(item_id)
+    }
+
+    /// Show or hide the spinner on the tree item as it stands in the tree.
+    fn show_item_loading(&mut self, item_id: &str, loading: bool, cx: &mut Context<Self>) {
         self.tree_state.update(cx, |tree_state, cx| {
             if let Some(entry) = tree_state.find_mut(item_id, cx) {
                 entry.item.metadata.loading = loading;
             }
+            cx.notify();
         });
     }
 

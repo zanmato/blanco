@@ -106,6 +106,112 @@ pub struct TableParent {
     pub is_partition: bool,
 }
 
+/// Every object of one schema the sidebar lists, as
+/// [`Connection::list_schema_objects`] gives it. Names come in no particular
+/// order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SchemaObjects {
+    pub tables: Vec<String>,
+    pub views: Vec<String>,
+    pub materialized_views: Vec<String>,
+    pub procedures: Vec<String>,
+    pub functions: Vec<String>,
+    pub triggers: Vec<String>,
+    /// Enums, composite types and domains.
+    pub types: Vec<(String, ObjectKind)>,
+    pub sequences: Vec<String>,
+    /// Sizes in bytes of tables and materialized views, keyed by name.
+    pub sizes: std::collections::HashMap<String, u64>,
+    pub comments: ObjectComments,
+    pub hypertables: std::collections::HashSet<String>,
+    /// See [`Connection::get_table_parents`].
+    pub parents: std::collections::HashMap<String, TableParent>,
+    /// Whether the tables, views and materialized views were all listed, so
+    /// together they are every relation of the schema. A listing that failed
+    /// leaves its list empty and this false.
+    pub relations_complete: bool,
+}
+
+/// Every object of `schema`, read one kind at a time with the per kind
+/// methods of `connection`. A kind that fails to list is left empty, so the
+/// rest still shows. Backends that can read them in one query override
+/// [`Connection::list_schema_objects`] instead.
+pub async fn list_schema_objects_one_by_one<C: Connection + ?Sized>(
+    connection: &C,
+    schema: Option<&str>,
+) -> SchemaObjects {
+    let schema_name = schema.unwrap_or_default();
+    fn listed<T>(schema: &str, what: &str, result: anyhow::Result<T>) -> Option<T> {
+        result
+            .inspect_err(|error| tracing::warn!("Could not list the {what} of {schema}: {error:#}"))
+            .ok()
+    }
+    let tables = listed(schema_name, "tables", connection.get_tables(schema).await);
+    let views = listed(schema_name, "views", connection.get_views(schema).await);
+    let materialized_views = listed(
+        schema_name,
+        "materialized views",
+        connection.get_materialized_views(schema).await,
+    );
+    let relations_complete = tables.is_some() && views.is_some() && materialized_views.is_some();
+    SchemaObjects {
+        tables: tables.unwrap_or_default(),
+        views: views.unwrap_or_default(),
+        materialized_views: materialized_views.unwrap_or_default(),
+        procedures: listed(
+            schema_name,
+            "procedures",
+            connection.list_procedures(schema).await,
+        )
+        .unwrap_or_default(),
+        functions: listed(
+            schema_name,
+            "functions",
+            connection.list_functions(schema).await,
+        )
+        .unwrap_or_default(),
+        triggers: listed(
+            schema_name,
+            "triggers",
+            connection.list_triggers(schema).await,
+        )
+        .unwrap_or_default(),
+        types: listed(schema_name, "types", connection.list_types(schema).await)
+            .unwrap_or_default(),
+        sequences: listed(
+            schema_name,
+            "sequences",
+            connection.list_sequences(schema).await,
+        )
+        .unwrap_or_default(),
+        sizes: listed(
+            schema_name,
+            "sizes",
+            connection.get_object_sizes(schema).await,
+        )
+        .unwrap_or_default(),
+        comments: listed(
+            schema_name,
+            "comments",
+            connection.get_object_comments(schema).await,
+        )
+        .unwrap_or_default(),
+        hypertables: listed(
+            schema_name,
+            "hypertables",
+            connection.get_hypertables(schema).await,
+        )
+        .unwrap_or_default(),
+        parents: listed(
+            schema_name,
+            "table parents",
+            connection.get_table_parents(schema).await,
+        )
+        .unwrap_or_default(),
+        relations_complete,
+    }
+}
+
 /// A queryable database entity with its type
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct QueryableEntity {
@@ -955,6 +1061,17 @@ pub trait Connection: Send + Sync {
         _schema: Option<&str>,
     ) -> Result<std::collections::HashMap<String, TableParent>, anyhow::Error> {
         Ok(std::collections::HashMap::new())
+    }
+
+    /// Every object of a schema the sidebar lists, with sizes, comments and
+    /// table parents. The default reads one kind at a time, see
+    /// [`list_schema_objects_one_by_one`]. Over a remote link each read is a
+    /// round trip, so backends that can should read them all in one query.
+    async fn list_schema_objects(
+        &self,
+        schema: Option<&str>,
+    ) -> Result<SchemaObjects, anyhow::Error> {
+        Ok(list_schema_objects_one_by_one(self, schema).await)
     }
 
     /// Return the SQL DDL of a routine, trigger, type or sequence, for the

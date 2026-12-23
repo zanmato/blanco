@@ -35,8 +35,8 @@ pub use connection_trait::{
     FunctionSignatureInfo, InboundForeignKey, IndexInfo, KeyListing, KeyValueResult, LastModified,
     ListedDatabase, ObjectComments, ObjectKind, PaginationInfo, QueryResult, QueryTiming,
     QueryableEntity, RedisType, RedisValue, ResultPayload, SchemaColumn, SchemaForeignKey,
-    SchemaTableColumns, StatementTimer, TableInfo, TableMetadata, TableParent, TableSchemaInfo,
-    WriteOperation, sizes_from_rows,
+    SchemaObjects, SchemaTableColumns, StatementTimer, TableInfo, TableMetadata, TableParent,
+    TableSchemaInfo, WriteOperation, list_schema_objects_one_by_one, sizes_from_rows,
 };
 pub use key_value::{
     DecodedValue, KeyEdit, KeyValuePage, RedisBytes, RedisElement, StreamEntry, quote_argument,

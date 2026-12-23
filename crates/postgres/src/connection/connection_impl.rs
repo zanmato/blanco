@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use blanco_core::{
     ColumnInfo, ColumnType, Connection, ForeignKeyConstraint, ForeignKeyInfo,
     FunctionSignatureInfo, IndexInfo, ObjectKind, QueryResult, SchemaColumn, SchemaForeignKey,
-    SchemaTableColumns, TableParent,
+    SchemaObjects, SchemaTableColumns, TableParent,
 };
 use futures::{Stream, StreamExt};
 use sqlx::{Column, Executor, Row, TypeInfo};
@@ -82,8 +82,11 @@ impl Connection for PostgresConnection {
                     .context(t!("postgres.connection_check_failed", backend = backend))
             });
 
-        // Close best-effort; the validation result is what matters.
-        let _ = conn.close().await;
+        // The validation result is what matters, so a failed close is only
+        // logged.
+        if let Err(error) = conn.close().await {
+            tracing::debug!("Closing the connection test's connection failed: {error}");
+        }
 
         result.map(|_| ())
     }
@@ -600,6 +603,21 @@ impl Connection for PostgresConnection {
                 ))
             })
             .collect())
+    }
+
+    async fn list_schema_objects(&self, schema: Option<&str>) -> Result<SchemaObjects> {
+        // CockroachDB's catalog lacks some of what the one query reads, such
+        // as pg_total_relation_size, and lists materialized views as views.
+        if self.database_type == blanco_core::DatabaseType::PostgreSQL {
+            match self.read_schema_objects(schema).await {
+                Ok(objects) => return Ok(objects),
+                Err(error) => tracing::warn!(
+                    "Could not list the objects of {} in one query, listing them one kind at a time: {error:#}",
+                    schema.unwrap_or("public")
+                ),
+            }
+        }
+        Ok(blanco_core::list_schema_objects_one_by_one(self, schema).await)
     }
 
     async fn object_ddl(
@@ -2115,4 +2133,150 @@ mod function_argument_tests {
         );
         assert!(split_function_arguments("").is_empty());
     }
+}
+
+/// Every object of a schema the sidebar lists, one row each: its kind, name,
+/// size, comment, parent table and whether it is a partition of that parent.
+/// It reads what the per kind queries of [`Connection`] read, in one round
+/// trip. Tables and views are filtered by privilege the way
+/// `information_schema.tables` filters them, without going through its views.
+/// A `timescaledb` row says the extension is installed.
+pub(super) const SCHEMA_OBJECTS_QUERY: &str = "
+    WITH RECURSIVE ns AS (
+        SELECT oid FROM pg_namespace WHERE nspname = $1
+    ),
+    -- A partitioned table holds no storage of its own, so it gets the sum of
+    -- every partition below it, at each level of the tree.
+    tree AS (
+        SELECT c.oid AS root, c.oid AS relid
+        FROM pg_class c
+        WHERE c.relnamespace = (SELECT oid FROM ns) AND c.relkind IN ('r', 'm', 'p')
+        UNION ALL
+        SELECT tree.root, i.inhrelid
+        FROM tree
+        JOIN pg_class p ON p.oid = tree.relid AND p.relkind = 'p'
+        JOIN pg_inherits i ON i.inhparent = tree.relid
+    ),
+    sizes AS (
+        SELECT root, sum(pg_total_relation_size(relid))::bigint AS size_bytes
+        FROM tree
+        GROUP BY root
+    )
+    SELECT CASE c.relkind
+               WHEN 'v' THEN 'view'
+               WHEN 'm' THEN 'matview'
+               WHEN 'S' THEN 'sequence'
+               ELSE 'table'
+           END,
+           c.relname::text,
+           s.size_bytes,
+           d.description,
+           parent.relname::text,
+           CASE WHEN parent.oid IS NOT NULL THEN c.relispartition END
+    FROM pg_class c
+    LEFT JOIN sizes s ON s.root = c.oid
+    LEFT JOIN pg_description d
+        ON d.objoid = c.oid AND d.classoid = 'pg_class'::regclass AND d.objsubid = 0
+    -- A table with several INHERITS parents is grouped under the first one.
+    LEFT JOIN pg_inherits i
+        ON i.inhrelid = c.oid AND i.inhseqno = 1 AND c.relkind IN ('r', 'p')
+    LEFT JOIN pg_class parent
+        ON parent.oid = i.inhparent
+        AND parent.relnamespace = c.relnamespace
+        AND parent.relkind IN ('r', 'p')
+    WHERE c.relnamespace = (SELECT oid FROM ns)
+      AND c.relkind IN ('r', 'p', 'v', 'm', 'S')
+      AND (c.relkind IN ('m', 'S')
+           OR pg_has_role(c.relowner, 'USAGE')
+           OR has_table_privilege(
+               c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
+           OR has_any_column_privilege(c.oid, 'SELECT, INSERT, UPDATE, REFERENCES'))
+    UNION ALL
+    SELECT CASE p.prokind WHEN 'p' THEN 'procedure' ELSE 'function' END,
+           p.proname::text, NULL, d.description, NULL, NULL
+    FROM pg_proc p
+    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_proc'::regclass
+    WHERE p.pronamespace = (SELECT oid FROM ns) AND p.prokind IN ('p', 'f')
+    UNION ALL
+    SELECT DISTINCT 'trigger', t.tgname::text, NULL::bigint, NULL::text, NULL::text,
+           NULL::boolean
+    FROM pg_trigger t
+    JOIN pg_class c ON c.oid = t.tgrelid
+    WHERE c.relnamespace = (SELECT oid FROM ns) AND NOT t.tgisinternal
+    UNION ALL
+    -- Every table has a composite row type too; only the ones made with
+    -- CREATE TYPE ... AS (...) have a relation of kind 'c'.
+    SELECT CASE t.typtype WHEN 'e' THEN 'enum' WHEN 'd' THEN 'domain' ELSE 'composite' END,
+           t.typname::text, NULL, NULL, NULL, NULL
+    FROM pg_type t
+    WHERE t.typnamespace = (SELECT oid FROM ns)
+      AND (t.typtype IN ('e', 'd')
+           OR (t.typtype = 'c' AND EXISTS (
+               SELECT 1 FROM pg_class c WHERE c.oid = t.typrelid AND c.relkind = 'c')))
+    UNION ALL
+    SELECT 'timescaledb', NULL, NULL, NULL, NULL, NULL
+    FROM pg_extension WHERE extname = 'timescaledb'
+";
+
+/// Sort the rows of [`SCHEMA_OBJECTS_QUERY`] into the lists they belong in.
+/// Returns the objects and whether TimescaleDB is installed.
+pub(super) fn schema_objects_from_rows(rows: Vec<Vec<Option<String>>>) -> (SchemaObjects, bool) {
+    let mut objects = SchemaObjects {
+        relations_complete: true,
+        ..SchemaObjects::default()
+    };
+    let mut timescaledb = false;
+    for row in rows {
+        let mut cells = row.into_iter();
+        let kind = cells.next().flatten().unwrap_or_default();
+        if kind == "timescaledb" {
+            timescaledb = true;
+            continue;
+        }
+        let Some(name) = cells.next().flatten() else {
+            continue;
+        };
+        let size = cells.next().flatten();
+        let comment = cells.next().flatten();
+        let parent = cells.next().flatten();
+        let is_partition = cells.next().flatten().as_deref() == Some("true");
+
+        if let Some(size) = size.and_then(|size| size.parse::<i64>().ok())
+            && size >= 0
+        {
+            objects.sizes.insert(name.clone(), size as u64);
+        }
+        if let Some(comment) = comment {
+            let comment_kind = match kind.as_str() {
+                "procedure" | "function" => "f",
+                _ => "r",
+            };
+            objects
+                .comments
+                .insert_row(comment_kind, name.clone(), comment);
+        }
+        if let Some(parent) = parent {
+            objects.parents.insert(
+                name.clone(),
+                TableParent {
+                    name: parent,
+                    is_partition,
+                },
+            );
+        }
+        match kind.as_str() {
+            "table" => objects.tables.push(name),
+            "view" => objects.views.push(name),
+            "matview" => objects.materialized_views.push(name),
+            "sequence" => objects.sequences.push(name),
+            "procedure" => objects.procedures.push(name),
+            "function" => objects.functions.push(name),
+            "trigger" => objects.triggers.push(name),
+            "enum" => objects.types.push((name, ObjectKind::Enum)),
+            "composite" => objects.types.push((name, ObjectKind::CompositeType)),
+            "domain" => objects.types.push((name, ObjectKind::Domain)),
+            _ => {}
+        }
+    }
+    (objects, timescaledb)
 }

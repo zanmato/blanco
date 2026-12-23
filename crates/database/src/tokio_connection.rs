@@ -19,7 +19,8 @@ use blanco_core::{
         QueryableEntity, SchemaForeignKey, SchemaTableColumns,
     },
     write_guard, BatchFailure, BatchOutcome, ColumnInfo, Connection, DatabaseType,
-    FunctionSignatureInfo, KeyValueResult, QueryResult, StatementAccess, TableParent,
+    FunctionSignatureInfo, KeyValueResult, QueryResult, SchemaObjects, StatementAccess,
+    TableParent,
 };
 use futures::Stream;
 use std::future::Future;
@@ -437,6 +438,13 @@ impl Connection for TokioConnection {
         let inner = Arc::clone(&self.inner);
         let schema = schema.map(str::to_string);
         self.run(async move { inner.get_table_parents(schema.as_deref()).await })
+            .await
+    }
+
+    async fn list_schema_objects(&self, schema: Option<&str>) -> Result<SchemaObjects> {
+        let inner = Arc::clone(&self.inner);
+        let schema = schema.map(str::to_string);
+        self.run(async move { inner.list_schema_objects(schema.as_deref()).await })
             .await
     }
 
