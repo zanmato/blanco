@@ -23,6 +23,8 @@ pub mod geometry;
 pub mod hstore;
 pub mod key_value;
 pub mod password_mask;
+pub mod redis_command;
+pub mod sql_server_batches;
 pub mod statement_stream;
 pub mod table_extractor;
 pub mod table_filter;
@@ -50,7 +52,7 @@ pub use database_service::{ConnectionStatus, DatabaseService};
 pub use database_type::{DatabaseType, ParamStyles};
 pub use dialect::{
     ClientTools, DataTypeName, Dialect, ExplainMode, ServerSession, ServerVariant, SqlGrammar,
-    UpsertStyle, ValuesQueryStyle,
+    StringBackslashes, UpsertStyle, ValuesQueryStyle,
 };
 pub use table_extractor::TableExtractor;
 pub use table_filter::{FilterCondition, FilterJoin, FilterOperator};

@@ -75,6 +75,7 @@ impl SqlTransformer {
                     output.push_str(&db_type.dialect().value_literal(value, *column_type));
                 }
                 Some(value) if should_quote_value(column_type) => {
+                    output.push_str(db_type.dialect().string_literal_prefix());
                     output.push('\'');
                     sql_escape_string_to(value, db_type, output);
                     output.push('\'');

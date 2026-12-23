@@ -178,8 +178,8 @@ impl Connection for ClickhouseConnection {
     async fn get_tables(&self, schema: Option<&str>) -> Result<Vec<String>> {
         let db = schema.unwrap_or(&self.database);
         let sql = format!(
-            "SELECT name FROM system.tables WHERE database = '{}' AND engine NOT IN ('View','MaterializedView') ORDER BY name",
-            db.replace('\'', "''")
+            "SELECT name FROM system.tables WHERE database = {} AND engine NOT IN ('View','MaterializedView') ORDER BY name",
+            literal(&db)
         );
         let tsv = self.raw_query_tsv(&sql, None).await?;
         Ok(tsv
@@ -192,8 +192,8 @@ impl Connection for ClickhouseConnection {
     async fn get_views(&self, schema: Option<&str>) -> Result<Vec<String>> {
         let db = schema.unwrap_or(&self.database);
         let sql = format!(
-            "SELECT name FROM system.tables WHERE database = '{}' AND engine = 'View' ORDER BY name",
-            db.replace('\'', "''")
+            "SELECT name FROM system.tables WHERE database = {} AND engine = 'View' ORDER BY name",
+            literal(&db)
         );
         let tsv = self.raw_query_tsv(&sql, None).await?;
         Ok(tsv
@@ -206,8 +206,8 @@ impl Connection for ClickhouseConnection {
     async fn get_materialized_views(&self, schema: Option<&str>) -> Result<Vec<String>> {
         let db = schema.unwrap_or(&self.database);
         let sql = format!(
-            "SELECT name FROM system.tables WHERE database = '{}' AND engine = 'MaterializedView' ORDER BY name",
-            db.replace('\'', "''")
+            "SELECT name FROM system.tables WHERE database = {} AND engine = 'MaterializedView' ORDER BY name",
+            literal(&db)
         );
         let tsv = self.raw_query_tsv(&sql, None).await?;
         Ok(tsv
@@ -242,8 +242,8 @@ impl Connection for ClickhouseConnection {
     ) -> Result<blanco_core::ObjectComments> {
         let db = schema.unwrap_or(&self.database);
         let sql = format!(
-            "SELECT name, comment FROM system.tables WHERE database = '{}' AND comment != ''",
-            db.replace('\'', "''")
+            "SELECT name, comment FROM system.tables WHERE database = {} AND comment != ''",
+            literal(&db)
         );
         let tsv = self.raw_query_tsv(&sql, None).await?;
         let mut comments = blanco_core::ObjectComments::default();
@@ -258,8 +258,8 @@ impl Connection for ClickhouseConnection {
     async fn get_queryable_entities(&self, schema: Option<&str>) -> Result<Vec<QueryableEntity>> {
         let db = schema.unwrap_or(&self.database);
         let sql = format!(
-            "SELECT name, engine, comment FROM system.tables WHERE database = '{}' ORDER BY name",
-            db.replace('\'', "''")
+            "SELECT name, engine, comment FROM system.tables WHERE database = {} ORDER BY name",
+            literal(&db)
         );
         let tsv = self.raw_query_tsv(&sql, None).await?;
         Ok(tsv
@@ -294,9 +294,9 @@ impl Connection for ClickhouseConnection {
     ) -> Result<Vec<ColumnInfo>> {
         let db = schema.unwrap_or(&self.database);
         let sql = format!(
-            "SELECT name, type, default_expression, is_in_primary_key, is_in_partition_key, comment FROM system.columns WHERE database = '{}' AND table = '{}' ORDER BY position",
-            db.replace('\'', "''"),
-            table_name.replace('\'', "''")
+            "SELECT name, type, default_expression, is_in_primary_key, is_in_partition_key, comment FROM system.columns WHERE database = {} AND table = {} ORDER BY position",
+            literal(&db),
+            literal(&table_name)
         );
         let tsv = self.raw_query_tsv(&sql, None).await?;
         Ok(tsv
@@ -419,9 +419,9 @@ impl Connection for ClickhouseConnection {
     ) -> Result<Vec<IndexInfo>> {
         let db = schema.unwrap_or(&self.database);
         let sql = format!(
-            "SELECT name, type, expr FROM system.data_skipping_indices WHERE database = '{}' AND table = '{}'",
-            db.replace('\'', "''"),
-            table_name.replace('\'', "''")
+            "SELECT name, type, expr FROM system.data_skipping_indices WHERE database = {} AND table = {}",
+            literal(&db),
+            literal(&table_name)
         );
         let tsv = self.raw_query_tsv(&sql, None).await?;
         Ok(tsv
@@ -451,18 +451,19 @@ impl Connection for ClickhouseConnection {
         schema: Option<&str>,
         table_name: &str,
     ) -> Result<blanco_core::TableInfo> {
-        let db = schema.unwrap_or(&self.database).replace('\'', "''");
-        let table = table_name.replace('\'', "''");
+        let db_name = schema.unwrap_or(&self.database);
+        let db = literal(db_name);
+        let table = literal(table_name);
         let sql = format!(
             "SELECT comment, toString(total_rows), toString(total_bytes), engine, \
              toString(metadata_modification_time), sorting_key, partition_key \
-             FROM system.tables WHERE database = '{db}' AND name = '{table}'"
+             FROM system.tables WHERE database = {db} AND name = {table}"
         );
         let tsv = self.raw_query_tsv(&sql, None).await?;
         let row = tsv.rows.into_iter().next().ok_or_else(|| {
             anyhow::anyhow!(t!(
                 "clickhouse.table_not_found",
-                table = format!("{db}.{table}")
+                table = format!("{db_name}.{table_name}")
             ))
         })?;
         let get = |ix: usize| {
@@ -494,7 +495,7 @@ impl Connection for ClickhouseConnection {
             .raw_query_tsv(
                 &format!(
                     "SELECT toString(maxOrNull(modification_time)) FROM system.parts \
-                     WHERE database = '{db}' AND table = '{table}' AND active"
+                     WHERE database = {db} AND table = {table} AND active"
                 ),
                 None,
             )
@@ -575,12 +576,9 @@ impl Connection for ClickhouseConnection {
         let limit = limit.unwrap_or(100);
         let offset = offset.unwrap_or(0);
 
-        let mut where_clauses = vec![format!("database = '{}'", db.replace('\'', "''"))];
+        let mut where_clauses = vec![format!("database = {}", literal(&db))];
         if let Some(names) = table_names {
-            let quoted: Vec<String> = names
-                .split(',')
-                .map(|n| format!("'{}'", n.trim().replace('\'', "''")))
-                .collect();
+            let quoted: Vec<String> = names.split(',').map(|n| literal(n.trim())).collect();
             where_clauses.push(format!("name IN ({})", quoted.join(",")));
         }
 
@@ -692,105 +690,15 @@ fn parse_rows_affected(body: &str) -> u64 {
 /// Trailing/blank fragments are dropped, so a script ending in `;` does not
 /// yield an empty final statement. The returned statements are trimmed and
 /// exclude the separating semicolon.
+/// The statements of a script, cut as Blanco's write guard expects the
+/// statements of a ClickHouse script to be sent
+/// (`Dialect::runs_scripts_split_by_blanco`), so each is classified as it is
+/// sent.
 fn split_sql_statements(sql: &str) -> Vec<String> {
-    #[derive(PartialEq)]
-    enum State {
-        Normal,
-        SingleQuote,
-        DoubleQuote,
-        Backtick,
-        LineComment,
-        BlockComment,
-    }
-
-    let mut statements = Vec::new();
-    let mut current = String::new();
-    let mut state = State::Normal;
-    let mut chars = sql.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        match state {
-            State::Normal => match ch {
-                '\'' => {
-                    state = State::SingleQuote;
-                    current.push(ch);
-                }
-                '"' => {
-                    state = State::DoubleQuote;
-                    current.push(ch);
-                }
-                '`' => {
-                    state = State::Backtick;
-                    current.push(ch);
-                }
-                '-' if chars.peek() == Some(&'-') => {
-                    state = State::LineComment;
-                    current.push(ch);
-                    current.push(chars.next().unwrap_or('-'));
-                }
-                '/' if chars.peek() == Some(&'*') => {
-                    state = State::BlockComment;
-                    current.push(ch);
-                    current.push(chars.next().unwrap_or('*'));
-                }
-                ';' => {
-                    let trimmed = current.trim();
-                    if !trimmed.is_empty() {
-                        statements.push(trimmed.to_string());
-                    }
-                    current.clear();
-                }
-                _ => current.push(ch),
-            },
-            State::SingleQuote => {
-                current.push(ch);
-                // Doubled quote (`''`) is an escaped quote, staying in-string.
-                if ch == '\'' {
-                    if chars.peek() == Some(&'\'') {
-                        current.push(chars.next().unwrap_or('\''));
-                    } else {
-                        state = State::Normal;
-                    }
-                }
-            }
-            State::DoubleQuote => {
-                current.push(ch);
-                if ch == '"' {
-                    if chars.peek() == Some(&'"') {
-                        current.push(chars.next().unwrap_or('"'));
-                    } else {
-                        state = State::Normal;
-                    }
-                }
-            }
-            State::Backtick => {
-                current.push(ch);
-                if ch == '`' {
-                    state = State::Normal;
-                }
-            }
-            State::LineComment => {
-                current.push(ch);
-                if ch == '\n' {
-                    state = State::Normal;
-                }
-            }
-            State::BlockComment => {
-                current.push(ch);
-                if ch == '*' && chars.peek() == Some(&'/') {
-                    current.push(chars.next().unwrap_or('/'));
-                    state = State::Normal;
-                }
-            }
-        }
-    }
-
-    let trimmed = current.trim();
-    if !trimmed.is_empty() {
-        statements.push(trimmed.to_string());
-    }
-
-    statements
+    blanco_core::statement_stream::split_script(
+        blanco_core::DatabaseType::ClickHouse.dialect(),
+        sql,
+    )
 }
 
 #[cfg(test)]
@@ -873,4 +781,11 @@ mod grant_tests {
             ]
         );
     }
+}
+
+/// A string literal escaped as ClickHouse reads it, backslashes included.
+fn literal(text: &str) -> String {
+    blanco_core::DatabaseType::ClickHouse
+        .dialect()
+        .string_literal(text)
 }

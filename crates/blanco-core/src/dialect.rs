@@ -30,6 +30,160 @@ pub enum UpsertStyle {
     OnDuplicateKey,
 }
 
+/// How a backend reads a backslash in a string literal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StringBackslashes {
+    /// As an ordinary character.
+    Literal,
+    /// As an escape only in escape strings, `E'...'`. PostgreSQL also
+    /// escapes with it in every string while `standard_conforming_strings`
+    /// is off.
+    InEscapeStrings,
+    /// As an escape, unless the session turns that off (MySQL's
+    /// `NO_BACKSLASH_ESCAPES`).
+    Escape,
+}
+
+/// One way a backend's lexer may read a statement: where its strings,
+/// quoted names and comments start and end. Where that depends on the
+/// session or the server's version, [`Dialect::lexings`] lists each way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Lexing {
+    /// The quotes in which a backslash escapes the next character.
+    pub escaping_quotes: &'static [char],
+    /// The prefixes of strings in which a backslash escapes: PostgreSQL's
+    /// `E'...'`, and CockroachDB's byte strings `b'...'` as well.
+    pub escape_string_prefixes: &'static [char],
+    /// SQLite's Tcl variables: `$name(...)`, also with `@`, `:` or `#`,
+    /// run to the next whitespace or `)`, quotes included.
+    pub tcl_variables: bool,
+    pub backticks: bool,
+    pub brackets: bool,
+    pub dollar_quotes: bool,
+    pub hash_comments: HashComments,
+    /// `--` starts a comment only before whitespace or a control character.
+    pub dash_comment_needs_space: bool,
+    /// A `--` comment also ends at a lone carriage return, as in
+    /// PostgreSQL's scanner.
+    pub carriage_return_ends_line_comment: bool,
+    /// `//` starts a comment to the end of the line, as in ClickHouse.
+    pub slash_comments: bool,
+    pub nested_block_comments: bool,
+}
+
+/// Where `#` starts a comment that runs to the end of the line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HashComments {
+    Never,
+    Always,
+    /// Before a space or `!` (ClickHouse).
+    BeforeSpaceOrBang,
+}
+
+const PLAIN_LEXING: Lexing = Lexing {
+    escaping_quotes: &[],
+    escape_string_prefixes: &[],
+    tcl_variables: false,
+    backticks: false,
+    brackets: false,
+    dollar_quotes: false,
+    hash_comments: HashComments::Never,
+    dash_comment_needs_space: false,
+    carriage_return_ends_line_comment: false,
+    slash_comments: false,
+    nested_block_comments: false,
+};
+
+/// The server's default `sql_mode`: backslashes escape in `'` and `"`
+/// strings, and `"` quotes a string. A `SET` that changes either
+/// (`NO_BACKSLASH_ESCAPES`, `ANSI_QUOTES`) counts as a write.
+const MYSQL_LEXING: Lexing = Lexing {
+    escaping_quotes: &['\'', '"'],
+    backticks: true,
+    hash_comments: HashComments::Always,
+    dash_comment_needs_space: true,
+    ..PLAIN_LEXING
+};
+
+const POSTGRES_LEXING: Lexing = Lexing {
+    escape_string_prefixes: &['E', 'e'],
+    dollar_quotes: true,
+    carriage_return_ends_line_comment: true,
+    nested_block_comments: true,
+    ..PLAIN_LEXING
+};
+
+const CLICKHOUSE_LEXING: Lexing = Lexing {
+    escaping_quotes: &['\'', '"', '`'],
+    backticks: true,
+    dollar_quotes: true,
+    hash_comments: HashComments::BeforeSpaceOrBang,
+    slash_comments: true,
+    nested_block_comments: true,
+    ..PLAIN_LEXING
+};
+
+/// Whether backslashes escape in quoted names and whether block comments
+/// nest have differed between releases.
+const CLICKHOUSE_LEXINGS: &[Lexing] = &[
+    CLICKHOUSE_LEXING,
+    Lexing {
+        escaping_quotes: &['\''],
+        ..CLICKHOUSE_LEXING
+    },
+    Lexing {
+        nested_block_comments: false,
+        ..CLICKHOUSE_LEXING
+    },
+    Lexing {
+        escaping_quotes: &['\''],
+        nested_block_comments: false,
+        ..CLICKHOUSE_LEXING
+    },
+];
+
+/// A sqlparser parser for SQL that is printed back: its literals keep the
+/// escapes they were written with. sqlparser otherwise resolves them and
+/// prints the bare text, so MySQL's `'C:\\'` would come back as `'C:\'`, an
+/// unterminated string.
+pub(crate) fn parser_for_printing(
+    dialect: &dyn sqlparser::dialect::Dialect,
+) -> sqlparser::parser::Parser<'_> {
+    sqlparser::parser::Parser::new(dialect).with_options(
+        sqlparser::parser::ParserOptions::new()
+            .with_trailing_commas(dialect.supports_trailing_commas())
+            .with_unescape(false),
+    )
+}
+
+/// `statement` as SQL, its quoted strings exactly as they were written.
+/// sqlparser prints a string through its own quote escaping, which takes a
+/// quote after a backslash as escaped and doubles the next one, so `'a\''b'`
+/// would come back unterminated. Each string becomes a placeholder holding
+/// its original text, which prints verbatim. Needs a statement from
+/// [`parser_for_printing`], whose strings keep their escapes.
+pub(crate) fn print_verbatim(mut statement: sqlparser::ast::Statement) -> String {
+    use sqlparser::ast::{Expr, Value, visit_expressions_mut};
+    use std::ops::ControlFlow;
+    let flow: ControlFlow<()> = visit_expressions_mut(&mut statement, |expression| {
+        if let Expr::Value(value) = expression {
+            let written = match &value.value {
+                Value::SingleQuotedString(text) => Some(format!("'{text}'")),
+                Value::NationalStringLiteral(text) => Some(format!("N'{text}'")),
+                Value::DoubleQuotedString(text) => Some(format!("\"{text}\"")),
+                _ => None,
+            };
+            if let Some(written) = written {
+                value.value = Value::Placeholder(written);
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    match flow {
+        ControlFlow::Continue(()) | ControlFlow::Break(()) => statement.to_string(),
+    }
+}
+
 /// Which plan an explain asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExplainMode {
@@ -193,6 +347,103 @@ impl Dialect {
             | DatabaseType::DuckDb
             | DatabaseType::Redis => true,
             DatabaseType::SQLite | DatabaseType::ClickHouse => false,
+        }
+    }
+
+    /// How the backend reads a backslash in a string literal.
+    pub fn string_backslashes(&self) -> StringBackslashes {
+        match self.0 {
+            DatabaseType::MySQL | DatabaseType::ClickHouse => StringBackslashes::Escape,
+            DatabaseType::PostgreSQL | DatabaseType::CockroachDb | DatabaseType::DuckDb => {
+                StringBackslashes::InEscapeStrings
+            }
+            DatabaseType::SQLite | DatabaseType::MsSql | DatabaseType::Redis => {
+                StringBackslashes::Literal
+            }
+        }
+    }
+
+    /// The ways the backend's lexer may read a statement, for the write
+    /// guard, which counts a write that any of them finds.
+    pub(crate) fn lexings(&self) -> &'static [Lexing] {
+        match self.0 {
+            // Standard conforming strings: a `SET` turning them off counts as
+            // a write.
+            DatabaseType::MySQL => &[MYSQL_LEXING],
+            DatabaseType::PostgreSQL => &[POSTGRES_LEXING],
+            // Only UTF-8 and standard conforming strings.
+            // Whether its scanner ends a `--` comment at a carriage return
+            // is read both ways.
+            DatabaseType::CockroachDb => &[
+                Lexing {
+                    escape_string_prefixes: &['E', 'e', 'B', 'b'],
+                    ..POSTGRES_LEXING
+                },
+                Lexing {
+                    escape_string_prefixes: &['E', 'e', 'B', 'b'],
+                    carriage_return_ends_line_comment: false,
+                    ..POSTGRES_LEXING
+                },
+            ],
+            DatabaseType::DuckDb => &[Lexing { ..POSTGRES_LEXING }],
+            DatabaseType::ClickHouse => CLICKHOUSE_LEXINGS,
+            DatabaseType::SQLite => &[Lexing {
+                backticks: true,
+                brackets: true,
+                tcl_variables: true,
+                ..PLAIN_LEXING
+            }],
+            DatabaseType::MsSql => &[Lexing {
+                brackets: true,
+                nested_block_comments: true,
+                ..PLAIN_LEXING
+            }],
+            DatabaseType::Redis => &[PLAIN_LEXING],
+        }
+    }
+
+    /// Whether the driver runs a script as the statements
+    /// [`crate::statement_stream::split_script`] cuts it into, each sent on
+    /// its own, rather than sending the script to the server whole.
+    pub fn runs_scripts_split_by_blanco(&self) -> bool {
+        match self.0 {
+            DatabaseType::DuckDb | DatabaseType::ClickHouse => true,
+            DatabaseType::SQLite
+            | DatabaseType::PostgreSQL
+            | DatabaseType::CockroachDb
+            | DatabaseType::MySQL
+            | DatabaseType::MsSql
+            | DatabaseType::Redis => false,
+        }
+    }
+
+    /// Whether a script is cut into batches at lines holding only `GO`, each
+    /// sent on its own ([`crate::sql_server_batches::split_batches`]).
+    pub fn separates_batches_with_go(&self) -> bool {
+        match self.0 {
+            DatabaseType::MsSql => true,
+            DatabaseType::SQLite
+            | DatabaseType::DuckDb
+            | DatabaseType::PostgreSQL
+            | DatabaseType::CockroachDb
+            | DatabaseType::ClickHouse
+            | DatabaseType::MySQL
+            | DatabaseType::Redis => false,
+        }
+    }
+
+    /// Whether a statement may follow another without a `;`, as SQL Server's
+    /// do (`SELECT 1 DELETE FROM t` runs both).
+    pub fn runs_statements_without_separator(&self) -> bool {
+        match self.0 {
+            DatabaseType::MsSql => true,
+            DatabaseType::SQLite
+            | DatabaseType::DuckDb
+            | DatabaseType::PostgreSQL
+            | DatabaseType::CockroachDb
+            | DatabaseType::ClickHouse
+            | DatabaseType::MySQL
+            | DatabaseType::Redis => false,
         }
     }
 
@@ -840,9 +1091,25 @@ impl Dialect {
         }
     }
 
-    /// `'value'` with [`Self::escape_string_literal`] applied.
+    /// `'value'` with [`Self::escape_string_literal`] applied, after
+    /// [`Self::string_literal_prefix`].
     pub fn string_literal(&self, value: &str) -> String {
-        format!("'{}'", self.escape_string_literal(value))
+        format!(
+            "{}'{}'",
+            self.string_literal_prefix(),
+            self.escape_string_literal(value)
+        )
+    }
+
+    /// What goes before the opening quote of a string literal. SQL Server
+    /// converts a plain `'...'` to the database's code page, so `Ωmega`
+    /// arrives as `?mega` and a key compared with one matches nothing: its
+    /// Unicode literals are `N'...'`.
+    pub fn string_literal_prefix(&self) -> &'static str {
+        match self.0 {
+            DatabaseType::MsSql => "N",
+            _ => "",
+        }
     }
 
     /// An instant as a value the backend compares with its date and time
@@ -888,6 +1155,33 @@ impl Dialect {
             return self.binary_literal(&hex);
         }
         self.string_literal(value)
+    }
+
+    /// The literal for text going into a column whose catalog type is
+    /// `data_type`. A MySQL `BIT` value is shown as its number and written as
+    /// one, since a string would store the bytes of its characters. SQL
+    /// Server compares a `char`, `varchar` or `text` column with a Unicode
+    /// literal by converting every row, which cannot seek an index, so ASCII
+    /// text, the same in every code page, is written without `N` there.
+    pub fn column_literal(&self, value: &str, data_type: &str) -> String {
+        let base_type = data_type
+            .split('(')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        match self.0 {
+            DatabaseType::MySQL if base_type == "bit" && value.parse::<u64>().is_ok() => {
+                value.to_string()
+            }
+            DatabaseType::MsSql
+                if matches!(base_type.as_str(), "char" | "varchar" | "text")
+                    && value.is_ascii() =>
+            {
+                format!("'{}'", self.escape_string_literal(value))
+            }
+            _ => self.string_literal(value),
+        }
     }
 
     // ----- statement shapes -----
@@ -997,18 +1291,34 @@ impl Dialect {
     /// Whether `sql` already bounds its result (a `LIMIT`, or `TOP` on SQL
     /// Server) or is not a `SELECT` at all.
     pub fn has_row_limit(&self, sql: &str) -> bool {
-        let mut words = sql
-            .split_whitespace()
-            .map(|word| word.trim_end_matches(';').to_ascii_uppercase());
+        // Strings, quoted names and comments are left out, so a `'limit'`
+        // in a condition is not taken for one. Words end at any other
+        // character, so `TOP(5)` holds `TOP`.
+        let code: String = crate::statement_stream::sql_regions(*self, sql)
+            .into_iter()
+            .map(|region| match region.kind {
+                crate::statement_stream::SqlRegionKind::Code => &sql[region.range],
+                _ => " ",
+            })
+            .collect();
+        let mut words = code
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .filter(|word| !word.is_empty())
+            .map(str::to_ascii_uppercase);
         let Some(first) = words.next() else {
             return true;
         };
         if first != "SELECT" {
             return true;
         }
+        // `FETCH FIRST n ROWS ONLY` is the standard's limit, which a `LIMIT`
+        // after it would make a syntax error.
         match self.0 {
             DatabaseType::MsSql => words.any(|word| word == "TOP" || word == "FETCH"),
-            _ => words.any(|word| word == "LIMIT"),
+            DatabaseType::ClickHouse => {
+                words.any(|word| word == "LIMIT" || word == "FETCH" || word == "TOP")
+            }
+            _ => words.any(|word| word == "LIMIT" || word == "FETCH"),
         }
     }
 
@@ -1136,6 +1446,77 @@ impl Dialect {
 mod tests {
     use super::*;
 
+    #[test]
+    fn row_limits_written_in_other_forms_are_kept() {
+        for (db_type, sql) in [
+            (DatabaseType::MsSql, "SELECT TOP(5) * FROM t"),
+            (
+                DatabaseType::MsSql,
+                "SELECT * FROM t ORDER BY id OFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY",
+            ),
+            (
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM t FETCH FIRST 5 ROWS ONLY",
+            ),
+            (DatabaseType::PostgreSQL, "SELECT * FROM t LIMIT(5)"),
+        ] {
+            assert_eq!(db_type.dialect().apply_row_limit(sql, 100), sql, "{sql}");
+        }
+        assert_eq!(
+            DatabaseType::PostgreSQL
+                .dialect()
+                .apply_row_limit("SELECT * FROM t", 100),
+            "SELECT * FROM t\nLIMIT 100"
+        );
+        for (db_type, sql) in [
+            (
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM t WHERE kind = 'limit'",
+            ),
+            (DatabaseType::PostgreSQL, "SELECT \"fetch\" FROM t"),
+            (DatabaseType::MySQL, "SELECT `limit` FROM t -- LIMIT 5"),
+            (
+                DatabaseType::MsSql,
+                "SELECT [top] FROM t WHERE a = N'fetch'",
+            ),
+        ] {
+            assert_ne!(db_type.dialect().apply_row_limit(sql, 100), sql, "{sql}");
+        }
+    }
+
+    #[test]
+    fn column_literals_follow_the_declared_type() {
+        let mysql = DatabaseType::MySQL.dialect();
+        assert_eq!(mysql.column_literal("5", "bit"), "5");
+        assert_eq!(mysql.column_literal("5", "BIT(8)"), "5");
+        assert_eq!(mysql.column_literal("b'101'", "bit"), "'b''101'''");
+        assert_eq!(mysql.column_literal("5", "varchar"), "'5'");
+        let mssql = DatabaseType::MsSql.dialect();
+        assert_eq!(mssql.column_literal("a'b", "varchar(20)"), "'a''b'");
+        assert_eq!(mssql.column_literal("a", "CHAR"), "'a'");
+        assert_eq!(mssql.column_literal("Ωmega", "varchar"), "N'Ωmega'");
+        assert_eq!(mssql.column_literal("a", "nvarchar"), "N'a'");
+        assert_eq!(mssql.column_literal("5", "int"), "N'5'");
+        assert_eq!(
+            DatabaseType::PostgreSQL
+                .dialect()
+                .column_literal("101", "bit"),
+            "'101'"
+        );
+    }
+
+    #[test]
+    fn sql_server_string_literals_are_unicode() {
+        assert_eq!(
+            DatabaseType::MsSql.dialect().string_literal("Ωmega's"),
+            "N'Ωmega''s'"
+        );
+        assert_eq!(
+            DatabaseType::PostgreSQL.dialect().string_literal("Ωmega"),
+            "'Ωmega'"
+        );
+    }
+
     fn dialect(db_type: DatabaseType) -> Dialect {
         db_type.dialect()
     }
@@ -1179,7 +1560,7 @@ mod tests {
         assert_eq!(
             dialect(DatabaseType::MsSql)
                 .referenced_row_query("users", "id", "1; DROP", true, false),
-            "SELECT * FROM [users] WHERE [id] = '1; DROP'"
+            "SELECT * FROM [users] WHERE [id] = N'1; DROP'"
         );
         assert_eq!(
             dialect(DatabaseType::SQLite).referenced_row_query("t", "x", "NaN", true, false),
@@ -1233,7 +1614,7 @@ mod tests {
                 false,
                 Some(100)
             ),
-            "SELECT TOP 100 * FROM [dbo].[users] WHERE [id] = '7'"
+            "SELECT TOP 100 * FROM [dbo].[users] WHERE [id] = N'7'"
         );
     }
 

@@ -82,10 +82,18 @@ fn scan_line(line: &str, mut state: State) -> State {
                 _ => State::Code,
             },
             // A doubled quote is an escaped one and reads as leaving and
-            // entering the string again, which ends in the same state.
+            // entering the string again, which ends in the same state. A
+            // doubled `]` does not, since `]` opens nothing.
             State::SingleQuoted if c == '\'' => State::Code,
             State::DoubleQuoted if c == '"' => State::Code,
-            State::Bracketed if c == ']' => State::Code,
+            State::Bracketed if c == ']' => {
+                if chars.peek() == Some(&']') {
+                    chars.next();
+                    State::Bracketed
+                } else {
+                    State::Code
+                }
+            }
             State::BlockComment(depth) => match c {
                 '*' if chars.peek() == Some(&'/') => {
                     chars.next();
@@ -148,6 +156,7 @@ mod tests {
         for sql in [
             "SELECT 'a\nGO\nb'",
             "SELECT [a\nGO\nb]",
+            "SELECT 1 AS [a]]\nGO\nDELETE FROM t --]",
             "/* outer /* inner */\nGO\n*/ SELECT 1",
             "SELECT 1 GO",
             "GOTO done",

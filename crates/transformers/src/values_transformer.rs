@@ -69,6 +69,7 @@ fn format_row_values(
             }
             Some(val) => {
                 if should_quote_value(col_type) {
+                    output.push_str(db_type.dialect().string_literal_prefix());
                     output.push('\'');
                     sql_escape_string_to(val, db_type, &mut output);
                     output.push('\'');

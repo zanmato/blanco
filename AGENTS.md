@@ -506,8 +506,9 @@ tools to read their `Grant` from. Keys live in the app database's
 `mcp_access_keys` (with `mcp_access_key_connections`, deleted with the
 connection) as a SHA-256 of the key, so a key is shown only when it is made.
 A key reaches all connections or a chosen list, handles writes as read only,
-ask first or allowed (production connections and DROP or TRUNCATE always
-ask), and sees all tabs, the tabs on its connections or none. With
+ask first or allowed (production connections, DROP or TRUNCATE and
+Redis FLUSHALL or FLUSHDB always ask, and COMMIT or ROLLBACK count as writes,
+since agents share the session of the user's query tabs), and sees all tabs, the tabs on its connections or none. With
 `ask_for_more`, a connection outside its reach makes Blanco ask the user
 (`McpRequest::ConfirmConnection`): once, for the MCP session, or always, which
 adds it to the key. The built in terminal key (`built_in`) cannot be revoked

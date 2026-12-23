@@ -359,11 +359,12 @@ fn load_access_keys(cx: &mut App) -> Vec<McpAccessKey> {
         app_database.load_mcp_access_keys().await
     }) {
         Ok(keys) => keys,
-        // Agents get nowhere until the database reads, but the terminals'
-        // keys still work, with the default reach.
+        // No key works until the database reads. A default terminal key would
+        // reach every connection and tab, more than the user may have left
+        // the terminal key with.
         Err(error) => {
             tracing::error!("Failed to load the MCP access keys: {error}");
-            vec![terminal_access_key(AccessKeyWrites::Ask)]
+            Vec::new()
         }
     }
 }

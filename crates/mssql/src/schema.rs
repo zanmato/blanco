@@ -1,9 +1,18 @@
-/// SQL query builders for SQL Server schema introspection.
-///
-/// All queries target `INFORMATION_SCHEMA` and `sys` catalog views.
+//! SQL query builders for SQL Server schema introspection.
+//!
+//! All queries target `INFORMATION_SCHEMA` and `sys` catalog views.
+
+/// A Unicode string literal (`N'...'`). A plain one is converted to the
+/// database's code page, which turns names outside it into `?`.
+pub(crate) fn literal(text: &str) -> String {
+    blanco_core::DatabaseType::MsSql
+        .dialect()
+        .string_literal(text)
+}
+
 pub fn columns_for_table_sql(table_name: &str, schema: Option<&str>) -> String {
     let schema_filter = match schema {
-        Some(s) => format!("AND c.TABLE_SCHEMA = '{}'", s.replace('\'', "''")),
+        Some(s) => format!("AND c.TABLE_SCHEMA = {}", literal(&s)),
         None => String::new(),
     };
     format!(
@@ -75,11 +84,11 @@ LEFT JOIN (
     AND fk.table_name = c.TABLE_NAME
     AND fk.column_name = c.COLUMN_NAME
     AND fk.key_rank = 1
-WHERE c.TABLE_NAME = '{table}'
+WHERE c.TABLE_NAME = {table}
 {schema_filter}
 ORDER BY c.ORDINAL_POSITION
 "#,
-        table = table_name.replace('\'', "''"),
+        table = literal(&table_name),
         schema_filter = schema_filter,
     )
 }
@@ -89,7 +98,7 @@ ORDER BY c.ORDINAL_POSITION
 /// `r` for tables and views and `f` for routines.
 pub fn object_comments_sql(schema: Option<&str>) -> String {
     let schema_filter = match schema {
-        Some(s) => format!("AND s.name = '{}'", s.replace('\'', "''")),
+        Some(s) => format!("AND s.name = {}", literal(&s)),
         None => String::new(),
     };
     format!(
@@ -113,7 +122,7 @@ WHERE ep.class = 1
 /// `s.name = N'schema'`, or the session's default schema when none is given.
 fn schema_condition(column: &str, schema: Option<&str>) -> String {
     match schema.filter(|schema| !schema.is_empty()) {
-        Some(schema) => format!("{column} = N'{}'", schema.replace('\'', "''")),
+        Some(schema) => format!("{column} = {}", literal(&schema)),
         None => format!("{column} = SCHEMA_NAME()"),
     }
 }
@@ -139,9 +148,9 @@ JOIN sys.schemas s ON s.schema_id = t.schema_id
 LEFT JOIN sys.extended_properties ep
     ON ep.class = 1 AND ep.major_id = t.object_id AND ep.minor_id = 0
     AND ep.name = 'MS_Description'
-WHERE t.name = N'{table}' AND {schema_condition}
+WHERE t.name = {table} AND {schema_condition}
 "#,
-        table = table_name.replace('\'', "''"),
+        table = literal(&table_name),
         schema_condition = schema_condition("s.name", schema),
     )
 }
@@ -155,16 +164,16 @@ SELECT CONVERT(varchar(19), MAX(u.last_user_update), 120)
 FROM sys.dm_db_index_usage_stats u
 JOIN sys.tables t ON t.object_id = u.object_id
 JOIN sys.schemas s ON s.schema_id = t.schema_id
-WHERE u.database_id = DB_ID() AND t.name = N'{table}' AND {schema_condition}
+WHERE u.database_id = DB_ID() AND t.name = {table} AND {schema_condition}
 "#,
-        table = table_name.replace('\'', "''"),
+        table = literal(&table_name),
         schema_condition = schema_condition("s.name", schema),
     )
 }
 
 pub fn indexes_for_table_sql(table_name: &str, schema: Option<&str>) -> String {
     let schema_filter = match schema {
-        Some(s) => format!("AND s.name = '{}'", s.replace('\'', "''")),
+        Some(s) => format!("AND s.name = {}", literal(&s)),
         None => String::new(),
     };
     format!(
@@ -180,12 +189,12 @@ JOIN sys.tables t ON t.object_id = i.object_id
 JOIN sys.schemas s ON s.schema_id = t.schema_id
 JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
 JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
-WHERE t.name = '{table}'
+WHERE t.name = {table}
 {schema_filter}
 GROUP BY i.name, i.type_desc, i.is_unique, CAST(i.filter_definition AS nvarchar(4000))
 ORDER BY i.name
 "#,
-        table = table_name.replace('\'', "''"),
+        table = literal(&table_name),
         schema_filter = schema_filter,
     )
 }
@@ -194,7 +203,7 @@ ORDER BY i.name
 /// `ForeignKeyConstraint::from_column_rows` reads.
 pub fn foreign_keys_for_table_sql(table_name: &str, schema: Option<&str>) -> String {
     let schema_filter = match schema {
-        Some(s) => format!("AND SCHEMA_NAME(t.schema_id) = '{}'", s.replace('\'', "''")),
+        Some(s) => format!("AND SCHEMA_NAME(t.schema_id) = {}", literal(&s)),
         None => String::new(),
     };
     format!(
@@ -213,11 +222,11 @@ JOIN sys.tables t ON t.object_id = fk.parent_object_id
 JOIN sys.tables rt ON rt.object_id = fk.referenced_object_id
 JOIN sys.columns pc ON pc.object_id = fkc.parent_object_id AND pc.column_id = fkc.parent_column_id
 JOIN sys.columns rc ON rc.object_id = fkc.referenced_object_id AND rc.column_id = fkc.referenced_column_id
-WHERE t.name = '{table}'
+WHERE t.name = {table}
 {schema_filter}
 ORDER BY fk.name, fkc.constraint_column_id
 "#,
-        table = table_name.replace('\'', "''"),
+        table = literal(&table_name),
         schema_filter = schema_filter,
     )
 }
@@ -230,10 +239,10 @@ ORDER BY fk.name, fkc.constraint_column_id
 pub fn schema_foreign_keys_sql(schema: Option<&str>) -> String {
     let (listing_filter, table_filter) = match schema {
         Some(schema) => {
-            let schema = schema.replace('\'', "''");
+            let schema = literal(&schema);
             (
-                format!("AND lt.TABLE_SCHEMA = N'{schema}'"),
-                format!("AND SCHEMA_NAME(t.schema_id) = N'{schema}'"),
+                format!("AND lt.TABLE_SCHEMA = {schema}"),
+                format!("AND SCHEMA_NAME(t.schema_id) = {schema}"),
             )
         }
         None => (String::new(), String::new()),
@@ -275,7 +284,7 @@ pub fn schema_columns_sql(schema: Option<&str>, referenced: &[(String, String)])
     let (own_schema, listing_filter) = match schema {
         Some(schema) => (
             "TABLE_SCHEMA".to_string(),
-            format!("AND TABLE_SCHEMA = N'{}'", schema.replace('\'', "''")),
+            format!("AND TABLE_SCHEMA = {}", literal(&schema)),
         ),
         None => ("CAST(NULL AS nvarchar(128))".to_string(), String::new()),
     };
@@ -287,10 +296,10 @@ pub fn schema_columns_sql(schema: Option<&str>, referenced: &[(String, String)])
             .enumerate()
             .map(|(index, (table_schema, table))| {
                 format!(
-                    "({}, N'{}', N'{}')",
+                    "({}, {}, {})",
                     index + 1,
-                    table_schema.replace('\'', "''"),
-                    table.replace('\'', "''"),
+                    literal(&table_schema),
+                    literal(&table),
                 )
             })
             .collect();
@@ -357,10 +366,7 @@ ORDER BY w.part, w.position, c.ORDINAL_POSITION, c.TABLE_SCHEMA
 pub fn database_schema_paginated_sql(table_names: Option<&str>, limit: i64, offset: i64) -> String {
     let name_filter = match table_names {
         Some(names) => {
-            let quoted: Vec<String> = names
-                .split(',')
-                .map(|n| format!("'{}'", n.trim().replace('\'', "''")))
-                .collect();
+            let quoted: Vec<String> = names.split(',').map(|n| literal(n.trim())).collect();
             format!("AND t.name IN ({})", quoted.join(","))
         }
         None => String::new(),

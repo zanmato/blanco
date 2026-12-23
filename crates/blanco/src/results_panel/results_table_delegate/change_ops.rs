@@ -54,17 +54,29 @@ impl ResultsTableDelegate {
             .unwrap_or(ColumnType::Unknown)
     }
 
+    /// The type the catalog declares for the column at `column_index` of
+    /// the edited table.
+    fn declared_type(&self, column_index: usize) -> Option<&str> {
+        let name = self.columns.get(column_index)?.name.as_str();
+        self.table_columns
+            .iter()
+            .find(|column| column.name == name)
+            .map(|column| column.data_type.as_str())
+    }
+
     /// Primary key values as they go into a WHERE clause, typed by their
     /// column so a binary key is compared as bytes.
     fn key_values(&self, key: Vec<(String, String)>) -> Vec<(String, ColumnValue)> {
         key.into_iter()
             .map(|(name, value)| {
-                let column_type = self
+                let index = self
                     .columns
                     .iter()
-                    .position(|column| column.name.as_str() == name)
-                    .map_or(ColumnType::Unknown, |index| self.column_type(index));
-                let value = ColumnValue::data(value, column_type);
+                    .position(|column| column.name.as_str() == name);
+                let column_type =
+                    index.map_or(ColumnType::Unknown, |index| self.column_type(index));
+                let data_type = index.and_then(|index| self.declared_type(index));
+                let value = ColumnValue::data(value, column_type, data_type);
                 (name, value)
             })
             .collect()
@@ -172,6 +184,7 @@ impl ResultsTableDelegate {
                             self.edit_state
                                 .is_expression(change.row_index, column_index),
                             self.column_type(column_index),
+                            self.declared_type(column_index),
                         ),
                     };
 
@@ -215,6 +228,7 @@ impl ResultsTableDelegate {
                                     self.stored_cell_value(change.row_index, data_index),
                                     self.edit_state.is_expression(change.row_index, data_index),
                                     self.column_type(data_index),
+                                    self.declared_type(data_index),
                                 ),
                             })
                         })

@@ -125,6 +125,8 @@ impl StatementSplitter {
                     }
                     if rest.starts_with("--")
                         || (c == '#' && self.database_type == DatabaseType::MySQL)
+                        || (rest.starts_with("//")
+                            && self.database_type == DatabaseType::ClickHouse)
                     {
                         self.lex = Lex::LineComment;
                     } else if rest.starts_with("/*") {
@@ -264,10 +266,7 @@ fn quote_close(database_type: DatabaseType, c: char) -> Option<char> {
 }
 
 fn backslash_escapes(database_type: DatabaseType) -> bool {
-    matches!(
-        database_type,
-        DatabaseType::MySQL | DatabaseType::ClickHouse
-    )
+    database_type.dialect().string_backslashes() == crate::dialect::StringBackslashes::Escape
 }
 
 /// A dollar-quote opener (`$$` or `$tag$`) at the start of `rest`. `$1` is a
@@ -327,42 +326,44 @@ pub fn sql_regions(dialect: Dialect, sql: &str) -> Vec<SqlRegion> {
     while let Some(c) = sql[position..].chars().next() {
         let start = position;
         let rest = &sql[position..];
-        let (end, kind) =
-            if rest.starts_with("--") || (c == '#' && database_type == DatabaseType::MySQL) {
-                let end = rest.find('\n').map_or(sql.len(), |ix| start + ix);
-                (end, SqlRegionKind::Other)
-            } else if let Some(body) = rest.strip_prefix("/*") {
-                let end = body.find("*/").map_or(sql.len(), |ix| start + 2 + ix + 2);
-                (end, SqlRegionKind::Other)
-            } else if let Some(tag) = dollar_tag(database_type, rest) {
-                let body = &rest[tag.len()..];
-                let end = body
-                    .find(tag.as_str())
-                    .map_or(sql.len(), |ix| start + tag.len() + ix + tag.len());
-                (end, SqlRegionKind::Other)
-            } else if let Some(close) = quote_close(database_type, c) {
-                let mut end = sql.len();
-                let mut chars = rest.char_indices().skip(1);
-                while let Some((ix, next)) = chars.next() {
-                    if next == '\\' && backslash_escapes(database_type) && close != ']' {
-                        chars.next();
-                    } else if next == close {
-                        end = start + ix + next.len_utf8();
-                        break;
-                    }
+        let (end, kind) = if rest.starts_with("--")
+            || (c == '#' && database_type == DatabaseType::MySQL)
+            || (rest.starts_with("//") && database_type == DatabaseType::ClickHouse)
+        {
+            let end = rest.find('\n').map_or(sql.len(), |ix| start + ix);
+            (end, SqlRegionKind::Other)
+        } else if let Some(body) = rest.strip_prefix("/*") {
+            let end = body.find("*/").map_or(sql.len(), |ix| start + 2 + ix + 2);
+            (end, SqlRegionKind::Other)
+        } else if let Some(tag) = dollar_tag(database_type, rest) {
+            let body = &rest[tag.len()..];
+            let end = body
+                .find(tag.as_str())
+                .map_or(sql.len(), |ix| start + tag.len() + ix + tag.len());
+            (end, SqlRegionKind::Other)
+        } else if let Some(close) = quote_close(database_type, c) {
+            let mut end = sql.len();
+            let mut chars = rest.char_indices().skip(1);
+            while let Some((ix, next)) = chars.next() {
+                if next == '\\' && backslash_escapes(database_type) && close != ']' {
+                    chars.next();
+                } else if next == close {
+                    end = start + ix + next.len_utf8();
+                    break;
                 }
-                // MySQL reads a double-quoted text as a string unless ANSI_QUOTES
-                // is set.
-                let string = c == '\'' || (c == '"' && database_type == DatabaseType::MySQL);
-                let kind = if string {
-                    SqlRegionKind::String
-                } else {
-                    SqlRegionKind::Other
-                };
-                (end, kind)
+            }
+            // MySQL reads a double-quoted text as a string unless ANSI_QUOTES
+            // is set.
+            let string = c == '\'' || (c == '"' && database_type == DatabaseType::MySQL);
+            let kind = if string {
+                SqlRegionKind::String
             } else {
-                (start + c.len_utf8(), SqlRegionKind::Code)
+                SqlRegionKind::Other
             };
+            (end, kind)
+        } else {
+            (start + c.len_utf8(), SqlRegionKind::Code)
+        };
         push(start..end, kind);
         position = end;
     }
@@ -494,6 +495,17 @@ mod tests {
         );
         // Elsewhere `$` is not a quote.
         assert_eq!(split(DatabaseType::MySQL, "SELECT '$$'; SELECT 2").len(), 2);
+    }
+
+    #[test]
+    fn clickhouse_slash_comments_hide_semicolons() {
+        assert_eq!(
+            split_script(
+                DatabaseType::ClickHouse.dialect(),
+                "SELECT 1 // a; b\n; SELECT 2"
+            ),
+            ["SELECT 1 // a; b", "SELECT 2"]
+        );
     }
 
     #[test]

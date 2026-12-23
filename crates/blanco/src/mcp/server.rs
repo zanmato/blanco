@@ -580,11 +580,26 @@ impl BlancoMcpServer {
         sql: &str,
         request: &RequestContext<RoleServer>,
     ) -> Result<(), String> {
-        let access = blanco_core::write_guard::classify(connection.config.db_type, sql);
+        // The statement runs on the session the user's query tabs use, so a
+        // COMMIT or ROLLBACK ends the user's open transaction: it is asked
+        // about as a write would be.
+        let transaction_kinds =
+            blanco_core::write_guard::transaction_control_kinds(connection.config.db_type, sql);
+        let access = if transaction_kinds.is_empty() {
+            blanco_core::write_guard::classify(connection.config.db_type, sql)
+        } else {
+            StatementAccess::Write
+        };
         if access == StatementAccess::Read {
             return Ok(());
         }
         if grant.writes == AccessKeyWrites::ReadOnly {
+            if !transaction_kinds.is_empty() {
+                return Err(
+                    "Your access key is read only, and statements that begin, commit or roll back a transaction, or discard the session's temporary tables, act on the session the user's query tabs share, so the statement was not run."
+                        .to_string(),
+                );
+            }
             return Err(
                 "Your access key is read only, so the statement was not run. The user can change that in Blanco (Settings, MCP server)."
                     .to_string(),
@@ -596,11 +611,20 @@ impl BlancoMcpServer {
                 connection.config.name
             ));
         }
-        let kinds = blanco_core::write_guard::write_kinds(connection.config.db_type, sql);
+        let mut kinds = blanco_core::write_guard::write_kinds(connection.config.db_type, sql);
+        for kind in transaction_kinds {
+            if !kinds.contains(&kind) {
+                kinds.push(kind);
+            }
+        }
         // The grammar skips comments, so what an executable one runs is
         // unknown and an approval of one must not cover the next.
+        // Redis's FLUSHALL and FLUSHDB empty databases as DROP does tables.
         let destructive = contains_destructive_ddl(connection.config.db_type.sql_grammar(), sql)
-            || blanco_core::write_guard::runs_unrecognised_comment(connection.config.db_type, sql);
+            || blanco_core::write_guard::runs_unrecognised_comment(connection.config.db_type, sql)
+            || kinds
+                .iter()
+                .any(|kind| kind == "FLUSHALL" || kind == "FLUSHDB");
         let is_prod = connection.is_prod();
         let in_session = is_session_request(request);
         let remembered = in_session && self.session_grants.covers(connection.config.id, &kinds);

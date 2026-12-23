@@ -3,9 +3,9 @@
 //! query that produced a result.
 
 use sqlparser::ast::{BinaryOperator, Expr, SetExpr, Statement};
-use sqlparser::parser::Parser;
 use sqlparser::tokenizer::Token;
 
+use crate::dialect::{parser_for_printing, print_verbatim};
 use crate::{DatabaseType, Dialect};
 
 /// How a filter condition compares a column with its value.
@@ -385,9 +385,12 @@ impl Dialect {
     /// a second statement.
     pub fn with_filter(&self, query: &str, predicate: &str) -> Result<String, String> {
         let dialect = self.sqlparser_dialect();
-        let mut statements = Parser::parse_sql(&*dialect, query).map_err(|error| {
-            t!("blanco_core.filter.query_not_filterable", error = error).into_owned()
-        })?;
+        let mut statements = parser_for_printing(&*dialect)
+            .try_with_sql(query)
+            .and_then(|mut parser| parser.parse_statements())
+            .map_err(|error| {
+                t!("blanco_core.filter.query_not_filterable", error = error).into_owned()
+            })?;
         let [statement] = statements.as_mut_slice() else {
             return Err(t!("blanco_core.filter.single_select_only").into_owned());
         };
@@ -398,7 +401,7 @@ impl Dialect {
             return Err(t!("blanco_core.filter.plain_select_only").into_owned());
         };
 
-        let mut parser = Parser::new(&*dialect)
+        let mut parser = parser_for_printing(&*dialect)
             .try_with_sql(predicate)
             .map_err(|error| t!("blanco_core.filter.invalid", error = error).into_owned())?;
         let filter = parser
@@ -421,7 +424,7 @@ impl Dialect {
             },
             None => filter,
         });
-        Ok(statement.to_string())
+        Ok(print_verbatim(statement.clone()))
     }
 }
 
@@ -558,7 +561,7 @@ mod tests {
                 FilterOperator::NotEquals,
                 "a"
             )),
-            "[na]]me] <> 'a'"
+            "[na]]me] <> N'a'"
         );
     }
 
@@ -611,7 +614,7 @@ mod tests {
                 FilterOperator::NotContains,
                 "a"
             )),
-            "LOWER(CAST([name] AS NVARCHAR(MAX))) NOT LIKE '%a%' ESCAPE '\\'"
+            "LOWER(CAST([name] AS NVARCHAR(MAX))) NOT LIKE N'%a%' ESCAPE '\\'"
         );
         assert_eq!(
             DatabaseType::ClickHouse
@@ -671,6 +674,34 @@ mod tests {
                 .with_filter("SELECT * FROM `db`.`t` LIMIT 10", "`a` = 1")
                 .unwrap(),
             "SELECT * FROM `db`.`t` WHERE `a` = 1 LIMIT 10"
+        );
+    }
+
+    #[test]
+    fn with_filter_keeps_the_escapes_literals_were_written_with() {
+        let mysql = DatabaseType::MySQL.dialect();
+        assert_eq!(
+            mysql
+                .with_filter(
+                    r"SELECT * FROM t WHERE dir <> 'C:\\'",
+                    r"`a` = 'C:\\' AND `b` LIKE 'x\\_y' AND `c` = 'O\'Brien'",
+                )
+                .unwrap(),
+            r"SELECT * FROM t WHERE (dir <> 'C:\\') AND (`a` = 'C:\\' AND `b` LIKE 'x\\_y' AND `c` = 'O\'Brien')"
+        );
+        // A backslash before a doubled quote, the text `a\'b`.
+        assert_eq!(
+            DatabaseType::PostgreSQL
+                .dialect()
+                .with_filter("SELECT * FROM t", r"p = 'a\''b' AND q = N'it''s'")
+                .unwrap(),
+            r"SELECT * FROM t WHERE p = 'a\''b' AND q = N'it''s'"
+        );
+        assert_eq!(
+            mysql
+                .with_filter("SELECT * FROM t", r"`p` = 'a\\''b'")
+                .unwrap(),
+            r"SELECT * FROM t WHERE `p` = 'a\\''b'"
         );
     }
 

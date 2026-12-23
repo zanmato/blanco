@@ -251,12 +251,13 @@ pub fn preview_statements(
                 .iter()
                 .map(|m| match &m.source {
                     MappingSource::Fixed(v) => {
-                        literal(Some(v.as_str()), m.is_nullable, m.transform)
+                        literal(Some(v.as_str()), m.is_nullable, m.transform, db_type)
                     }
                     MappingSource::CsvColumn(idx) => literal(
                         row.get(*idx).map(|s| s.as_str()),
                         m.is_nullable,
                         m.transform,
+                        db_type,
                     ),
                 })
                 .collect();
@@ -354,10 +355,15 @@ fn append_conflict_clause(
     }
 }
 
-fn literal(raw: Option<&str>, is_nullable: bool, transform: Transform) -> String {
+fn literal(
+    raw: Option<&str>,
+    is_nullable: bool,
+    transform: Transform,
+    db_type: DatabaseType,
+) -> String {
     match cell_to_param(raw, is_nullable, transform) {
         None => "NULL".to_string(),
-        Some(v) => format!("'{}'", v.replace('\'', "''")),
+        Some(v) => db_type.dialect().string_literal(&v),
     }
 }
 

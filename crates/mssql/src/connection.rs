@@ -1,3 +1,4 @@
+use crate::schema::literal;
 use anyhow::Result;
 use async_trait::async_trait;
 use blanco_core::{
@@ -100,7 +101,7 @@ async fn run_batches(
 ) -> Result<Vec<(Vec<Row>, QueryTiming)>, tiberius::error::Error> {
     let mut results = Vec::new();
     let mut first_error = None;
-    for batch in crate::batches::split_batches(sql) {
+    for batch in blanco_core::sql_server_batches::split_batches(sql) {
         for _ in 0..batch.count {
             match timed_results(client, &batch.sql).await {
                 Ok(sets) => results.extend(sets),
@@ -501,13 +502,7 @@ impl MssqlConnection {
 
         let pairs: Vec<String> = tables
             .iter()
-            .map(|t| {
-                format!(
-                    "('{}', '{}')",
-                    t.schema.replace('\'', "''"),
-                    t.name.replace('\'', "''"),
-                )
-            })
+            .map(|t| format!("({}, {})", literal(&t.schema), literal(&t.name),))
             .collect();
         let pair_list = pairs.join(",");
 
@@ -963,8 +958,8 @@ impl Connection for MssqlConnection {
     async fn get_tables(&self, schema: Option<&str>) -> Result<Vec<String>> {
         let sql = match schema {
             Some(s) => format!(
-                "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE' AND TABLE_SCHEMA = '{}' ORDER BY TABLE_NAME",
-                s.replace('\'', "''")
+                "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE' AND TABLE_SCHEMA = {} ORDER BY TABLE_NAME",
+                literal(&s)
             ),
             None => String::from(
                 "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME",
@@ -983,8 +978,8 @@ impl Connection for MssqlConnection {
     async fn get_views(&self, schema: Option<&str>) -> Result<Vec<String>> {
         let sql = match schema {
             Some(s) => format!(
-                "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.VIEWS WHERE TABLE_SCHEMA = '{}' ORDER BY TABLE_NAME",
-                s.replace('\'', "''")
+                "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.VIEWS WHERE TABLE_SCHEMA = {} ORDER BY TABLE_NAME",
+                literal(&s)
             ),
             None => {
                 String::from("SELECT TABLE_NAME FROM INFORMATION_SCHEMA.VIEWS ORDER BY TABLE_NAME")
@@ -1392,7 +1387,7 @@ impl Connection for MssqlConnection {
         schema: Option<&str>,
     ) -> Result<Vec<FunctionSignatureInfo>> {
         let schema_name = schema.unwrap_or("dbo");
-        let schema_filter = schema_name.replace('\'', "''");
+        let schema_filter = literal(&schema_name);
         // parameter_id 0 is the return value of a scalar function; table-valued
         // functions have no such row.
         let sql = format!(
@@ -1400,7 +1395,7 @@ impl Connection for MssqlConnection {
              FROM sys.objects o \
              JOIN sys.schemas s ON s.schema_id = o.schema_id \
              LEFT JOIN sys.parameters p ON p.object_id = o.object_id \
-             WHERE o.type IN ('FN', 'IF', 'TF') AND s.name = '{schema_filter}' \
+             WHERE o.type IN ('FN', 'IF', 'TF') AND s.name = {schema_filter} \
              ORDER BY o.name, p.parameter_id"
         );
         let result = self
@@ -1480,8 +1475,8 @@ impl Connection for MssqlConnection {
             name.replace(']', "]]")
         );
         let sql = format!(
-            "SELECT OBJECT_DEFINITION(OBJECT_ID('{}'))",
-            qualified.replace('\'', "''")
+            "SELECT OBJECT_DEFINITION(OBJECT_ID({}))",
+            literal(&qualified)
         );
         let result = self
             .execute_query(&sql, self.initial_database.as_deref(), None)

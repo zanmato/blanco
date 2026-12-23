@@ -75,9 +75,9 @@ pub fn table_operation_sql(
                         None => name.to_string(),
                     };
                     format!(
-                        "EXEC sp_rename '{}', '{}'",
-                        old.replace('\'', "''"),
-                        new_name.replace('\'', "''")
+                        "EXEC sp_rename {}, {}",
+                        mssql_literal(&old),
+                        mssql_literal(new_name)
                     )
                 }
                 DatabaseType::ClickHouse => format!(
@@ -404,7 +404,7 @@ fn unsupported_comments(db_type: DatabaseType) -> DdlError {
 
 /// `N'text'`, T-SQL's Unicode string literal.
 fn mssql_literal(value: &str) -> String {
-    format!("N'{}'", value.replace('\'', "''"))
+    DatabaseType::MsSql.dialect().string_literal(value)
 }
 
 /// SQL Server keeps comments as `MS_Description` extended properties, which
@@ -828,9 +828,9 @@ fn rename_column_sql(
             path.push('.');
             path.push_str(from.trim());
             format!(
-                "EXEC sp_rename '{}', '{}', 'COLUMN'",
-                path.replace('\'', "''"),
-                to.trim().replace('\'', "''")
+                "EXEC sp_rename {}, {}, 'COLUMN'",
+                mssql_literal(&path),
+                mssql_literal(to.trim())
             )
         }
         _ => format!(
@@ -1281,7 +1281,7 @@ mod tests {
                 &rename
             )
             .as_deref(),
-            Some("EXEC sp_rename 'dbo.order', 'orders'")
+            Some("EXEC sp_rename N'dbo.order', N'orders'")
         );
         assert_eq!(
             table_operation_sql(
@@ -1500,7 +1500,7 @@ mod tests {
         assert_eq!(
             column_operation_sql(DatabaseType::MsSql, Some("dbo"), "t", &rename),
             Ok(vec![
-                "EXEC sp_rename 'dbo.t.old', 'new', 'COLUMN'".to_string()
+                "EXEC sp_rename N'dbo.t.old', N'new', 'COLUMN'".to_string()
             ])
         );
         let drop = ColumnOperation::Drop {
@@ -1550,7 +1550,7 @@ mod tests {
         assert_eq!(
             column_operation_sql(DatabaseType::MsSql, Some("dbo"), "t", &widen),
             Ok(vec![
-                "EXEC sp_rename 'dbo.t.qty', 'quantity', 'COLUMN'".to_string(),
+                "EXEC sp_rename N'dbo.t.qty', N'quantity', 'COLUMN'".to_string(),
                 "ALTER TABLE [dbo].[t] ALTER COLUMN [quantity] bigint NULL".to_string(),
             ])
         );

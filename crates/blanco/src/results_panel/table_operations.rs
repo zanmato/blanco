@@ -46,6 +46,12 @@ pub struct ColumnChange {
 pub enum ColumnValue {
     Null,
     Literal(String),
+    /// Text for a column whose catalog type is known, written as that type
+    /// takes it ([`blanco_core::Dialect::column_literal`]).
+    Typed {
+        text: String,
+        data_type: String,
+    },
     /// The bytes of a binary column, as hex digits without a prefix. They are
     /// written in the backend's binary literal, not as a string of digits.
     Binary(String),
@@ -57,34 +63,42 @@ impl ColumnValue {
     /// so it falls back to the literal the cell would otherwise hold.
     #[cfg(test)]
     pub fn from_cell(value: Option<String>, is_expression: bool) -> Self {
-        Self::from_typed_cell(value, is_expression, ColumnType::Text)
+        Self::from_typed_cell(value, is_expression, ColumnType::Text, None)
     }
 
-    /// As [`Self::from_cell`], for a column of `column_type`: a binary
-    /// column's hex notation becomes the bytes it spells.
+    /// As [`Self::from_cell`], for a column of `column_type` declared as
+    /// `data_type` where the catalog gave it: a binary column's hex notation
+    /// becomes the bytes it spells.
     pub fn from_typed_cell(
         value: Option<String>,
         is_expression: bool,
         column_type: ColumnType,
+        data_type: Option<&str>,
     ) -> Self {
         match value {
             None => Self::Null,
             Some(text) if is_expression && !text.trim().is_empty() => {
                 Self::Expression(text.trim().to_string())
             }
-            Some(text) => Self::data(text, column_type),
+            Some(text) => Self::data(text, column_type, data_type),
         }
     }
 
     /// A value that is data by definition, such as a primary key read from
     /// the server.
-    pub fn data(text: String, column_type: ColumnType) -> Self {
+    pub fn data(text: String, column_type: ColumnType, data_type: Option<&str>) -> Self {
         if column_type == ColumnType::Binary
             && let Some(hex) = blanco_core::binary::hex_digits(&text)
         {
             return Self::Binary(hex);
         }
-        Self::Literal(text)
+        match data_type {
+            Some(data_type) => Self::Typed {
+                text,
+                data_type: data_type.to_string(),
+            },
+            None => Self::Literal(text),
+        }
     }
 }
 
@@ -106,6 +120,9 @@ impl TableChangeOperation {
         match value {
             ColumnValue::Null => "NULL".to_string(),
             ColumnValue::Literal(text) => Self::format_literal(text, database_type),
+            ColumnValue::Typed { text, data_type } => {
+                database_type.dialect().column_literal(text, data_type)
+            }
             ColumnValue::Binary(hex) => database_type.dialect().binary_literal(hex),
             ColumnValue::Expression(sql) => sql.clone(),
         }
@@ -124,6 +141,9 @@ impl TableChangeOperation {
             ColumnValue::Null => "NULL".to_string(),
             ColumnValue::Literal(text) | ColumnValue::Expression(text) => {
                 Self::format_literal(text, database_type)
+            }
+            ColumnValue::Typed { text, data_type } => {
+                database_type.dialect().column_literal(text, data_type)
             }
             ColumnValue::Binary(hex) => database_type.dialect().binary_literal(hex),
         }
@@ -336,7 +356,7 @@ mod tests {
             row_identifier: RowIdentifier::PrimaryKey {
                 columns: vec![(
                     "id".to_string(),
-                    ColumnValue::data("0xCAFE".to_string(), ColumnType::Binary),
+                    ColumnValue::data("0xCAFE".to_string(), ColumnType::Binary, None),
                 )],
             },
             changes: vec![ColumnChange {
@@ -345,6 +365,7 @@ mod tests {
                     Some("0x00ff".to_string()),
                     false,
                     ColumnType::Binary,
+                    None,
                 ),
             }],
         };
@@ -368,12 +389,51 @@ mod tests {
         // Without the prefix the text is a string, and the same text in a
         // text column is never bytes.
         assert_eq!(
-            ColumnValue::from_typed_cell(Some("cafe".to_string()), false, ColumnType::Binary),
+            ColumnValue::from_typed_cell(Some("cafe".to_string()), false, ColumnType::Binary, None),
             ColumnValue::Literal("cafe".to_string())
         );
         assert_eq!(
-            ColumnValue::from_typed_cell(Some("0xcafe".to_string()), false, ColumnType::Text),
+            ColumnValue::from_typed_cell(Some("0xcafe".to_string()), false, ColumnType::Text, None),
             ColumnValue::Literal("0xcafe".to_string())
+        );
+    }
+
+    #[test]
+    fn values_are_written_as_their_declared_type_takes_them() {
+        use blanco_core::ColumnType;
+
+        let typed = |text: &str, data_type: &str| ColumnValue::Typed {
+            text: text.to_string(),
+            data_type: data_type.to_string(),
+        };
+        let operation = |key: ColumnValue, value: ColumnValue| TableChangeOperation {
+            operation_type: OperationType::Update,
+            table_name: "t".to_string(),
+            row_identifier: RowIdentifier::PrimaryKey {
+                columns: vec![("id".to_string(), key)],
+            },
+            changes: vec![ColumnChange {
+                column_name: "v".to_string(),
+                value,
+            }],
+        };
+        assert_eq!(
+            operation(typed("7", "int"), typed("5", "bit")).to_sql_query(DatabaseType::MySQL),
+            "UPDATE `t` SET `v` = 5 WHERE `id` = '7'"
+        );
+        assert_eq!(
+            operation(typed("k1", "varchar"), typed("Ωmega", "varchar"))
+                .to_sql_query(DatabaseType::MsSql),
+            "UPDATE [t] SET [v] = N'Ωmega' WHERE [id] = 'k1'"
+        );
+        assert_eq!(
+            ColumnValue::from_typed_cell(
+                Some("5".to_string()),
+                false,
+                ColumnType::Unknown,
+                Some("bit")
+            ),
+            typed("5", "bit")
         );
     }
 
@@ -433,7 +493,7 @@ mod tests {
 
         assert_eq!(
             operation.to_sql_query(DatabaseType::MsSql),
-            "DELETE FROM [dbo].[user]]data] WHERE [key]]column] = '1'"
+            "DELETE FROM [dbo].[user]]data] WHERE [key]]column] = N'1'"
         );
     }
 }

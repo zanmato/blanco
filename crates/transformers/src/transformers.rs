@@ -287,7 +287,7 @@ mod tests {
         };
         assert!(sql(DatabaseType::PostgreSQL).contains(r"('0x666f6f', '\x666f6f'::bytea)"));
         assert!(sql(DatabaseType::MySQL).contains("('0x666f6f', X'666f6f')"));
-        assert!(sql(DatabaseType::MsSql).contains("('0x666f6f', 0x666f6f)"));
+        assert!(sql(DatabaseType::MsSql).contains("(N'0x666f6f', 0x666f6f)"));
         let values = ValuesTransformer::new()
             .transform_selected_data(&binary_data(DatabaseType::SQLite))
             .expect("values");

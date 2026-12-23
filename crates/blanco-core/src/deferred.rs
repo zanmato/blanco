@@ -10,6 +10,7 @@
 use sqlparser::ast::{GroupByExpr, SelectItem, SetExpr, Statement, TableFactor};
 use sqlparser::parser::Parser;
 
+use crate::dialect::{parser_for_printing, print_verbatim};
 use crate::{ColumnInfo, ColumnType, DatabaseType, Dialect, QueryResult};
 
 /// How much of a deferred value is fetched for the grid: characters of text,
@@ -166,7 +167,10 @@ impl Dialect {
         }
 
         let dialect = self.sqlparser_dialect();
-        let mut statements = Parser::parse_sql(&*dialect, query).ok()?;
+        let mut statements = parser_for_printing(&*dialect)
+            .try_with_sql(query)
+            .and_then(|mut parser| parser.parse_statements())
+            .ok()?;
         let select = plain_star_select(&mut statements)?;
 
         let mut items = Vec::with_capacity(table_columns.len() * 2);
@@ -193,7 +197,10 @@ impl Dialect {
         // The select list is parsed rather than assembled as syntax nodes, so
         // it is checked by the same parser that will print the statement.
         let scaffold = format!("SELECT {} FROM blanco_deferred", items.join(", "));
-        let mut scaffold = Parser::parse_sql(&*dialect, &scaffold).ok()?;
+        let mut scaffold = parser_for_printing(&*dialect)
+            .try_with_sql(&scaffold)
+            .and_then(|mut parser| parser.parse_statements())
+            .ok()?;
         let [Statement::Query(scaffold_query)] = scaffold.as_mut_slice() else {
             return None;
         };
@@ -203,7 +210,7 @@ impl Dialect {
         select.projection = std::mem::take(&mut scaffold_select.projection);
 
         Some(DeferredPlan {
-            query: statements.first()?.to_string(),
+            query: print_verbatim(statements.into_iter().next()?),
             column_count: table_columns.len(),
             previewed: large
                 .iter()
