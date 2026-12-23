@@ -2123,8 +2123,7 @@ mod visual_tests {
     fn setup_app(cx: &mut TestAppContext) -> (gpui::Entity<BlancoApp>, gpui::WindowHandle<Root>) {
         cx.executor().allow_parking();
 
-        let mut app: Option<gpui::Entity<BlancoApp>> = None;
-        let window_handle = cx.update(|cx| {
+        let opening = cx.update(|cx| {
             gpui_component::init(cx);
             gpui_tokio::init(cx);
             super::CommandPalette::init(cx);
@@ -2155,13 +2154,14 @@ mod visual_tests {
 
             crate::app::init_menus(cx);
             crate::windows::init(cx);
-            let (window_handle, blanco_app) =
-                crate::windows::open_new(None, cx).expect("failed to open window");
-            app = Some(blanco_app);
-            window_handle
+            crate::windows::open_new(None, cx)
         });
+        let (window_handle, app) = cx
+            .foreground_executor()
+            .block_test(opening)
+            .expect("failed to open window");
 
-        (app.expect("app should be set"), window_handle)
+        (app, window_handle)
     }
 
     #[gpui::test]

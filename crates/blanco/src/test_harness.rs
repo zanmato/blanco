@@ -1,3 +1,5 @@
+use std::{cell::RefCell, rc::Rc};
+
 use blanco_core::{ConnectionContext, DatabaseService as _};
 use blanco_ui::table::TableState;
 use database::{ConnectionConfig, DatabaseService, DatabaseType};
@@ -63,7 +65,7 @@ impl TestHarness {
         crate::sql::register_languages();
         crate::redis_syntax::register_language();
 
-        let mut editor_panel: Option<gpui::Entity<EditorPanel>> = None;
+        let editor_panel: Rc<RefCell<Option<gpui::Entity<EditorPanel>>>> = Rc::default();
         let mut status_bar: Option<gpui::Entity<StatusBarState>> = None;
         let mut harness_connection_id: Option<i64> = None;
         let mut harness_window_id: Option<i64> = None;
@@ -108,7 +110,8 @@ impl TestHarness {
                 .expect("failed to store the window");
             harness_window_id = Some(window_id);
 
-            cx.open_window(Default::default(), |window, cx| {
+            let editor_panel = editor_panel.clone();
+            cx.open_window(Default::default(), move |window, cx| {
                 let panel = cx.new(|cx| {
                     EditorPanel::new_with_saved_tabs(window, cx, window_id, None, vec![])
                 });
@@ -135,14 +138,17 @@ impl TestHarness {
                     panel.create_and_add_tab_with_connection(window, params, cx);
                 });
 
-                editor_panel = Some(panel.clone());
+                *editor_panel.borrow_mut() = Some(panel.clone());
                 cx.new(|cx| Root::new(panel, window, cx))
             })
-            .expect("failed to open window")
         });
+        let window_handle = cx
+            .foreground_executor()
+            .block_test(window_handle)
+            .expect("failed to open window");
 
         Self {
-            editor_panel: editor_panel.expect("editor_panel should be set"),
+            editor_panel: editor_panel.take().expect("editor_panel should be set"),
             window_handle,
             status_bar: status_bar.expect("status_bar should be set"),
             connection_id: harness_connection_id.expect("connection_id should be set"),
@@ -190,7 +196,7 @@ impl FullAppHarness {
     pub fn new(cx: &mut TestAppContext) -> Self {
         cx.executor().allow_parking();
 
-        let (window_handle, app) = cx.update(|cx| {
+        let (opening, connection_id) = cx.update(|cx| {
             gpui_component::init(cx);
             blanco_ui::table::init(cx);
             gpui_tokio::init(cx);
@@ -225,9 +231,13 @@ impl FullAppHarness {
 
             crate::app::init_menus(cx);
             crate::windows::init(cx);
-            let (window_handle, app) =
-                crate::windows::open_new(None, cx).expect("failed to open window");
-
+            (crate::windows::open_new(None, cx), connection_id)
+        });
+        let (window_handle, app) = cx
+            .foreground_executor()
+            .block_test(opening)
+            .expect("failed to open window");
+        cx.update(|cx| {
             let params = TabCreationParams {
                 title: "Test Query".into(),
                 content: None,
@@ -249,7 +259,6 @@ impl FullAppHarness {
                     });
                 })
                 .expect("failed to add a tab");
-            (window_handle, app)
         });
 
         Self { app, window_handle }

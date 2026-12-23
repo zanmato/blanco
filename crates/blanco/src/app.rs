@@ -1210,6 +1210,7 @@ impl BlancoApp {
                             footer.child(
                                 DialogAction::new().child(
                                     Button::new("mcp-write-remember")
+                                        .debug_selector(|| "mcp-write-remember".to_string())
                                         .outline()
                                         .label(label)
                                         .tooltip(remember_tooltip.clone())
@@ -1223,6 +1224,7 @@ impl BlancoApp {
                         .child(
                             DialogAction::new().child(
                                 Button::new("mcp-write-run")
+                                    .debug_selector(|| "mcp-write-run".to_string())
                                     .danger()
                                     .label(if is_prod {
                                         t!("shell.mcp_write.run_on_prod")
@@ -4436,6 +4438,77 @@ mod tests {
             has_dialog(&mut cx),
             "the write is still answered in the dialog"
         );
+    }
+
+    fn click(selector: &'static str, cx: &mut VisualTestContext) {
+        let button = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("the dialog shows {selector}"))
+            .center();
+        cx.simulate_click(button, gpui::Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn test_every_mcp_write_button_answers_and_closes_the_dialog(cx: &mut TestAppContext) {
+        let harness = FullAppHarness::new(cx);
+        let mut cx = VisualTestContext::from_window(harness.window_handle.into(), cx);
+        let app = harness.app;
+        cx.run_until_parked();
+        cx.update(|window, cx| window.close_all_dialogs(cx));
+
+        for (button, expected) in [
+            ("mcp-write-run", WriteAnswer::Run),
+            ("mcp-write-remember", WriteAnswer::RunAndRemember),
+        ] {
+            let answer = request_write_confirmation(&app, "DELETE FROM a", &mut cx);
+            click(button, &mut cx);
+            assert_eq!(answer.try_recv(), Ok(expected), "{button}");
+            assert!(!has_dialog(&mut cx), "{button} closes the dialog");
+        }
+    }
+
+    #[gpui::test]
+    async fn test_every_mcp_connection_button_answers_and_closes_the_dialog(
+        cx: &mut TestAppContext,
+    ) {
+        let harness = FullAppHarness::new(cx);
+        let mut cx = VisualTestContext::from_window(harness.window_handle.into(), cx);
+        let app = harness.app;
+        cx.run_until_parked();
+        cx.update(|window, cx| window.close_all_dialogs(cx));
+
+        for (button, expected) in [
+            ("mcp-connection-deny", ConnectionAnswer::Deny),
+            ("mcp-connection-once", ConnectionAnswer::Once),
+            ("mcp-connection-session", ConnectionAnswer::Session),
+            ("mcp-connection-always", ConnectionAnswer::Always),
+        ] {
+            let (reply, answer) = channel::bounded(1);
+            let consent = ConnectionConsent {
+                key_name: "key".into(),
+                client: None,
+                connection_name: "test".into(),
+                environment: None,
+                reached: Vec::new(),
+                tool: "run_sql",
+                sql: Some("SELECT 1".into()),
+                language: "sql",
+                offer_session: true,
+                read_only: false,
+            };
+            app.update_in(&mut cx, |app, window, cx| {
+                app.handle_mcp_request(
+                    McpRequest::ConfirmConnection { consent, reply },
+                    window,
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+            click(button, &mut cx);
+            assert_eq!(answer.try_recv(), Ok(expected), "{button}");
+            assert!(!has_dialog(&mut cx), "{button} closes the dialog");
+        }
     }
 
     #[gpui::test]

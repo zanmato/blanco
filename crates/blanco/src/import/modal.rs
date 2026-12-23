@@ -154,7 +154,7 @@ pub fn open_import_dialog(modal: Entity<ImportModal>, window: &mut Window, cx: &
             .h(px(780.0))
             .overlay_closable(false)
             .child(modal.clone())
-    })
+    });
 }
 
 impl ImportModal {

@@ -8,12 +8,13 @@
 //! disconnects, files the platform asks to open, MCP requests) runs once here
 //! and is handed to the window it concerns.
 
-use std::time::Duration;
+use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use app_database::{AppDatabase, WindowData, WindowGeometry};
 use gpui::{
     App, AppContext as _, AsyncApp, BorrowAppContext as _, Bounds, Context, Entity, Global, Pixels,
-    WeakEntity, Window, WindowBounds, WindowHandle, WindowOptions, point, px, size,
+    Task, TaskExt as _, WeakEntity, Window, WindowBounds, WindowHandle, WindowOptions, point, px,
+    size,
 };
 use gpui_component::Root;
 use smol::channel;
@@ -67,7 +68,7 @@ pub fn init(cx: &mut App) {
         // The action arrives while its window is updating, and the new window
         // reads that window's bounds.
         cx.defer(|cx| {
-            open_new(None, cx).log_err();
+            open_new(None, cx).detach_and_log_err(cx);
         });
     });
     cx.on_window_closed(forget_closed_window).detach();
@@ -107,36 +108,53 @@ pub fn restore(cx: &mut App) {
         });
     info!("Restoring {} windows", saved.len());
 
-    let mut opened = 0;
-    for window in saved {
-        match open(window, None, cx) {
-            Ok(_) => opened += 1,
-            Err(error) => error!("Failed to reopen a window: {error}"),
+    let opening: Vec<_> = saved
+        .into_iter()
+        .map(|window| open(window, None, cx))
+        .collect();
+    cx.spawn(async move |cx| {
+        let mut opened = 0;
+        for window in opening {
+            match window.await {
+                Ok(_) => opened += 1,
+                Err(error) => error!("Failed to reopen a window: {error}"),
+            }
         }
-    }
-    if opened == 0 {
-        open_new(None, cx).log_err();
-    }
+        if opened == 0 {
+            let window = cx.update(|cx| open_new(None, cx));
+            window.await.log_err();
+        }
+    })
+    .detach();
 
     spawn_open_file_listener(cx);
 }
 
 /// Open a new window over the frontmost one, showing `tab` if given.
-pub fn open_new(
-    tab: Option<MovedTab>,
-    cx: &mut App,
-) -> anyhow::Result<(WindowHandle<Root>, Entity<BlancoApp>)> {
+///
+/// The window opens on a later turn of the event loop; the task resolves
+/// once it has.
+pub fn open_new(tab: Option<MovedTab>, cx: &mut App) -> Task<anyhow::Result<OpenedWindow>> {
     let (geometry, display_uuid) = match frontmost_window(cx) {
-        Some(window) => window
-            .handle
-            .update(cx, |_, window, cx| cascaded_geometry(window, cx))?,
+        Some(window) => {
+            match window
+                .handle
+                .update(cx, |_, window, cx| cascaded_geometry(window, cx))
+            {
+                Ok(placement) => placement,
+                Err(error) => return Task::ready(Err(error)),
+            }
+        }
         None => (None, None),
     };
     let app_database = AppDatabase::global(cx).clone();
-    let id = gpui_tokio::Tokio::handle(cx).block_on({
+    let id = match gpui_tokio::Tokio::handle(cx).block_on({
         let display_uuid = display_uuid.clone();
         async move { app_database.create_window(geometry, display_uuid).await }
-    })?;
+    }) {
+        Ok(id) => id,
+        Err(error) => return Task::ready(Err(error.into())),
+    };
     open(
         WindowData {
             id,
@@ -172,46 +190,59 @@ pub(crate) fn display_uuid(window: &Window, cx: &App) -> Option<String> {
         .map(|uuid| uuid.to_string())
 }
 
+/// A window and the app shown in it, once it has opened.
+pub type OpenedWindow = (WindowHandle<Root>, Entity<BlancoApp>);
+
 fn open(
     saved: WindowData,
     tab: Option<MovedTab>,
     cx: &mut App,
-) -> anyhow::Result<(WindowHandle<Root>, Entity<BlancoApp>)> {
+) -> Task<anyhow::Result<OpenedWindow>> {
     let options = window_options(&saved, cx);
     let id = saved.id;
-    let mut app = None;
-    let handle = cx.open_window(options, |window, cx| {
-        // Copy as HTML can then take the Wayland clipboard with the serial
-        // of the click that asked for it.
-        if let Err(error) = blanco_clipboard::init(window) {
-            tracing::warn!("Rich clipboard unavailable, copies are plain text: {error:#}");
-        }
-        let blanco_app = cx.new(|cx| BlancoApp::new(&saved, window, cx));
-        if let Some(tab) = tab {
-            blanco_app.update(cx, |app, cx| app.adopt_tab(tab, window, cx));
-        }
-        window.on_window_should_close(cx, {
-            let blanco_app = blanco_app.downgrade();
-            move |window, cx| {
-                blanco_app
-                    .update(cx, |app, cx| app.may_close_window(window, cx))
-                    .unwrap_or(true)
+    let app = Rc::new(RefCell::new(None));
+    let opening = cx.open_window(options, {
+        let app = app.clone();
+        move |window, cx| {
+            // Copy as HTML can then take the Wayland clipboard with the serial
+            // of the click that asked for it.
+            if let Err(error) = blanco_clipboard::init(window) {
+                tracing::warn!("Rich clipboard unavailable, copies are plain text: {error:#}");
             }
-        });
-        #[cfg(feature = "screenshots")]
-        if let Some(scene) = crate::screenshots::Scene::from_env() {
-            crate::screenshots::stage(scene, blanco_app.clone(), window, cx);
+            let blanco_app = cx.new(|cx| BlancoApp::new(&saved, window, cx));
+            if let Some(tab) = tab {
+                blanco_app.update(cx, |app, cx| app.adopt_tab(tab, window, cx));
+            }
+            window.on_window_should_close(cx, {
+                let blanco_app = blanco_app.downgrade();
+                move |window, cx| {
+                    blanco_app
+                        .update(cx, |app, cx| app.may_close_window(window, cx))
+                        .unwrap_or(true)
+                }
+            });
+            #[cfg(feature = "screenshots")]
+            if let Some(scene) = crate::screenshots::Scene::from_env() {
+                crate::screenshots::stage(scene, blanco_app.clone(), window, cx);
+            }
+            *app.borrow_mut() = Some(blanco_app.clone());
+            cx.new(|cx| Root::new(blanco_app, window, cx))
         }
-        app = Some(blanco_app.clone());
-        cx.new(|cx| Root::new(blanco_app, window, cx))
-    })?;
-    let app = app.ok_or_else(|| anyhow::anyhow!("the window was opened without its app"))?;
-    cx.global_mut::<OpenWindows>().windows.push(OpenWindow {
-        handle,
-        app: app.downgrade(),
-        id,
     });
-    Ok((handle, app))
+    cx.spawn(async move |cx| {
+        let handle = opening.await?;
+        let app = app
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("the window was opened without its app"))?;
+        cx.update(|cx| {
+            cx.global_mut::<OpenWindows>().windows.push(OpenWindow {
+                handle,
+                app: app.downgrade(),
+                id,
+            });
+        });
+        Ok((handle, app))
+    })
 }
 
 fn window_options(saved: &WindowData, cx: &App) -> WindowOptions {
@@ -520,21 +551,25 @@ fn spawn_open_file_listener(cx: &mut App) {
     };
     cx.spawn(async move |cx: &mut AsyncApp| {
         while let Ok(paths) = requests.recv().await {
-            cx.update(|cx| {
-                let window = match frontmost_window(cx) {
-                    Some(window) => Some(window),
-                    None => open_new(None, cx)
-                        .log_err()
-                        .and_then(|_| frontmost_window(cx)),
-                };
-                if let Some(window) = window {
+            let window = match cx.update(|cx| frontmost_window(cx)) {
+                Some(window) => Some(window),
+                None => {
+                    let opening = cx.update(|cx| open_new(None, cx));
+                    match opening.await.log_err() {
+                        Some(_) => cx.update(|cx| frontmost_window(cx)),
+                        None => None,
+                    }
+                }
+            };
+            if let Some(window) = window {
+                cx.update(|cx| {
                     update_app(&window, cx, |app, window, cx| {
                         for path in &paths {
                             app.open_database_file(path, window, cx);
                         }
                     });
-                }
-            });
+                });
+            }
         }
     })
     .detach();

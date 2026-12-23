@@ -202,7 +202,7 @@ mod tests {
         let mut captures = Vec::new();
         let mut it = cursor.matches(&query, tree.root_node(), source.as_bytes());
         while let Some(m) = it.next() {
-            for cap in m.captures {
+            for cap in m.captures() {
                 captures.push((
                     query.capture_names()[cap.index as usize].to_string(),
                     cap.node.utf8_text(source.as_bytes()).unwrap().to_string(),

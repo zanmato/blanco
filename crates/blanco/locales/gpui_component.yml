@@ -2,12 +2,17 @@ _version: 2
 # gpui-component's own strings (its locales/ui.yml), laid over the library's
 # by `rust_i18n::extend!`. English entries here replace the library's wording.
 gpui_component:
+  Copy:
+    sv: Kopiera
   Attachment:
     Remove:
       sv: Ta bort
     Retry:
       sv: Försök igen
   Calendar:
+    # Whether the year stands before the month, not text.
+    year_first:
+      sv: "false"
     week.0:
       sv: Sö
     week.1:
@@ -101,6 +106,8 @@ gpui_component:
   Table:
     SortBy:
       sv: "Sortera efter %{column}"
+    SortPriority:
+      sv: "Sortera efter %{column}, prioritet %{priority}"
   Command:
     placeholder:
       en: Type a command or search
@@ -138,6 +145,16 @@ gpui_component:
       sv: Dölj lösenord
     Show Password:
       sv: Visa lösenord
+    Fold:
+      sv: Fäll ihop
+    Unfold:
+      sv: Fäll ut
+    Whole Word:
+      sv: Hela ord
+    Learn Spelling:
+      sv: Lär in stavning
+    No Guesses Found:
+      sv: Inga förslag hittades
   Settings:
     search_placeholder:
       en: Search
@@ -153,6 +170,43 @@ gpui_component:
       sv: Föregående
     next:
       sv: Nästa
+    more_pages:
+      sv: Fler sidor
+  Rating:
+    Star:
+      sv: Betyg %{value} av %{max}
+  TitleBar:
+    minimize:
+      sv: Minimera
+    maximize:
+      sv: Maximera
+    restore:
+      sv: Återställ
+    close:
+      sv: Stäng
+  Inspector:
+    styles:
+      sv: Stilar
+    accessibility:
+      sv: Tillgänglighet
+    role:
+      sv: Roll
+    name:
+      sv: Namn
+    unlabeled:
+      sv: Ingen uttrycklig etikett
+    focusable:
+      sv: Fokuserbar
+    focused:
+      sv: Har fokus
+    "yes":
+      sv: Ja
+    "no":
+      sv: Nej
+    inactive:
+      sv: Anslut ett hjälpmedel för att granska tillgänglighetsträdet.
+    unmatched:
+      sv: Ingen tillgänglighetsnod motsvarar det här elementet.
   Carousel:
     label:
       sv: Karusell

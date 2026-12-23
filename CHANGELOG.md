@@ -81,6 +81,10 @@ All notable changes to this project will be documented in this file.
   partitioned table once
 - JSON export keeps every digit of large and decimal numbers
 - A query with deeply nested function calls no longer freezes the window
+- Run in the dialog for an agent's write closes the dialog. With "Don't ask
+  again" beside it the statement ran but the dialog stayed open
+- A logged statement that ends in `;` and a line break no longer gets a
+  second `;`
 
 ## [0.1.7] - 2026-12-01
 

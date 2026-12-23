@@ -48,8 +48,8 @@ tree-sitter-sql-polyglot = { git = "https://github.com/zanmato/Tree-sitter-sql-p
 # `gpui-fast` feature, so these must name the same gpui-fast packages or cargo
 # builds two copies of gpui. Keep the version requirement in step with the one
 # in gpui-component's workspace Cargo.toml.
-gpui = { package = "gpui-fast", version = "0.1.19" }
-gpui_platform = { package = "gpui-fast-platform", version = "0.1.19", features = [
+gpui = { package = "gpui-fast", version = "0.1.24" }
+gpui_platform = { package = "gpui-fast-platform", version = "0.1.24", features = [
     "font-kit",
     "x11",
     "wayland",
@@ -99,7 +99,7 @@ sqlx = { version = "0.9", features = [
 rust_decimal = "1.32"
 
 # SQL parsing
-sqlparser = "0.64"
+sqlparser = { version = "0.64", features = ["visitor"] }
 
 tempfile = "3.8"
 dirs = "5"
@@ -112,7 +112,7 @@ vte = { version = "0.15", default-features = false, features = ["std", "ansi"] }
 # Additional dependencies
 env_logger = "0.11"
 smol = "2"
-rust-embed = { version = "8", features = ["interpolate-folder-path"] }
+rust-embed = { version = "8", features = ["interpolate-folder-path", "include-exclude"] }
 url = "2.5"
 futures = "0.3"
 ropey = { version = "=2.0.0-beta.1", features = [

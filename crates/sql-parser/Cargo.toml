@@ -11,7 +11,7 @@ path = "src/sql_parser.rs"
 blanco-core = { path = "../blanco-core" }
 ropey = { workspace = true }
 tracing = { workspace = true }
-tree-sitter = "0.26"
+tree-sitter = "0.27"
 tree-sitter-sql-polyglot = { workspace = true }
 
 [lints]

@@ -1087,7 +1087,7 @@ mod tests {
         let window = cx.update(|cx| {
             gpui_component::init(cx);
 
-            cx.open_window(Default::default(), |window, cx| {
+            cx.open_window(Default::default(), move |window, cx| {
                 let state = cx.new(|cx| {
                     let mut state = DraggableTreeState::new(RecordingDelegate { rendered }, cx);
                     let items: Vec<TreeItem> = (0..item_count)
@@ -1100,8 +1100,11 @@ mod tests {
                 let host = cx.new(|_| TreeHost { state });
                 cx.new(|cx| gpui_component::Root::new(host, window, cx))
             })
-            .expect("failed to open window")
         });
+        let window = cx
+            .foreground_executor()
+            .block_test(window)
+            .expect("failed to open window");
 
         cx.run_until_parked();
         window

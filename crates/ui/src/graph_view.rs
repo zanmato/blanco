@@ -1155,6 +1155,8 @@ impl GraphView {
         let scroll_y: f32 = match event.delta {
             ScrollDelta::Pixels(p) => -p.y.as_f32(),
             ScrollDelta::Lines(l) => -l.y * 20.0,
+            // Only the sign picks the zoom direction.
+            ScrollDelta::Pages(p) => -p.y,
         };
 
         let zoom_factor = if scroll_y > 0.0 { 1.1 } else { 0.9 };
@@ -2500,19 +2502,22 @@ mod tests {
                 div().size_full().child(self.0.clone())
             }
         }
-        let (view, window) = cx.update(|cx| {
+        let view = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let window = cx.update(|cx| {
             gpui_component::init(cx);
-            let mut view = None;
-            let window = cx
-                .open_window(Default::default(), |window, cx| {
-                    let graph = cx.new(|cx| GraphView::new(window, cx));
-                    view = Some(graph.clone());
-                    let host = cx.new(|_| Host(graph));
-                    cx.new(|cx| gpui_component::Root::new(host, window, cx))
-                })
-                .expect("failed to open window");
-            (view.expect("view"), window)
+            let view = view.clone();
+            cx.open_window(Default::default(), move |window, cx| {
+                let graph = cx.new(|cx| GraphView::new(window, cx));
+                *view.borrow_mut() = Some(graph.clone());
+                let host = cx.new(|_| Host(graph));
+                cx.new(|cx| gpui_component::Root::new(host, window, cx))
+            })
         });
+        let window = cx
+            .foreground_executor()
+            .block_test(window)
+            .expect("failed to open window");
+        let view = view.take().expect("view");
         let cx = gpui::VisualTestContext::from_window(window.into(), cx);
         cx.run_until_parked();
         (view, cx)

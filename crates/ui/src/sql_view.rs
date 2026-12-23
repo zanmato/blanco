@@ -136,10 +136,11 @@ impl SqlView {
             SqlViewMessage::SqlStatement(statement) => {
                 // Every SQL grammar is registered under a name starting with
                 // `sql` (`sql`, `sql_postgres`, ...).
-                if self.language.starts_with("sql") && !statement.trim_start().ends_with(";") {
-                    format!("{};", statement)
+                let statement = statement.trim_end();
+                if self.language.starts_with("sql") && !statement.ends_with(';') {
+                    format!("{statement};")
                 } else {
-                    statement.clone()
+                    statement.to_string()
                 }
             }
             SqlViewMessage::Comment(comment) => comment_lines(self.line_comment_prefix(), comment),
@@ -534,6 +535,23 @@ mod tests {
         assert_ne!(light, dark);
     }
 
+    #[gpui::test]
+    fn a_statement_gets_one_terminator(cx: &mut TestAppContext) {
+        let view = cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.new(|cx| SqlView::new(10, "sql", cx))
+        });
+        for statement in ["SELECT 1", "SELECT 1;", "SELECT 1;\n", "SELECT 1\n"] {
+            view.update(cx, |view, cx| {
+                view.append_text(&SqlViewMessage::SqlStatement(statement.into()), cx)
+            });
+            let text = view.read_with(cx, |view, _| {
+                view.entries.last().map(|entry| entry.text.to_string())
+            });
+            assert_eq!(text.as_deref(), Some("SELECT 1;"), "{statement:?}");
+        }
+    }
+
     /// Dragging across the log selects its text through the window's selection
     /// layer, which is what the copy shortcut reads.
     #[gpui::test]
@@ -549,8 +567,11 @@ mod tests {
                 });
                 cx.new(|cx| gpui_component::Root::new(view, window, cx))
             })
-            .expect("failed to open window")
         });
+        let window = cx
+            .foreground_executor()
+            .block_test(window)
+            .expect("failed to open window");
         let mut cx = VisualTestContext::from_window(window.into(), cx);
         cx.run_until_parked();
 
@@ -575,23 +596,26 @@ mod tests {
     /// released: each pointer move of a drag must re-render the log.
     #[gpui::test]
     fn a_held_drag_re_renders_the_log(cx: &mut TestAppContext) {
-        let (window, view) = cx.update(|cx| {
+        let view = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let window = cx.update(|cx| {
             gpui_component::init(cx);
-            let mut view = None;
-            let window = cx
-                .open_window(Default::default(), |window, cx| {
-                    let log = cx.new(|cx| {
-                        let mut log = SqlView::new(10, "sql", cx);
-                        log.append_text(&SqlViewMessage::SqlStatement("SELECT 1".into()), cx);
-                        log.append_text(&SqlViewMessage::Comment("1 row".into()), cx);
-                        log
-                    });
-                    view = Some(log.clone());
-                    cx.new(|cx| gpui_component::Root::new(log, window, cx))
-                })
-                .expect("failed to open window");
-            (window, view.expect("the window builds its view"))
+            let view = view.clone();
+            cx.open_window(Default::default(), move |window, cx| {
+                let log = cx.new(|cx| {
+                    let mut log = SqlView::new(10, "sql", cx);
+                    log.append_text(&SqlViewMessage::SqlStatement("SELECT 1".into()), cx);
+                    log.append_text(&SqlViewMessage::Comment("1 row".into()), cx);
+                    log
+                });
+                *view.borrow_mut() = Some(log.clone());
+                cx.new(|cx| gpui_component::Root::new(log, window, cx))
+            })
         });
+        let window = cx
+            .foreground_executor()
+            .block_test(window)
+            .expect("failed to open window");
+        let view = view.take().expect("the window builds its view");
         let mut cx = VisualTestContext::from_window(window.into(), cx);
         cx.run_until_parked();
 

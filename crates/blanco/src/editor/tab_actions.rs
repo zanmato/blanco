@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use app_database::AppDatabase;
 use gpui::{
-    App, Context, EntityId, ParentElement as _, Styled as _, Window, div,
+    App, Context, EntityId, ParentElement as _, Styled as _, TaskExt as _, Window, div,
     prelude::FluentBuilder as _,
 };
 use gpui_component::{
@@ -243,7 +243,7 @@ impl EditorPanel {
         };
         // The new window's app is built while this panel is still updating.
         cx.defer(move |cx| {
-            crate::windows::open_new(Some(tab), cx).log_err();
+            crate::windows::open_new(Some(tab), cx).detach_and_log_err(cx);
         });
     }
 
