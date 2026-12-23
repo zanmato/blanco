@@ -1186,7 +1186,7 @@ where
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.sortable {
+        if !self.sortable || !self.delegate.can_sort(cx) {
             return;
         }
 

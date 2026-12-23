@@ -134,3 +134,39 @@ async fn a_whole_table_layout_is_kept_across_reruns_and_saved(cx: &mut TestAppCo
         .expect("saved layout");
     assert!(value.contains("\"hidden\":[\"notes\"]"), "{value}");
 }
+
+#[gpui::test]
+async fn rows_cannot_be_sorted_while_edits_are_pending(cx: &mut TestAppContext) {
+    use blanco_ui::table::TableDelegate as _;
+
+    let harness = TestHarness::new(cx);
+    let mut cx = VisualTestContext::from_window(harness.window_handle.into(), cx);
+    run(
+        &harness,
+        "CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT)",
+        &mut cx,
+    )
+    .await;
+    run(
+        &harness,
+        "INSERT INTO people VALUES (1, 'Ada'), (2, 'Bea')",
+        &mut cx,
+    )
+    .await;
+    run(&harness, "SELECT * FROM people", &mut cx).await;
+
+    let results = panel(&harness, &cx);
+    let table_state = results.read_with(&cx, |panel, _| panel.table_state().clone());
+    let can_sort = |cx: &mut VisualTestContext| {
+        table_state.read_with(cx, |state, cx| state.delegate().can_sort(cx))
+    };
+    assert!(can_sort(&mut cx));
+
+    // Edits are keyed by row index, so a sort would move them onto other rows.
+    table_state.update(&mut cx, |state, _| {
+        state
+            .delegate_mut()
+            .update_cell_value(0, 1, Some("Zed".to_string()))
+    });
+    assert!(!can_sort(&mut cx));
+}

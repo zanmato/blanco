@@ -238,8 +238,8 @@ fn analyze(text: &str, offset: usize) -> (Candidates, &str, usize) {
     let left = &text[..offset];
 
     let word_start = left
-        .rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
-        .map_or(0, |index| index + 1);
+        .trim_end_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '$')
+        .len();
     let current_word = &left[word_start..];
 
     let start = offset - current_word.len();
@@ -347,6 +347,14 @@ impl CompletionProvider for ScriptCompletionProvider {
 mod tests {
     use super::*;
     use lsp_types::Position;
+
+    #[test]
+    fn a_word_after_a_wide_character_is_the_word_typed() {
+        let text = "const unit = \"°C";
+        let (_, word, start) = analyze(text, text.len());
+        assert_eq!(word, "C");
+        assert_eq!(&text[start..], "C");
+    }
 
     /// The completion tables are written by hand, so they must name exactly
     /// the methods the engine installs on `db` and `console`.

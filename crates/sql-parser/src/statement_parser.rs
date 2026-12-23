@@ -1699,19 +1699,50 @@ fn is_cursor_after_keyword(
     cursor_byte_pos: usize,
 ) -> bool {
     let node_text = &source[node.byte_range()];
-    let node_upper = node_text.to_uppercase();
-    if let Some(kw_offset) = node_upper.find(keyword) {
+    if let Some(kw_offset) = keyword_positions(node_text, keyword).next() {
         let absolute_offset = node.byte_range().start + kw_offset + keyword.len();
         return cursor_byte_pos >= absolute_offset;
     }
     false
 }
 
+/// The byte offsets at which `keyword` (upper case) stands in `text` as a
+/// whole word, ignoring case. The text is upper cased only in ASCII so the
+/// offsets stay those of `text`: full upper casing changes the length of
+/// letters such as 'ΐ'.
+fn keyword_positions<'a>(text: &'a str, keyword: &'a str) -> impl Iterator<Item = usize> + 'a {
+    // Letters of any script belong to a name (`fromÅr`), while a
+    // non-breaking space or other symbol ends it.
+    fn is_word_char(character: char) -> bool {
+        character.is_alphanumeric() || character == '_'
+    }
+    let upper = text.to_ascii_uppercase();
+    upper
+        .match_indices(keyword)
+        .map(|(position, _)| position)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .filter(move |&position| {
+            let after = position + keyword.len();
+            text[..position]
+                .chars()
+                .next_back()
+                .is_none_or(|character| !is_word_char(character))
+                && text[after..]
+                    .chars()
+                    .next()
+                    .is_none_or(|character| !is_word_char(character))
+        })
+}
+
 /// Fallback clause detection from raw text when AST has ERROR nodes.
 /// Scans for the last SQL keyword before cursor position.
 fn determine_clause_from_keywords(source: &str, cursor_byte_pos: usize) -> Option<SqlClause> {
-    let text = &source[..cursor_byte_pos.min(source.len())];
-    let text_upper = text.to_uppercase();
+    let mut end = cursor_byte_pos.min(source.len());
+    while !source.is_char_boundary(end) {
+        end -= 1;
+    }
+    let text = &source[..end];
 
     // Keywords to search for, ordered by multi-word first
     const CLAUSE_KEYWORDS: &[(&str, SqlClause)] = &[
@@ -1739,17 +1770,11 @@ fn determine_clause_from_keywords(source: &str, cursor_byte_pos: usize) -> Optio
     let mut best_clause: Option<SqlClause> = None;
 
     for (keyword, clause) in CLAUSE_KEYWORDS {
-        if let Some(pos) = text_upper.rfind(keyword) {
-            // Verify word boundary
-            let before_ok = pos == 0 || !text.as_bytes()[pos - 1].is_ascii_alphanumeric();
-            let after_pos = pos + keyword.len();
-            let after_ok =
-                after_pos >= text.len() || !text.as_bytes()[after_pos].is_ascii_alphanumeric();
-
-            if before_ok && after_ok && best_pos.is_none_or(|bp| pos > bp) {
-                best_pos = Some(pos);
-                best_clause = Some(*clause);
-            }
+        if let Some(pos) = keyword_positions(text, keyword).last()
+            && best_pos.is_none_or(|bp| pos > bp)
+        {
+            best_pos = Some(pos);
+            best_clause = Some(*clause);
         }
     }
 
@@ -1866,6 +1891,52 @@ mod tests {
         assert_eq!(clause_at("selec"), Some(SqlClause::From));
         assert_eq!(clause_at("SELECT b"), Some(SqlClause::Select));
         assert_eq!(clause_at("a ="), Some(SqlClause::Where));
+    }
+
+    fn clause_at_marker(sql: &str) -> Option<SqlClause> {
+        let cursor = sql.find('|').expect("marker");
+        let text = Rope::from_str(&sql.replace('|', ""));
+        extract_completion_context(SqlGrammar::PostgreSql, &text, cursor)
+            .and_then(|context| context.clause)
+    }
+
+    #[test]
+    fn clause_detection_survives_letters_that_grow_in_upper_case() {
+        clause_at_marker("WITH x AS (SELECT 'ΐΐΐΐΐΐΐΐ' FROM |");
+        clause_at_marker("foo 'ΐΐΐΐΐΐΐΐΐΐΐΐ' INTO |");
+        assert_eq!(
+            determine_clause_from_keywords("SELECT 'ΐΐΐΐ' FROM ", 24),
+            Some(SqlClause::From)
+        );
+    }
+
+    #[test]
+    fn keywords_inside_names_are_not_clauses() {
+        assert_eq!(
+            clause_at_marker("UPDATE assets | SET a = 1"),
+            clause_at_marker("UPDATE things | SET a = 1")
+        );
+        assert_eq!(
+            clause_at_marker("UPDATE settings | SET a = 1"),
+            clause_at_marker("UPDATE things | SET a = 1")
+        );
+        assert_eq!(
+            determine_clause_from_keywords("SELECT a FROM t WHERE offset_set = ", 35),
+            Some(SqlClause::Where)
+        );
+        let after_non_breaking_space = "SELECT a FROM t WHERE\u{a0}";
+        assert_eq!(
+            determine_clause_from_keywords(
+                after_non_breaking_space,
+                after_non_breaking_space.len()
+            ),
+            Some(SqlClause::Where)
+        );
+        let inside_name = "SELECT a FROM t WHEREår ";
+        assert_eq!(
+            determine_clause_from_keywords(inside_name, inside_name.len()),
+            Some(SqlClause::From)
+        );
     }
 
     fn create_test_parser() -> SqlStatementParser {

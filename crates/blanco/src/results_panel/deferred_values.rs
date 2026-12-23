@@ -210,6 +210,22 @@ impl ResultsTableDelegate {
             .collect()
     }
 
+    /// What tells the grid's rows and columns apart, for `rows`: each row's
+    /// key and every column's name. A handler that waited for values holds
+    /// row and column indices, which only still point at the same cells
+    /// while this is unchanged.
+    fn cell_identities(&self, rows: &[usize]) -> (Vec<Option<Vec<String>>>, Vec<SharedString>) {
+        (
+            rows.iter()
+                .map(|&row_ix| self.row_key(self.rows.get(row_ix)?, Some(row_ix)))
+                .collect(),
+            self.columns
+                .iter()
+                .map(|column| column.name.clone())
+                .collect(),
+        )
+    }
+
     fn grid_row_key(&self, row_ix: usize) -> Option<Vec<String>> {
         // A row added here is not on the server under any key.
         if self.deferred.is_empty() || self.edit_state.is_new_row(row_ix) {
@@ -429,7 +445,9 @@ impl ResultsPanel {
     /// Make sure `rows` hold their full values, in `only_column` when given
     /// and in every column otherwise, then run `then`. Returns whether a
     /// fetch was needed: when it was, `then` runs once the values are in the
-    /// grid, and not at all if they could not be fetched.
+    /// grid, and not at all if they could not be fetched or the grid was
+    /// replaced, sorted or rearranged meanwhile, since `then` holds indices
+    /// into the grid as it was.
     pub(crate) fn load_deferred_values_then(
         &mut self,
         rows: impl IntoIterator<Item = usize>,
@@ -439,10 +457,14 @@ impl ResultsPanel {
         then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> bool {
         let table_state = self.table_state.clone();
-        let request = {
+        let rows: Vec<usize> = rows.into_iter().collect();
+        let (request, identities) = {
             let delegate = table_state.read(cx).delegate();
-            let rows = delegate.rows_with_deferred_values(rows);
-            delegate.deferred_values_request(&rows, only_column)
+            let deferred_rows = delegate.rows_with_deferred_values(rows.iter().copied());
+            (
+                delegate.deferred_values_request(&deferred_rows, only_column),
+                delegate.cell_identities(&rows),
+            )
         };
         let Some(request) = request else {
             return false;
@@ -514,7 +536,9 @@ impl ResultsPanel {
                         }
                     };
                     cx.notify();
-                    if loaded {
+                    let same_cells = panel.table_state == table_state
+                        && table_state.read(cx).delegate().cell_identities(&rows) == identities;
+                    if loaded && same_cells {
                         then(panel, window, cx);
                     }
                 })

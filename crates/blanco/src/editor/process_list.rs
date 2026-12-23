@@ -1,11 +1,14 @@
 //! The server's sessions and running queries, with ways to cancel a query
 //! or end a session.
 
+use std::cmp::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
 use blanco_core::{ConnectionContext, ServerSession};
-use blanco_ui::table::{Column, DataTable, RowSet, TableDelegate, TableSelection, TableState};
+use blanco_ui::table::{
+    Column, ColumnSort, DataTable, RowSet, TableDelegate, TableSelection, TableState,
+};
 use database::DedicatedConnection;
 use gpui::{
     App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable,
@@ -59,7 +62,6 @@ pub struct ProcessListTab {
     /// behind the query being killed. Opened on the first refresh and again
     /// after a refresh fails.
     connection: Option<Arc<DedicatedConnection>>,
-    sessions: Vec<ServerSession>,
     table_state: Entity<TableState<SessionsTableDelegate>>,
     interval_select: Entity<SelectState<Vec<String>>>,
     loading: bool,
@@ -68,6 +70,9 @@ pub struct ProcessListTab {
     refreshed_at: Option<chrono::DateTime<chrono::Local>>,
     focus_handle: FocusHandle,
     auto_refresh: Option<Task<()>>,
+    /// The listing on its way. A new refresh replaces it, so an older
+    /// listing, say from before a kill, cannot arrive last and win.
+    refresh_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -108,13 +113,13 @@ impl ProcessListTab {
             title,
             context,
             connection: None,
-            sessions: Vec::new(),
             table_state,
             interval_select,
             loading: false,
             error: None,
             read_only: false,
             refreshed_at: None,
+            refresh_task: None,
             focus_handle: cx.focus_handle(),
             auto_refresh: None,
             _subscriptions: vec![
@@ -186,7 +191,7 @@ impl ProcessListTab {
             (!self.context.database_name.is_empty()).then(|| self.context.database_name.clone());
         let existing = self.connection.clone();
 
-        cx.spawn_in(window, async move |this, cx| {
+        self.refresh_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = gpui_tokio::Tokio::spawn_result(cx, async move {
                 let read_only = db_service
                     .get_connection_config(connection_id)
@@ -231,31 +236,22 @@ impl ProcessListTab {
                 cx.notify();
             })
             .log_err();
-        })
-        .detach();
+        }));
     }
 
-    /// Show `sessions`, keeping the selection on the same sessions where
-    /// they are still there.
+    /// The sessions in the order the table shows them.
+    pub fn sessions<'a>(&self, cx: &'a App) -> &'a [ServerSession] {
+        &self.table_state.read(cx).delegate().sessions
+    }
+
+    /// Show `sessions` in the table's sort order, keeping the selection on
+    /// the same sessions where they are still there.
     fn set_sessions(&mut self, sessions: Vec<ServerSession>, cx: &mut Context<Self>) {
-        let selection = self.table_state.read(cx).selection().clone();
-        let selected_ids: Vec<_> = selection
-            .rows()
-            .into_iter()
-            .filter_map(|row| self.sessions.get(row))
-            .map(|session| session.id.clone())
-            .collect();
-        self.sessions = sessions.clone();
         self.table_state.update(cx, |table, cx| {
-            let rows: RowSet = selected_ids
-                .iter()
-                .filter_map(|id| sessions.iter().position(|session| &session.id == id))
-                .collect();
-            table.delegate_mut().sessions = sessions;
-            let selection = match (selection, rows.first()) {
-                (TableSelection::Cell(_, col), Some(row)) => TableSelection::Cell(row, col),
-                (_, _) => TableSelection::from_rows(rows),
-            };
+            let shown_ids = session_ids(&table.delegate().sessions);
+            table.delegate_mut().set_sessions(sessions);
+            let selection =
+                follow_sessions(table.selection(), &shown_ids, &table.delegate().sessions);
             table.set_selection(selection, cx);
             table.refresh(cx);
         });
@@ -273,7 +269,7 @@ impl ProcessListTab {
         if self.read_only {
             return;
         }
-        let Some(session) = self.sessions.get(row).cloned() else {
+        let Some(session) = self.sessions(cx).get(row).cloned() else {
             return;
         };
         let dialect = self.context.dialect();
@@ -428,14 +424,14 @@ impl ProcessListTab {
     /// a header row.
     fn copy_selection(&mut self, _: &CopySelection, _: &mut Window, cx: &mut Context<Self>) {
         let table = self.table_state.read(cx);
+        let sessions = &table.delegate().sessions;
         let text = match table.selection() {
-            TableSelection::Cell(row, col) => self
-                .sessions
-                .get(*row)
-                .map(|session| cell_value(session, *col)),
+            TableSelection::Cell(row, col) => {
+                sessions.get(*row).map(|session| cell_value(session, *col))
+            }
             TableSelection::Rows(rows) => {
                 let rows: Vec<usize> = rows.iter().collect();
-                Some(rows_as_tsv(&self.sessions, &rows))
+                Some(rows_as_tsv(sessions, &rows))
             }
             TableSelection::Column(_) | TableSelection::None => None,
         };
@@ -508,6 +504,48 @@ fn rows_as_tsv(sessions: &[ServerSession], rows: &[usize]) -> String {
     text
 }
 
+fn session_ids(sessions: &[ServerSession]) -> Vec<String> {
+    sessions.iter().map(|session| session.id.clone()).collect()
+}
+
+/// `selection`, made over sessions with `ids` in that order, moved to the
+/// rows the same sessions have in `sessions`.
+fn follow_sessions(
+    selection: &TableSelection,
+    ids: &[String],
+    sessions: &[ServerSession],
+) -> TableSelection {
+    let rows: RowSet = selection
+        .rows()
+        .into_iter()
+        .filter_map(|row| ids.get(row))
+        .filter_map(|id| sessions.iter().position(|session| &session.id == id))
+        .collect();
+    match (selection, rows.first()) {
+        (TableSelection::Cell(_, col), Some(row)) => TableSelection::Cell(row, *col),
+        (_, _) => TableSelection::from_rows(rows),
+    }
+}
+
+/// How two sessions order by column `col`. Ids compare as numbers where
+/// both are (PostgreSQL pids, MySQL connection ids), durations by length,
+/// and the rest as text ignoring case, an empty value first.
+fn compare_sessions(a: &ServerSession, b: &ServerSession, col: usize) -> Ordering {
+    let text = |value: &Option<String>| value.as_deref().map(str::to_lowercase);
+    match col {
+        0 => match (a.id.parse::<u64>(), b.id.parse::<u64>()) {
+            (Ok(a), Ok(b)) => a.cmp(&b),
+            _ => a.id.to_lowercase().cmp(&b.id.to_lowercase()),
+        },
+        1 => text(&a.user).cmp(&text(&b.user)),
+        2 => text(&a.database).cmp(&text(&b.database)),
+        3 => text(&a.state).cmp(&text(&b.state)),
+        4 => a.duration.cmp(&b.duration),
+        5 => text(&a.query).cmp(&text(&b.query)),
+        _ => Ordering::Equal,
+    }
+}
+
 /// `12.3 s`, `4m 05s`, `2h 03m`, `3d 04h`.
 fn format_duration(duration: Duration) -> String {
     let seconds = duration.as_secs();
@@ -558,7 +596,7 @@ impl Render for ProcessListTab {
         } else if self.loading && self.refreshed_at.is_none() {
             t!("process_list.loading").into()
         } else {
-            let count = self.sessions.len();
+            let count = self.sessions(cx).len();
             match (&self.refreshed_at, count) {
                 (Some(at), 1) => t!(
                     "process_list.sessions_refreshed_one",
@@ -659,7 +697,13 @@ impl Render for ProcessListTab {
 }
 
 pub struct SessionsTableDelegate {
+    /// In the order shown: the server's, or sorted by `sort`.
     sessions: Vec<ServerSession>,
+    /// The last listing in the server's order, which a sort turned off
+    /// goes back to.
+    listed: Vec<ServerSession>,
+    /// The sort a header asked for, applied again to every listing.
+    sort: Option<(usize, ColumnSort)>,
     columns: Vec<Column>,
     tab: WeakEntity<ProcessListTab>,
 }
@@ -670,17 +714,47 @@ impl SessionsTableDelegate {
         let columns = column_titles()
             .into_iter()
             .zip(widths)
-            .map(|(name, width)| Column {
-                name,
-                width: px(width),
-                ..Default::default()
+            .map(|(name, width)| {
+                Column {
+                    name,
+                    width: px(width),
+                    ..Default::default()
+                }
+                .sortable()
             })
             .collect();
         Self {
             sessions: Vec::new(),
+            listed: Vec::new(),
+            sort: None,
             columns,
             tab,
         }
+    }
+
+    fn set_sessions(&mut self, sessions: Vec<ServerSession>) {
+        self.listed = sessions;
+        self.apply_sort();
+    }
+
+    fn apply_sort(&mut self) {
+        let mut sessions = self.listed.clone();
+        sort_sessions(&mut sessions, self.sort);
+        self.sessions = sessions;
+    }
+}
+
+/// Orders `sessions` by `sort`. The sort is stable, so equal values keep
+/// the server's order, and without a sort the listing stays as it came.
+fn sort_sessions(sessions: &mut [ServerSession], sort: Option<(usize, ColumnSort)>) {
+    match sort {
+        Some((col, ColumnSort::Ascending)) => {
+            sessions.sort_by(|a, b| compare_sessions(a, b, col));
+        }
+        Some((col, ColumnSort::Descending)) => {
+            sessions.sort_by(|a, b| compare_sessions(b, a, col));
+        }
+        Some((_, ColumnSort::Default)) | None => {}
     }
 }
 
@@ -695,6 +769,34 @@ impl TableDelegate for SessionsTableDelegate {
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
         self.columns[col_ix].clone()
+    }
+
+    fn perform_sort(
+        &mut self,
+        col_ix: usize,
+        sort: ColumnSort,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        // The table reads the columns again on refresh, so they carry the
+        // sort state.
+        for (ix, column) in self.columns.iter_mut().enumerate() {
+            column.sort = Some(if ix == col_ix {
+                sort
+            } else {
+                ColumnSort::Default
+            });
+        }
+        self.sort = (sort != ColumnSort::Default).then_some((col_ix, sort));
+        let shown_ids = session_ids(&self.sessions);
+        self.apply_sort();
+        // The table keeps its selection by row, so it is moved to where the
+        // selected sessions went once the table's update has ended.
+        cx.defer_in(window, move |table, _, cx| {
+            let selection =
+                follow_sessions(table.selection(), &shown_ids, &table.delegate().sessions);
+            table.set_selection(selection, cx);
+        });
     }
 
     fn render_td(
@@ -785,9 +887,60 @@ impl TableDelegate for SessionsTableDelegate {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_duration, one_line, rows_as_tsv};
+    use super::{
+        follow_sessions, format_duration, one_line, rows_as_tsv, session_ids, sort_sessions,
+    };
     use blanco_core::ServerSession;
+    use blanco_ui::table::{ColumnSort, TableSelection};
     use std::time::Duration;
+
+    fn session(id: &str, user: Option<&str>, seconds: Option<u64>) -> ServerSession {
+        ServerSession {
+            id: id.into(),
+            user: user.map(Into::into),
+            database: None,
+            state: None,
+            duration: seconds.map(Duration::from_secs),
+            query: None,
+        }
+    }
+
+    #[test]
+    fn sessions_sort_by_number_length_and_text() {
+        let listed = vec![
+            session("10", Some("bob"), Some(5)),
+            session("9", None, Some(120)),
+            session("100", Some("Alice"), None),
+        ];
+        let order = |sort| {
+            let mut sessions = listed.clone();
+            sort_sessions(&mut sessions, sort);
+            session_ids(&sessions)
+        };
+        assert_eq!(order(Some((0, ColumnSort::Ascending))), ["9", "10", "100"]);
+        assert_eq!(order(Some((1, ColumnSort::Ascending))), ["9", "100", "10"]);
+        assert_eq!(order(Some((4, ColumnSort::Descending))), ["9", "10", "100"]);
+        assert_eq!(order(None), ["10", "9", "100"]);
+    }
+
+    #[test]
+    fn selection_follows_its_sessions_to_their_new_rows() {
+        let before = vec![session("1", None, None), session("2", None, None)];
+        let ids = session_ids(&before);
+        let after = vec![
+            session("3", None, None),
+            session("2", None, None),
+            session("1", None, None),
+        ];
+        assert_eq!(
+            follow_sessions(&TableSelection::Cell(0, 4), &ids, &after),
+            TableSelection::Cell(2, 4)
+        );
+        assert_eq!(
+            follow_sessions(&TableSelection::row(1), &ids, &after),
+            TableSelection::row(1)
+        );
+    }
 
     #[test]
     fn durations_read_at_a_glance() {

@@ -860,7 +860,13 @@ mod tests {
             if let RowIdentifier::PrimaryKey { columns } = &operations[0].row_identifier {
                 assert_eq!(
                     columns,
-                    &[("id".to_string(), ColumnValue::Literal("2".to_string()))]
+                    &[(
+                        "id".to_string(),
+                        ColumnValue::Typed {
+                            text: "2".to_string(),
+                            data_type: "integer".to_string()
+                        }
+                    )]
                 );
             } else {
                 panic!("Expected PrimaryKey row identifier");
@@ -1095,7 +1101,8 @@ mod tests {
                 .filter_map(|op| {
                     if let RowIdentifier::PrimaryKey { columns } = &op.row_identifier {
                         columns.first().and_then(|column| match &column.1 {
-                            ColumnValue::Literal(value) => Some(value.clone()),
+                            ColumnValue::Literal(value)
+                            | ColumnValue::Typed { text: value, .. } => Some(value.clone()),
                             _ => None,
                         })
                     } else {

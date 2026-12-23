@@ -181,8 +181,8 @@ fn skip_value_back(text: &str) -> Option<&str> {
         return None;
     }
     let start = text
-        .rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.' || c == '-'))
-        .map_or(0, |index| index + 1);
+        .trim_end_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '.' || c == '-')
+        .len();
     (start < text.len()).then(|| &text[..start])
 }
 
@@ -194,8 +194,8 @@ fn column_before(text: &str) -> Option<String> {
         inside[open + 1..].to_string()
     } else {
         let start = text
-            .rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
-            .map_or(0, |index| index + 1);
+            .trim_end_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '$')
+            .len();
         let name = &text[start..];
         if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) {
             return None;
@@ -208,6 +208,21 @@ fn column_before(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A separator wider than a byte before the word, such as a no-break
+    /// space (Option+Space on macOS) or a euro sign.
+    #[test]
+    fn wide_separators_before_a_word_are_stepped_over() {
+        assert_eq!(
+            target("SELECT * FROM t WHERE\u{a0}status = '|"),
+            Some((
+                "SELECT * FROM t WHERE\u{a0}status".into(),
+                "status".into(),
+                true
+            ))
+        );
+        target("SELECT * FROM t WHERE s IN ('a', €x, |");
+    }
 
     fn target(text_with_cursor: &str) -> Option<(String, String, bool)> {
         let offset = text_with_cursor.find('|').expect("cursor");

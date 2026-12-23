@@ -96,9 +96,9 @@ async fn process_list_tab_lists_copies_and_guards_read_only(cx: &mut TestAppCont
     for _ in 0..25 {
         tab.update_in(&mut cx, |tab, window, cx| tab.refresh(window, cx));
         wait_for_refresh(&tab, &mut cx).await;
-        marked_row = tab.read_with(&cx, |tab, _| {
+        marked_row = tab.read_with(&cx, |tab, cx| {
             assert_eq!(tab.error, None);
-            tab.sessions.iter().position(|session| {
+            tab.sessions(cx).iter().position(|session| {
                 session
                     .query
                     .as_deref()
@@ -141,8 +141,8 @@ async fn process_list_tab_lists_copies_and_guards_read_only(cx: &mut TestAppCont
     tab.update_in(&mut cx, |tab, window, cx| tab.refresh(window, cx));
     wait_for_refresh(&tab, &mut cx).await;
     let row = tab
-        .read_with(&cx, |tab, _| {
-            tab.sessions.iter().position(|session| {
+        .read_with(&cx, |tab, cx| {
+            tab.sessions(cx).iter().position(|session| {
                 session
                     .query
                     .as_deref()
@@ -157,7 +157,7 @@ async fn process_list_tab_lists_copies_and_guards_read_only(cx: &mut TestAppCont
     cx.update(|window, cx| window.close_dialog(cx));
 
     // End the sleep rather than leave it running.
-    let session_id = tab.read_with(&cx, |tab, _| tab.sessions[row].id.clone());
+    let session_id = tab.read_with(&cx, |tab, cx| tab.sessions(cx)[row].id.clone());
     let statement = DatabaseType::PostgreSQL
         .dialect()
         .kill_session_statement(&session_id)

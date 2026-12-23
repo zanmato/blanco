@@ -48,9 +48,7 @@ pub fn member_target(source: &str, offset: usize) -> MemberTarget {
     while !source.is_char_boundary(offset) {
         offset -= 1;
     }
-    let word_start = source[..offset]
-        .rfind(|character: char| !is_identifier(character))
-        .map_or(0, |index| index + 1);
+    let word_start = source[..offset].trim_end_matches(is_identifier).len();
     let prefix = &source[..word_start];
     if !prefix.ends_with('.') {
         return MemberTarget::Unknown;
@@ -286,6 +284,11 @@ fn kind_of(expression: &Expression, semantic: &Semantic, depth: usize) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wide_character_before_the_cursor_is_stepped_over() {
+        assert_eq!(target("const unit = \"°C"), MemberTarget::Unknown);
+    }
 
     /// The target at the end of `source`.
     fn target(source: &str) -> MemberTarget {

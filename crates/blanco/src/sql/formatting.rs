@@ -1,6 +1,5 @@
 use crate::settings::{EditorSettings, FormatterSettings};
-use gpui_component::highlighter::{Diagnostic, DiagnosticSeverity};
-use gpui_component::input::Position;
+use gpui_component::highlighter::DiagnosticSeverity;
 use sqruff_lib::core::config::{FluffConfig, Value};
 use sqruff_lib::core::linter::core::Linter;
 use std::collections::hash_map::DefaultHasher;
@@ -222,13 +221,15 @@ impl SqruffService {
         Ok(())
     }
 
+    /// The problems sqruff finds in `sql`, each at a byte range of `sql`,
+    /// which the editor turns into its own positions.
     pub fn lint(
         &self,
         sql: &str,
         formatter: &FormatterSettings,
         editor: &EditorSettings,
         _statement_offset: Option<usize>,
-    ) -> Result<Vec<Diagnostic>, String> {
+    ) -> Result<Vec<LintProblem>, String> {
         if sql.len() > 300_000 {
             return Err("SQL text too large to lint".into());
         }
@@ -248,30 +249,39 @@ impl SqruffService {
 
         let violations = linted_file.violations();
 
-        let diagnostics: Vec<Diagnostic> = violations
+        let problems = violations
             .iter()
             .map(|violation| {
-                let severity = Self::severity_for_rule(violation.rule_code());
-
-                let line_no = violation.line_no.saturating_sub(1) as u32;
-                let col_no = violation.line_pos.saturating_sub(1) as u32;
-
-                let length = if violation.source_slice.end > violation.source_slice.start {
-                    (violation.source_slice.end - violation.source_slice.start) as u32
+                // sqruff counts `line_pos` in bytes, so the range is taken
+                // from the byte offsets rather than from line and column.
+                let start = if violation.source_slice.end > violation.source_slice.start {
+                    violation.source_slice.start
                 } else {
-                    10
+                    byte_offset_of(sql, violation.line_no, violation.line_pos)
                 };
-
-                let start = Position::new(line_no, col_no);
-                let end = Position::new(line_no, col_no + length);
-
-                let message = format!("{}: {}", violation.rule_code(), violation.description);
-
-                Diagnostic::new(start..end, message).with_severity(severity)
+                let end = if violation.source_slice.end > violation.source_slice.start {
+                    violation.source_slice.end
+                } else {
+                    // A problem without a span is marked over the rest of
+                    // its line, ten characters at most.
+                    let rest = &sql[start.min(sql.len())..];
+                    let line = rest.split('\n').next().unwrap_or_default();
+                    start
+                        + line
+                            .char_indices()
+                            .nth(10)
+                            .map_or(line.len(), |(index, _)| index)
+                };
+                let start = floor_char_boundary(sql, start);
+                LintProblem {
+                    range: start..floor_char_boundary(sql, end).max(start),
+                    message: format!("{}: {}", violation.rule_code(), violation.description),
+                    severity: Self::severity_for_rule(violation.rule_code()),
+                }
             })
             .collect();
 
-        Ok(diagnostics)
+        Ok(problems)
     }
 
     pub fn format(
@@ -314,6 +324,34 @@ impl SqruffService {
             _ => DiagnosticSeverity::Warning,
         }
     }
+}
+
+/// A problem the linter found, at a byte range of the linted text.
+#[derive(Debug, Clone)]
+pub struct LintProblem {
+    pub range: std::ops::Range<usize>,
+    pub message: String,
+    pub severity: DiagnosticSeverity,
+}
+
+/// The byte offset of 1-based `line` and 1-based byte column `column` in
+/// `text`, clamped to the text.
+fn byte_offset_of(text: &str, line: usize, column: usize) -> usize {
+    let line_start = text
+        .split_inclusive('\n')
+        .take(line.saturating_sub(1))
+        .map(str::len)
+        .sum::<usize>();
+    (line_start + column.saturating_sub(1)).min(text.len())
+}
+
+/// `offset`, moved back to the start of the character it falls in.
+fn floor_char_boundary(text: &str, offset: usize) -> usize {
+    let mut offset = offset.min(text.len());
+    while !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
 }
 
 #[cfg(test)]
@@ -405,6 +443,27 @@ mod tests {
                 "{dialect}: formatted SQL should lint clean, got {diagnostics:?}"
             );
         }
+    }
+
+    #[test]
+    fn lint_problems_after_wide_characters_are_at_their_bytes() {
+        let editor = EditorSettings::default();
+        let formatter = FormatterSettings::default();
+        let service =
+            SqruffService::new("postgres", &formatter, &editor).expect("linter should build");
+        let sql = "select 'åäö' as x,y from t";
+        let problems = service.lint(sql, &formatter, &editor, None).expect("lint");
+        assert!(!problems.is_empty());
+        for problem in &problems {
+            assert!(sql.get(problem.range.clone()).is_some(), "{problem:?}");
+        }
+        let comma = sql.find(',').expect("comma");
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.range.contains(&comma) || problem.range.start == comma + 1),
+            "{problems:?}"
+        );
     }
 
     #[test]

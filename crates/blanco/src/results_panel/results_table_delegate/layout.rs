@@ -75,9 +75,10 @@ impl ResultsTableDelegate {
             .collect()
     }
 
-    /// Whether columns can move. Pending edits and the open cell editor are
-    /// keyed by column index, so the layout is fixed until they are applied
-    /// or discarded, as sorting and filtering are.
+    /// Whether columns can move or rows be sorted. Pending edits and the open
+    /// cell editor are keyed by row and column index, so the layout and the
+    /// row order are fixed until they are applied or discarded, as filtering
+    /// is.
     pub fn can_rearrange_columns(&self) -> bool {
         !self.has_pending_changes()
             && self.edit_state.edited_values.is_empty()

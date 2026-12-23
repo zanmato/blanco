@@ -57,6 +57,14 @@ pub trait TableDelegate: Sized + 'static {
         None
     }
 
+    /// Whether the rows may be sorted now. A sort asked for while this is
+    /// false changes nothing, the headers' sort state included, so a
+    /// delegate whose state is keyed by row index can refuse while that
+    /// state is held.
+    fn can_sort(&self, cx: &App) -> bool {
+        true
+    }
+
     /// Whether the rows can be sorted by several columns. When true,
     /// Shift-clicking a sort icon adds that column as the next sort key and
     /// [`Self::perform_multi_sort`] is called instead of [`Self::perform_sort`].

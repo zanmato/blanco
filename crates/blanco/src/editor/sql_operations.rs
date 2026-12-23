@@ -235,31 +235,18 @@ impl EditorPanel {
                         query_tab.editor.update(cx, |state, cx| {
                             use gpui_component::highlighter::Diagnostic;
 
-                            // Calculate the statement start position
-                            let start_pos = state.text().offset_to_position(byte_range.start);
-
-                            // Adjust diagnostics by adding the statement start position
+                            // The problems are at byte ranges of the
+                            // statement, which starts at `byte_range.start`.
+                            let text = state.text();
                             let adjusted_diagnostics: Vec<Diagnostic> = diagnostics
                                 .into_iter()
-                                .map(|diag| {
-                                    let start = lsp_types::Position::new(
-                                        diag.range.start.line + start_pos.line,
-                                        if diag.range.start.line == 0 {
-                                            diag.range.start.character + start_pos.character
-                                        } else {
-                                            diag.range.start.character
-                                        },
-                                    );
-                                    let end = lsp_types::Position::new(
-                                        diag.range.end.line + start_pos.line,
-                                        if diag.range.end.line == 0 {
-                                            diag.range.end.character + start_pos.character
-                                        } else {
-                                            diag.range.end.character
-                                        },
-                                    );
-                                    Diagnostic::new(start..end, diag.message)
-                                        .with_severity(diag.severity)
+                                .map(|problem| {
+                                    let start = text
+                                        .offset_to_position(byte_range.start + problem.range.start);
+                                    let end = text
+                                        .offset_to_position(byte_range.start + problem.range.end);
+                                    Diagnostic::new(start..end, problem.message)
+                                        .with_severity(problem.severity)
                                 })
                                 .collect();
 

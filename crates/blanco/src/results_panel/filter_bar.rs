@@ -748,8 +748,8 @@ impl ColumnCompletionProvider {
         let offset = offset.min(text.len());
         let left = &text[..offset];
         let start = left
-            .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
-            .map_or(0, |ix| ix + 1);
+            .trim_end_matches(|c: char| c.is_alphanumeric() || c == '_')
+            .len();
         let word = left[start..].to_lowercase();
         let items = self
             .columns
@@ -798,6 +798,18 @@ impl CompletionProvider for ColumnCompletionProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn column_completion_steps_over_wide_separators() {
+        let provider = ColumnCompletionProvider {
+            columns: vec!["xid".into()],
+        };
+        for text in ["price > 5€x", "name = ’x"] {
+            let (items, start) = provider.items(text, text.len());
+            assert_eq!(&text[start..], "x", "{text}");
+            assert_eq!(items.len(), 1, "{text}");
+        }
+    }
 
     #[test]
     fn column_completion_matches_the_word_being_typed() {

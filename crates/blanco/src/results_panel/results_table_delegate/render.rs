@@ -1176,6 +1176,10 @@ impl TableDelegate for ResultsTableDelegate {
         self.sort_rows(&[(col_ix, sort)]);
     }
 
+    fn can_sort(&self, _: &App) -> bool {
+        self.can_rearrange_columns()
+    }
+
     fn multi_sortable(&self) -> bool {
         true
     }
