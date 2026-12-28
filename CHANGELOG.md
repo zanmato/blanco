@@ -42,6 +42,8 @@ All notable changes to this project will be documented in this file.
   question with the connection's SSH password and asks you anything else, as
   the host words it. Hosts that offer only post quantum key exchange connect
   too
+- SSH tunnels on Windows use the keys in OpenSSH's agent, as they do on Linux
+  and macOS
 - Blanco asks at start whether to update when a newer release is out, with
   its release notes. Update and Restart downloads, checks and installs it in
   one step, and Skip This Version stops offering that release. An install

@@ -5,6 +5,7 @@ use anyhow::Result;
 use russh::client as russh_client;
 use russh::client::AuthResult;
 use russh::client::{Config as SshConfig, Handle as SshHandle, KeyboardInteractiveAuthResponse};
+use russh::keys::agent::client::AgentClient;
 use russh::keys::{check_known_hosts_path, load_secret_key, HashAlg, PrivateKeyWithHashAlg};
 use russh::{MethodKind, MethodSet};
 use std::future::Future;
@@ -405,6 +406,19 @@ async fn authenticate(
     .into())
 }
 
+#[cfg(unix)]
+async fn connect_agent() -> Result<AgentClient<tokio::net::UnixStream>, russh::keys::Error> {
+    AgentClient::connect_env().await
+}
+
+/// OpenSSH's agent on Windows listens on a named pipe rather than on the
+/// socket `SSH_AUTH_SOCK` names, which russh reads on Unix alone.
+#[cfg(windows)]
+async fn connect_agent(
+) -> Result<AgentClient<tokio::net::windows::named_pipe::NamedPipeClient>, russh::keys::Error> {
+    AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await
+}
+
 /// Offer the hop's `IdentityFile`s (or the default keys) and then the SSH
 /// agent's keys, true once one let the hop in.
 async fn offer_other_keys(
@@ -461,7 +475,7 @@ async fn offer_other_keys(
         }
     }
 
-    let Ok(mut agent) = russh::keys::agent::client::AgentClient::connect_env().await else {
+    let Ok(Ok(mut agent)) = within(connect_agent()).await else {
         return Ok(false);
     };
     let mut identities = within(agent.request_identities())
