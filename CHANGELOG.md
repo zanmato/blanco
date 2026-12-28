@@ -42,6 +42,13 @@ All notable changes to this project will be documented in this file.
   question with the connection's SSH password and asks you anything else, as
   the host words it. Hosts that offer only post quantum key exchange connect
   too
+- Blanco asks at start whether to update when a newer release is out, with
+  its release notes. Update and Restart downloads, checks and installs it in
+  one step, and Skip This Version stops offering that release. An install
+  from the `.deb` updates this way too, asking for your password
+- PostgreSQL `RAISE` messages are written to the SQL Log, and PL/pgSQL inside
+  dollar quoted bodies is highlighted (issue #185)
+- The process list sorts by any column, and keeps that order over a refresh
 
 ### Changes
 
@@ -63,6 +70,14 @@ All notable changes to this project will be documented in this file.
   next. Runs on the same database take turns
 - An agent's `run_sql` and `explain_query` stop at the query timeout, and
   when the agent cancels the call
+- An agent that begins, commits or rolls back a transaction is treated as
+  one that writes, since it shares the session of your query tabs. Redis's
+  `FLUSHALL` and `FLUSHDB` always ask, as `DROP` and `TRUNCATE` do
+- Opening a PostgreSQL schema in the sidebar lists its objects with one
+  query, which is faster on a remote server, and an item that takes a while
+  to load shows a spinner
+- Rows cannot be sorted while a result grid holds edits that are not
+  committed, since a sort moved the edits onto other rows
 
 ### Fixes
 
@@ -85,6 +100,27 @@ All notable changes to this project will be documented in this file.
   again" beside it the statement ran but the dialog stayed open
 - A logged statement that ends in `;` and a line break no longer gets a
   second `;`
+- The Update button works on macOS, where the download failed to unpack.
+  Versions up to 0.1.7 cannot install this release that way, so get it once
+  from the release page or with Homebrew
+- Closing another tab, from the tab strip or the Open Tabs list, no longer
+  switches away from the tab you are in
+- Values Blanco could not decode are shown as the server wrote them rather
+  than as NULL: zero dates and `TIME` beyond 24 hours on MySQL, arrays and
+  infinite dates on PostgreSQL, and values of another type than their column
+  on SQLite. MySQL `BIT` columns show their number rather than true or false
+- Read only connections and write confirmations read strings, quoted names
+  and comments as each database does, so a write placed where Blanco took it
+  for text is recognized
+- SQL Server keeps characters outside the database's code page in edits,
+  filters and imports, where they turned into `?`
+- Values with backslashes keep them when imported into MySQL and ClickHouse
+- An agent's query limited with `FETCH FIRST` or `TOP(5)` no longer gets a
+  second row limit, which made it fail
+- MySQL tables, views and routines with a backtick in their name show their
+  create statement
+- Completion no longer crashes after a character such as `€` or a non
+  breaking space, and lint marks land on the right text after one
 
 ## [0.1.7] - 2026-12-01
 
