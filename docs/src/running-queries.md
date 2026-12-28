@@ -16,7 +16,8 @@ run in order and stop at the first error. On SQL Server, a line holding only
 failing one still run.
 
 <kbd>Ctrl+.</kbd> or the **Stop** button cancels a running query. Queries that
-run longer than the query timeout in Settings are cancelled too.
+run longer than the query timeout in Settings are cancelled too. Both stop the
+statement on the server as well.
 
 Every run is saved to the [query history](history.md), errors included.
 

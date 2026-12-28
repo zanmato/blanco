@@ -10,14 +10,14 @@ macOS). The search field at the top finds a setting on any page.
 
 | Page | What's there |
 | --- | --- |
-| General | Update checks, and whether the sidebar follows the active tab |
+| General | Language, update checks, and whether the sidebar follows the active tab |
 | Editor | Word wrap, whitespace, invisible characters, folding, tabs and tab size, font size, the key that accepts a completion |
 | Formatter | Keyword and identifier case, indentation of joins and CTEs, line length |
-| Database | Connect, query and script timeouts, idle disconnect, history size, CSV options for copying, row numbers, deferred large values, invisible characters in cells, paths to the backup tools |
+| Database | Connect, query and script timeouts, idle disconnect, history size, CSV options for copying, row numbers, deferred large values, invisible characters in cells, indexing for the table search, paths to the backup tools |
 | Results | How dates, times and time zones are shown |
 | Appearance | Theme, following the system appearance, fonts |
 | Environments | Environment tags, their colours and whether they confirm writes |
-| MCP Server | Turning the server on, its port, write confirmation, client setup |
+| MCP Server | Turning the server on, its port, access keys and connected agents, see [Terminal and agents](terminal-agents.md) |
 | Keybindings | Every shortcut, see [Keyboard shortcuts](shortcuts.md) |
 
 Each page can be reset to its defaults. Settings are stored in

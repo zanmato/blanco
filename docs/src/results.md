@@ -6,7 +6,7 @@ each gets its own tab. Pin a result tab to keep it when you run again.
 ## The grid
 
 - Click a column header to sort. <kbd>Shift</kbd> click another header to
-  sort by it as well.
+  sort by it as well. Rows stay in place while you have edits to apply.
 - The **Columns** button hides, reorders and pins columns. The layout is
   remembered per table.
 - Type in **Filter rows** to show only rows that contain some text. This

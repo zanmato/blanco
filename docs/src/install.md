@@ -70,13 +70,22 @@ Blanco.
 
 ## Updates
 
-Blanco checks for a new release once an hour. When one is out, an **Update**
-button appears in the title bar. Click it to download the release, then
-**Restart** to switch to it. Downloads are checked against the release's
+Blanco checks for a new release when it starts and then once an hour. If one is
+out at start, it asks whether to update and shows the release notes. **Update
+and Restart** downloads, installs and switches to it, **Later** asks again the
+next time you start Blanco, and **Skip This Version** stops offering that
+release. A release that comes out while Blanco is running only shows an
+**Update** button in the title bar. Downloads are checked against the release's
 signed checksums before they are used.
 
-The `.deb` and Nix install into a folder Blanco cannot write to, so there the
-button opens the release page instead. Upgrade a Nix install with
-`nix profile upgrade blanco`, or by updating the flake input.
+An install from the `.deb` updates the same way and asks for your password. Nix
+installs are left to Nix: upgrade with `nix profile upgrade blanco`, or by
+updating the flake input. Where Blanco cannot replace itself, it opens the
+release page instead.
 
-To stop checking, turn off **Check for Updates** in Settings.
+On macOS, versions up to 0.1.7 cannot install a newer one themselves. Download
+it from the release page or upgrade with Homebrew once, and later updates work
+from Blanco.
+
+To stop checking, turn off **Check for Updates** in Settings. **Check for
+Updates** in the menu still checks when you ask.

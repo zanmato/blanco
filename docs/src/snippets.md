@@ -29,3 +29,9 @@ A snippet can have a trigger word. Type the word in the editor and it shows up
 in completion. Accepting it inserts the snippet. Snippets can contain tab stops
 (`$1`, `$2`, and `$0` for the final cursor position), and
 <kbd>Tab</kbd> moves between them.
+
+Click **Add trigger** in the snippet editor to set one. A trigger is a single
+word of letters, digits, `_` and `-`. Under **Works in**, choose **Chosen
+database types** to offer the snippet only on those, such as a maintenance query
+that only PostgreSQL understands. The snippets panel shows each snippet's
+trigger and the types it is limited to.

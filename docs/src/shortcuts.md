@@ -16,6 +16,7 @@ one there too.
 | Format SQL | <kbd>Shift+Alt+F</kbd> | <kbd>Shift+Option+F</kbd> |
 | Upper case keywords | <kbd>Shift+Alt+U</kbd> | <kbd>Shift+Option+U</kbd> |
 | Lower case keywords | <kbd>Shift+Alt+L</kbd> | <kbd>Shift+Option+L</kbd> |
+| Toggle line comment | <kbd>Ctrl+/</kbd> | <kbd>Cmd+/</kbd> |
 
 ## File
 
@@ -44,10 +45,13 @@ one there too.
 
 | Action | Linux and Windows | macOS |
 | --- | --- | --- |
-| Toggle command palette | <kbd>Ctrl+K</kbd> | <kbd>Cmd+K</kbd> |
+| Go to table or view | <kbd>Ctrl+P</kbd> | <kbd>Cmd+P</kbd> |
+| Toggle command palette | <kbd>Ctrl+Shift+P</kbd> | <kbd>Cmd+Shift+P</kbd> |
 | Toggle sidebar | <kbd>Ctrl+B</kbd> | <kbd>Cmd+B</kbd> |
 | Toggle results pane | none | none |
+| Toggle focus between editor and results | <kbd>F6</kbd> | <kbd>F6</kbd> |
 | Toggle result filter bar | <kbd>Ctrl+Shift+F</kbd> | <kbd>Cmd+Shift+F</kbd> |
+| Toggle row detail | <kbd>Ctrl+Shift+D</kbd> | <kbd>Cmd+Shift+D</kbd> |
 | Open settings | <kbd>Super+,</kbd> | <kbd>Cmd+,</kbd> |
 | Toggle terminal | <kbd>Ctrl+`</kbd> | <kbd>Ctrl+`</kbd> |
 
@@ -77,6 +81,7 @@ one there too.
 | Increase editor font size | <kbd>Ctrl+=</kbd> | <kbd>Cmd+=</kbd> |
 | Decrease editor font size | <kbd>Ctrl+-</kbd> | <kbd>Cmd+-</kbd> |
 | Reset editor font size | <kbd>Ctrl+0</kbd> | <kbd>Cmd+0</kbd> |
+
 ## Fixed keys
 
 These can't be changed.

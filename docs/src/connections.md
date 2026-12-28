@@ -37,7 +37,8 @@ Turn on SSH to reach a database through a bastion host. Blanco signs in with a
 password, a key file or keys from your SSH agent, and reads host aliases and
 jump hosts from `~/.ssh/config`. The host key is checked against
 `known_hosts`. The SSH password and the key passphrase can also be asked for on
-connect.
+connect. If the host asks for something more, such as a one time code, Blanco
+shows you its question.
 
 ## TLS
 
@@ -61,5 +62,14 @@ the connection's form.
 ## Moving connections to another machine
 
 Use **Export** in the sidebar menu to save all connections, or one from its
-own menu, to a JSON file. Passwords are not included. **Import** reads such a
-file, lists what it will add and skips connections you already have.
+own menu, to a JSON file. Passwords are not included. **Import Connections**
+reads such a file, lists what it will add and skips connections you already
+have.
+
+## Moving from TablePlus
+
+**Import Connections** also reads a TablePlus export
+(`.tableplusconnection`) and asks for the password it was exported with.
+Database and SSH passwords come along and are stored in the system's keychain.
+Private keys are not part of the export. Connections Blanco cannot use are
+listed and skipped.
