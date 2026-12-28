@@ -4327,6 +4327,80 @@ mod tests {
         );
     }
 
+    /// The close button sits inside a row, or a tab of the strip, that
+    /// activates its tab on click, so closing must not count as that click.
+    #[gpui::test]
+    async fn test_closing_another_tab_keeps_the_active_tab(cx: &mut TestAppContext) {
+        let harness = FullAppHarness::new(cx);
+        let mut cx = VisualTestContext::from_window(harness.window_handle.into(), cx);
+        let editor_panel = harness.editor_panel(&cx);
+        let app = harness.app;
+
+        app.update(&mut cx, |app, cx| {
+            app.select_sidebar_tab(SidebarTab::OpenTabs, cx)
+        });
+        editor_panel.update_in(&mut cx, |panel, window, cx| {
+            let context = panel
+                .active_context(cx)
+                .expect("the harness tab has a context");
+            for title in ["a", "b", "c", "d", "e"] {
+                panel.create_and_add_tab_with_connection(
+                    window,
+                    TabCreationParams {
+                        title: title.into(),
+                        content: None,
+                        db_id: None,
+                        last_run_at: None,
+                        context: context.clone(),
+                    },
+                    cx,
+                );
+            }
+            panel.activate_tab(2, window, cx);
+        });
+        cx.run_until_parked();
+        // Without saved connections the app starts behind a dialog.
+        cx.update(|window, cx| window.close_all_dialogs(cx));
+        cx.run_until_parked();
+
+        // One tab after the active one and one before it, from each place.
+        // The list shows a row's button only while the row is hovered.
+        for (hovered, selector, remaining) in [
+            (
+                Some("open-tab-4"),
+                "open-tab-close-4",
+                vec!["Test Query", "a", "b", "c", "e"],
+            ),
+            (
+                Some("open-tab-1"),
+                "open-tab-close-1",
+                vec!["Test Query", "b", "c", "e"],
+            ),
+            (None, "close-tab-2", vec!["Test Query", "b", "e"]),
+            (None, "close-tab-0", vec!["b", "e"]),
+        ] {
+            if let Some(row) = hovered {
+                let row = cx
+                    .debug_bounds(row)
+                    .unwrap_or_else(|| panic!("{row} should be drawn"))
+                    .center();
+                cx.simulate_mouse_move(row, None, gpui::Modifiers::none());
+                cx.run_until_parked();
+            }
+            let button = cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} should be drawn"))
+                .center();
+            cx.simulate_click(button, gpui::Modifiers::none());
+            cx.run_until_parked();
+            editor_panel.read_with(&cx, |panel, cx| {
+                let titles = panel.tab_titles(cx);
+                assert_eq!(titles, remaining, "after {selector}");
+                assert_eq!(titles[panel.active_tab_index()], "b", "after {selector}");
+            });
+        }
+    }
+
     #[gpui::test]
     async fn test_editor_font_size_actions_step_clamp_and_reset(cx: &mut TestAppContext) {
         use crate::settings::EditorSettings;

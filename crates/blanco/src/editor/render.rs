@@ -40,11 +40,17 @@ impl EditorPanel {
         tab_index: usize,
         cx: &mut Context<Self>,
     ) -> Button {
+        let id = id.into();
+        let selector = id.clone();
         Button::new(id)
+            .debug_selector(move || selector.to_string())
             .ghost()
             .xsmall()
             .icon(IconName::Close)
             .on_click(cx.listener(move |this, _, window, cx| {
+                // The tab under the button would take the same click and
+                // activate whichever tab now has the closed one's index.
+                cx.stop_propagation();
                 this.request_close_tab(tab_index, window, cx);
             }))
     }

@@ -322,6 +322,7 @@ impl EditorPanel {
 
         let row = h_flex()
             .id(("open-tab", ix))
+            .debug_selector(move || format!("open-tab-{ix}"))
             .group("open-tab")
             .w_full()
             .flex_none()
