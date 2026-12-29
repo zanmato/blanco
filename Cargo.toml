@@ -46,8 +46,10 @@ tree-sitter-sql-polyglot = { git = "https://github.com/zanmato/Tree-sitter-sql-p
 
 # Core GPUI dependencies. gpui-component runs on gpui-fast through its
 # `gpui-fast` feature, so these must name the same gpui-fast packages or cargo
-# builds two copies of gpui. Keep the version requirement in step with the one
-# in gpui-component's workspace Cargo.toml.
+# builds two copies of gpui. Its default features bring in the standard gpui as
+# well, whose Windows manifest clashes with gpui-fast's when linking, so they
+# stay off. Keep the version requirement in step with the one in
+# gpui-component's workspace Cargo.toml.
 gpui = { package = "gpui-fast", version = "0.1.24" }
 gpui_platform = { package = "gpui-fast-platform", version = "0.1.24", features = [
     "font-kit",
@@ -55,13 +57,13 @@ gpui_platform = { package = "gpui-fast-platform", version = "0.1.24", features =
     "wayland",
     "runtime_shaders",
 ] }
-gpui-component = { git = "https://github.com/zanmato/gpui-component", branch = "blanco", features = [
+gpui-component = { git = "https://github.com/zanmato/gpui-component", branch = "blanco", default-features = false, features = [
     "gpui-fast",
     "tree-sitter",
     "tree-sitter-javascript",
 ] }
 
-gpui-base = { git = "https://github.com/zanmato/gpui-component", branch = "blanco", features = [
+gpui-base = { git = "https://github.com/zanmato/gpui-component", branch = "blanco", default-features = false, features = [
     "gpui-fast",
 ] }
 
